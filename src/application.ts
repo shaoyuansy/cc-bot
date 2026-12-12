@@ -175,7 +175,7 @@ type PeerHandoff = { taskId?: string; sessionId: string; from?: "control" | "wor
 type PeerRelay = { to: string; message: string; summary: string };
 type TraceScope = Pick<ConsoleEvent, "traceId" | "taskId">;
 type ControlActionResult = { outcome: "applied" | "recorded" | "not-executed"; task: object; reason?: string };
-type TraceEvent = Pick<ConsoleEvent, "id" | "state" | "traceId" | "channelOrigin" | "sharedRouterTraceId"> & { at: string | number };
+type TraceEvent = Pick<ConsoleEvent, "id" | "state" | "traceId" | "channelOrigin" | "sharedRouterTraceId" | "code"> & { at: string | number };
 type ResidentRelay = { payload: PeerRelay; beginSend: () => boolean; toolUseId?: string; sent?: boolean };
 
 export class CCApplication {
@@ -1140,16 +1140,18 @@ export class CCApplication {
     const delivery = await this.#askRouter({
       objective: "The attached work passed temporary review. Decide how to deliver it or close the internal task.",
       message: task.title, evidence: [describe(judged), ...this.#recipientEvidence(judged.sources)]
-    }, handoff, { taskId: task.id, traceId }).catch((error: unknown) => {
+    }, { ...handoff, from: "review" }, { taskId: task.id, traceId }).catch((error: unknown) => {
       if (error instanceof RoleRunError) {
         if (error.code === "router-paused" || error.availability) {
           this.#deferredReviews.set(task.id, work.eventId);
           return;
         }
-        if (error.code === "peer-not-received" || requestStopped(error)) {
+        const unsent = error.code === "peer-not-sent" || error.code === "peer-send-failed";
+        if (error.code === "peer-not-received" || unsent || requestStopped(error)) {
           this.ledger.record(task.id, { kind: "interrupted", reason: wasRefused(error) ? "refused" : "disconnected",
             detail: wasRefused(error) ? "Provider refused the delivery decision; the review result is retained."
               : requestRejected(error) ? requestRejectedCode
+              : unsent ? "The review result is retained. Native handoff: " + error.code
               : reviewReturnDisconnected });
         }
       }
@@ -1259,7 +1261,8 @@ export class CCApplication {
       role, input.taskId, undefined, scope);
     try {
       const sessionName = "cc-" + id([dataDir, role, input.taskId ?? "main"]).slice(0, 12);
-      let relayIssued = false;
+      let relayToolUseId: string | undefined;
+      let relayRejected = false;
       const workTaskId = role === "work" && !input.relay ? input.taskId : undefined;
       const relayHooks: RoleRunOptions["hooks"] = input.relay || input.supplementRelay || role === "router" ? { ...resources?.hooks, PreToolUse: [...(resources?.hooks?.PreToolUse ?? []), { matcher: "^SendMessage$", hooks: [async event => {
           const residentRelay = input.supplementRelay ?? (role === "router" ? this.#residentRelay : undefined);
@@ -1270,14 +1273,15 @@ export class CCApplication {
               return { decision: "block", reason: "The live supplement is no longer pending." };
             if (event.hook_event_name === "PreToolUse") residentRelay.toolUseId = event.tool_use_id;
           } else {
-            if (relayIssued) return { decision: "block", reason: "This peer handoff has already been attempted." };
-            relayIssued = true;
+            if (relayToolUseId) return { decision: "block", reason: "This peer handoff has already been attempted." };
+            if (event.hook_event_name === "PreToolUse") relayToolUseId = event.tool_use_id;
           }
           return { hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: payload } };
         }] }] } : resources?.hooks;
       const options: RoleRunOptions = {
         role, workspace, dataDir, model, env, abortController, resume: input.resume, sessionName,
-        resources: resources?.sdk, guidance: formatRoleGuidance({ role, guidance: input.guidance, indexes: resources?.indexes, principles: resources?.principles }),
+        relayOnly: !!input.relay, resources: input.relay ? undefined : resources?.sdk,
+        guidance: input.relay ? undefined : formatRoleGuidance({ role, guidance: input.guidance, indexes: resources?.indexes, principles: resources?.principles }),
         outputFormat: input.schema ? { type: "json_schema", schema: input.schema } : undefined,
         agents: workTaskId ? { [workControlAgent]: {
           description: "Get current read-only task status, source metadata, and confirmed or unconfirmed receipts for your assigned task.",
@@ -1298,6 +1302,9 @@ export class CCApplication {
           } } };
         }] }] } : relayHooks
       };
+      const handoff = !this.#options.run && input.handoff;
+      const fixedReviewInput = handoff && handoff.from !== "control";
+      const reviewInputId = fixedReviewInput ? randomUUID() : undefined;
       const project = observeSdkEvents({ role, taskId: input.taskId, ...scope });
       const observe: NonNullable<Parameters<typeof runRole>[2]> = (event, readContext) => {
         this.#recordEvents(project(event));
@@ -1310,16 +1317,24 @@ export class CCApplication {
           }])).catch(() => {});
         }
         const relay = input.supplementRelay ?? (role === "router" ? this.#residentRelay : undefined);
-        if (relay?.toolUseId && event.type === "user" && Array.isArray(event.message.content) &&
-          event.message.content.some(block => block.type === "tool_result" && block.tool_use_id === relay.toolUseId)) {
+        const toolUseId = relay?.toolUseId ?? relayToolUseId;
+        if (toolUseId && event.type === "user" && Array.isArray(event.message.content) &&
+          event.message.content.some(block => block.type === "tool_result" && block.tool_use_id === toolUseId)) {
           const receipt = event.tool_use_result;
-          if (typeof receipt === "object" && receipt !== null && "success" in receipt && typeof receipt.success === "boolean")
-            relay.sent = receipt.success;
+          if (typeof receipt === "object" && receipt !== null && "success" in receipt && typeof receipt.success === "boolean") {
+            if (relay) relay.sent = receipt.success;
+            else relayRejected = !receipt.success;
+          }
         }
         if (input.taskId && event.type === "system" && event.subtype === "init") {
           this.ledger.record(input.taskId, { kind: "link-session", role, sessionId: event.session_id });
         }
-        if (input.taskId && input.receivedSessionEventId && input.handoff && event.type === "user" && event.origin?.kind === "peer" && event.session_id) {
+        const reviewReceived = reviewInputId && event.type === "user" && event.uuid === reviewInputId &&
+          "isReplay" in event && event.isReplay && !event.origin;
+        if (reviewReceived) this.#event(role === "review" ? "review.input.received" : role === "work" ? "review.rework.received" : "review.return.received",
+          "SDK received the recorded review handoff",
+          role, input.handoff?.taskId, undefined, { ...scope, id: reviewInputId + ":received", state: "completed" });
+        if (input.taskId && input.receivedSessionEventId && reviewReceived && event.type === "user" && event.session_id) {
           this.ledger.record(input.taskId, { id: input.receivedSessionEventId, kind: "link-session", role, sessionId: event.session_id });
         }
         if (role === "work" && input.taskId && !input.relay && event.type === "assistant" && !event.parent_tool_use_id && !event.error) {
@@ -1330,27 +1345,28 @@ export class CCApplication {
       };
       const resident = role === "router" && !this.#options.run
         ? (this.#router ??= openRoleRunner(options)) : undefined;
-      const handoff = !this.#options.run && input.handoff;
       const liveWork = role === "work" && input.taskId && !input.relay && !this.#options.run
         ? openRoleRunner(options) : undefined;
       if (liveWork && input.taskId) this.#liveWork.set(input.taskId, { name: sessionName, runner: liveWork });
       let output: RoleResult;
-      if (handoff) {
+      if (reviewInputId) {
         const receiver = resident ?? liveWork ?? openRoleRunner(options);
-        const from = handoff.from ?? "review";
-        const reference = from + "-handoff:" + randomUUID();
-        const summary = from === "control" ? "Control lookup result" : from === "work" ? "Work result"
-          : role === "router" ? "Review passed" : "Review returned to Work";
-        const resultKind = from === "control" ? "Control lookup result" : from === "work" ? "Work result" : "review verdict";
+        try { output = await receiver.run(turn, observe, reviewInputId); }
+        finally { if (!resident) await receiver.close(); }
+      } else if (handoff) {
+        const receiver = resident ?? liveWork ?? openRoleRunner(options);
+        const reference = "control-handoff:" + randomUUID();
+        const summary = "Control lookup result";
         try {
           output = await receiver.receivePeer(reference, async (publisher, publisherProgress) => {
             const relay = { to: sessionName, message: formatTurn(turn) + "\n" + reference, summary };
-            await this.#role(from, {
-              objective: "Relay the already recorded " + resultKind + " to the original session using native SendMessage.",
-              message: "Send to " + relay.to + ". Use the handoff reference and stop after sending.",
-              evidence: [reference]
+            await this.#role("control", {
+              objective: "Relay the already recorded Control lookup result to Router. This turn only sends the recorded result.",
+              message: "Send to " + relay.to + ". This is the internal Router peer, not a Web or channel conversation. "
+                + "Your next action is one native SendMessage call with " + JSON.stringify({ to: relay.to, message: reference, summary })
+                + ". The application has already selected the internal recipient and supplies the recorded payload. Use the to value verbatim; no recipient discovery or verification is needed, and do not call ListAgents or Skill. Stop after the native result, including a rejection. Router handles any user reply."
             }, { taskId: handoff.taskId, resume: handoff.sessionId, relay, publisher, publisherProgress, ...scope });
-          }, observe, undefined, from === "control" ? controlRelayReceived : undefined);
+          }, observe, undefined, controlRelayReceived);
         } finally {
           if (!resident) await receiver.close();
         }
@@ -1360,13 +1376,22 @@ export class CCApplication {
       } else {
         output = resident ? await resident.run(turn, observe) : await run(options, turn, observe, input.publisherProgress);
       }
+      if (input.relay && (!relayToolUseId || relayRejected)) {
+        throw new RoleRunError(relayRejected ? "peer-send-failed" : "peer-not-sent");
+      }
       this.#event(input.relay ? "peer.complete" : "role.complete", input.relay ? "Native handoff sender finished" : "SDK role turn finished",
         role, input.taskId, Math.round(output.durationMs), { ...scope, state: "completed" });
       return output;
     } catch (error) {
       const relayed = input.publisher?.signal.reason === controlRelayReceived;
-      this.#event(input.relay ? "peer.complete" : "role.complete", relayed ? "Native handoff acknowledged by recipient" : "SDK turn did not complete",
-        role, input.taskId, undefined, { ...scope, state: relayed ? "completed" : "failed" });
+      const code = error instanceof RoleRunError ? error.code : undefined;
+      const label = relayed ? "Native handoff acknowledged by recipient" : code === "peer-not-sent"
+        ? "Native handoff sender stopped without calling SendMessage" : code === "peer-send-failed"
+        ? "Native SendMessage reported a failed handoff" : "SDK turn did not complete";
+      this.#event(input.relay ? "peer.complete" : "role.complete", label, role, input.taskId, undefined, {
+        ...scope, state: relayed ? "completed" : "failed",
+        ...(!relayed && (code === "peer-not-sent" || code === "peer-send-failed") ? { code } : {})
+      });
       if (role === "router") await this.#closeRouter(requestStopped(error));
       if (!relayed && error instanceof RoleRunError && error.availability) this.ledger.setModelAvailability(error.availability);
       throw error;
@@ -1390,9 +1415,9 @@ export class CCApplication {
 
   #event(kind: string, label: string, role?: Role, taskId?: string, ms?: number, trace?: Partial<TraceEvent>) {
     const at = new Date(trace?.at ?? Date.now()).toISOString();
-    const { id = randomUUID(), traceId, state, channelOrigin, sharedRouterTraceId } = trace ?? {};
+    const { id = randomUUID(), traceId, state, code, channelOrigin, sharedRouterTraceId } = trace ?? {};
     const timingMs = ms !== undefined && ms >= 0 ? ms : undefined;
-    this.#recordEvents([{ id, kind, label, at, role, taskId, traceId, state, timingMs, channelOrigin, sharedRouterTraceId,
+    this.#recordEvents([{ id, kind, label, at, role, taskId, traceId, state, code, timingMs, channelOrigin, sharedRouterTraceId,
       timingSource: timingMs === undefined ? undefined : "host" }]);
   }
 
