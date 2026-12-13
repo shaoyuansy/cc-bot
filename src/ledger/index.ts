@@ -479,7 +479,7 @@ export class TaskLedger {
         this.#sameSession(task, "work", event.sessionId);
         task.phase = "completed";
         task.work = { eventId: event.id, sessionId: event.sessionId, result: event.result, instruction: event.instruction,
-          ...(event.artifact && { artifact: event.artifact }), at };
+          ...(event.artifact && { artifact: event.artifact }), ...(event.memoryEvidence && { memoryEvidence: event.memoryEvidence }), at };
         task.review = undefined;
         task.interruption = undefined;
         return;

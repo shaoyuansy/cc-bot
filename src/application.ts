@@ -15,12 +15,13 @@ import type { PeerPublisherProgress, RoleRunOptions, RoleResult } from "./role-r
 import type { Role } from "./runtime.ts";
 import type { RouterMemoryChange } from "./knowledge/index.ts";
 import { formatRoleGuidance, formatTurn } from "./turn.ts";
+import { reviewAgents } from "./review/roles.ts";
 import type { RolePrinciple, Turn } from "./turn.ts";
 
 export interface ApplicationOptions extends Omit<RoleRunOptions, "role" | "resume" | "outputFormat" | "resources" | "guidance" | "hooks" | "agents"> {
   channels: ChannelGateway;
   ledger: TaskLedger;
-  resources?: (role: Role) => Promise<{ sdk: RoleRunOptions["resources"]; indexes?: string[]; hooks?: RoleRunOptions["hooks"]; principles?: readonly RolePrinciple[]; operatorPrinciples?: string }>;
+  resources?: (role: Role) => Promise<{ sdk: RoleRunOptions["resources"]; indexes?: string[]; hooks?: RoleRunOptions["hooks"]; principles?: readonly RolePrinciple[]; operatorPrinciples?: string; memoryDirectory?: string }>;
   run?: typeof runRole;
   stageRouterMemory?: (changes: readonly RouterMemoryChange[]) => Promise<void>;
   eventHistory?: ConsoleHistory;
@@ -152,9 +153,9 @@ const dispatchGuide = [
 ].join("\n");
 const workArtifactGuide = 'If completing a file for delivery, append one plain final line <work-artifact>{"name":"relative/path","kind":"file"}</work-artifact> to your result, using the exact path relative to this task workspace and kind "image" for an image. Omit the line for a text-only result or scratch files.';
 const scopedSamples = "When the request explicitly supplies sample data for a bounded test, use those inputs as the test evidence. For real work, verify against the sources the task requires.";
-const workGuide = "Prepare the requested result for Router. Router handles the final reply to the requester and verifies its receipt after review. "
+const workGuide = "Prepare the requested result for Router. Router handles the final reply to the requester and verifies its receipt after review. When a shared convention affects your execution or verification, cite the relevant memory entry and report the environment or resource actually used with the evidence that confirms it. "
   + scopedSamples + " " + workArtifactGuide;
-const reviewGuide = "Judge the Work result against the original request and linked requirement updates. The assigned Work instruction describes this run; it does not replace the task's acceptance criteria. This review happens before any final Router delivery. Assess the proposed response or artifact now; Router sends it and verifies the receipt after approval. If Work itself was assigned an external action, check its evidence and flag it if incomplete. " + scopedSamples + " Open the reported artifacts or evidence needed to check the result. If you approve a work artifact for delivery, return artifact with the exact task-relative path and kind of the file you checked. If unacceptable, return the exact missing condition and what to verify after rework. Do not contact the channel.";
+const reviewGuide = "Judge the Work result against the original request and linked requirement updates. The assigned Work instruction describes this run; it does not replace the task's acceptance criteria. This review happens before any final Router delivery. Assess the proposed response or artifact now; Router sends it and verifies the receipt after approval. If Work itself was assigned an external action, check its evidence and flag it if incomplete. " + scopedSamples + " Open the reported artifacts or evidence needed to check the result. If you approve a work artifact for delivery, return artifact with the exact task-relative path and kind of the file you checked. If unacceptable, return the exact missing condition and what to verify after rework. Do not contact the channel. Use the native Agent tool to invoke only the relevant official specialists for code changes (a PR is not needed). When execution or acceptance depends on shared conventions, invoke memory-use-reviewer with the recorded Work-time memory basis and execution evidence. Independent checks can run in parallel; synthesize one evidence-based verdict. Never treat a missing memory read as proof of a violation.";
 
 function workCompletion(text: string): { result: string; artifact?: WorkArtifact } {
   const marker = /(?:^|\r?\n)<work-artifact>([^\r\n]*)<\/work-artifact>\s*$/u.exec(text);
@@ -1198,13 +1199,13 @@ export class CCApplication {
         if (sessionId) this.ledger.record(task.id, { kind: "link-session", role: "work", sessionId });
         if (error instanceof RoleRunError && error.previousResult)
           this.ledger.record(task.id, { kind: "work-complete", sessionId: error.previousResult.sessionId,
-            ...workCompletion(error.previousResult.text), instruction });
+            ...workCompletion(error.previousResult.text), instruction, memoryEvidence: error.previousResult.memoryEvidence });
         this.ledger.record(task.id, { kind: "interrupted", sessionId, ...roleInterruption(error) });
         throw error;
       }
       this.ledger.record(task.id, {kind:"link-session",role:"work",sessionId:workResult.sessionId});
       const completed = this.ledger.record(task.id, { kind: "work-complete", sessionId: workResult.sessionId,
-        ...workCompletion(workResult.text), instruction });
+        ...workCompletion(workResult.text), instruction, memoryEvidence: workResult.memoryEvidence });
       this.#event("work.recorded", "Work result persisted", "work", task.id, undefined,
         { id: "work:" + completed.work!.eventId, traceId });
       if (workResult.supplementInterruption) {
@@ -1250,9 +1251,12 @@ export class CCApplication {
           ...(declared ? ["Work deliverable: " + JSON.stringify(declared),
             ...(artifact ? ["Use native Read on " + artifact.path] : [])] : [])
         ];
+        const memoryBasis = work.memoryEvidence
+          ? ["Work-time injected principles and confirmed native memory reads: " + JSON.stringify(work.memoryEvidence)]
+          : ["No Work-time memory trace is recorded for this result. Current memory is not proof of what was in effect."];
         const review = await this.#role("review", resume ? {
           objective: "Continue the unfinished review of the same Work result already received in this session. Use the recorded request and findings; continue incomplete native Workflow checks from their original run.", message: task.title,
-          evidence: deliverable
+          evidence: [...deliverable, ...memoryBasis]
         } : {
           objective: "Review the Work result against the task.",
           message: original ? original.message.text || (original.message.attachments?.length
@@ -1265,7 +1269,7 @@ export class CCApplication {
               source: sourceOf(entry), revision: entry.message.revision, text: entry.message.text
             })),
             ...(work.instruction ? ["Assigned Work instruction: " + work.instruction] : []),
-            ...deliverable, "Work result to verify: " + work.result
+            ...deliverable, ...memoryBasis, "Work result to verify: " + work.result
           ]
         }, { taskId: task.id, traceId, schema: reviewSchema, guidance: reviewGuide, resume, receivedSessionEventId,
           handoff: resume ? undefined : { taskId: task.id, sessionId: work.sessionId, from: "work" } });
@@ -1478,11 +1482,18 @@ export class CCApplication {
     const scope = { traceId: input.traceId };
     this.#event(input.relay ? "peer.relay" : "role.start", input.relay ? "Native handoff sender started" : "SDK role turn started",
       role, input.taskId, undefined, scope);
+    const workTaskId = role === "work" && !input.relay ? input.taskId : undefined;
+    const memoryReadCalls = new Map<string, string>();
+    const confirmedMemoryReads = new Set<string>();
+    const memoryDirectory = workTaskId && resources?.memoryDirectory;
+    const memoryEvidence = () => memoryDirectory ? {
+      principles: (resources?.principles ?? []).filter(rule => !rule.roles || rule.roles.includes("work")).map(rule => rule.text),
+      reads: [...confirmedMemoryReads]
+    } : undefined;
     try {
       const sessionName = (input.relay ? "cc-publisher-" : "cc-") + id([dataDir, role, input.taskId ?? "main"]).slice(0, 12);
       let relayToolUseId: string | undefined;
       let relayRejected = false;
-      const workTaskId = role === "work" && !input.relay ? input.taskId : undefined;
       const relayHooks: RoleRunOptions["hooks"] = input.relay || input.supplementRelay || role === "router" ? { ...resources?.hooks, PreToolUse: [...(resources?.hooks?.PreToolUse ?? []), { matcher: "^SendMessage$", hooks: [async event => {
           const residentRelay = input.supplementRelay ?? (role === "router" ? this.#residentRelay : undefined);
           const payload = input.relay ?? residentRelay?.payload;
@@ -1506,7 +1517,7 @@ export class CCApplication {
           description: "Get current read-only task status, source metadata, and confirmed or unconfirmed receipts for your assigned task.",
           prompt: "You are the read-only Control facts specialist. Answer the question using only the provided facts. Point out what is not recorded.",
           tools: [], omitClaudeMd: true, model: "inherit"
-        } } : undefined,
+        } } : role === "review" && !input.relay ? reviewAgents : undefined,
         hooks: workTaskId ? { ...relayHooks, PreToolUse: [...(relayHooks?.PreToolUse ?? []), { matcher: "^Agent$", hooks: [async event => {
           if (event.hook_event_name !== "PreToolUse") return {};
           const request = event.tool_input as { subagent_type?: unknown };
@@ -1527,6 +1538,23 @@ export class CCApplication {
       const project = observeSdkEvents({ role, taskId: input.taskId, ...scope });
       const observe: NonNullable<Parameters<typeof runRole>[2]> = (event, readContext) => {
         this.#recordEvents(project(event));
+        if (memoryDirectory && event.type === "assistant" && !event.error) {
+          for (const block of event.message.content) {
+            if (block.type !== "tool_use" || block.name !== "Read") continue;
+            const file = (block.input as { file_path?: unknown })?.file_path;
+            if (typeof file !== "string") continue;
+            const within = relative(memoryDirectory, resolve(workspace, file));
+            if (within && !within.startsWith(".." + sep) && !isAbsolute(within) && within.endsWith(".md")) {
+              memoryReadCalls.set(block.id, within);
+            }
+          }
+        } else if (memoryDirectory && event.type === "user" && Array.isArray(event.message.content)) {
+          for (const block of event.message.content) if (block.type === "tool_result") {
+            const entry = memoryReadCalls.get(block.tool_use_id);
+            if (entry && !block.is_error) confirmedMemoryReads.add(entry);
+            memoryReadCalls.delete(block.tool_use_id);
+          }
+        }
         if (readContext && (role === "router" || role === "work") && event.type === "system" && event.subtype === "compact_boundary") {
           void readContext().then(usage => this.#recordEvents([{
             ...scope, id: event.uuid + ":window", role, taskId: input.taskId, kind: "session.context",
@@ -1598,8 +1626,11 @@ export class CCApplication {
       }
       this.#event(input.relay ? "peer.complete" : "role.complete", input.relay ? "Native handoff sender finished" : "SDK role turn finished",
         role, input.taskId, Math.round(output.durationMs), { ...scope, state: "completed" });
-      return output;
+      return { ...output, ...(memoryDirectory && { memoryEvidence: memoryEvidence() }) };
     } catch (error) {
+      if (memoryDirectory && error instanceof RoleRunError && error.previousResult) {
+        error.previousResult.memoryEvidence = memoryEvidence();
+      }
       const relayed = input.publisher?.signal.reason === controlRelayReceived;
       const code = error instanceof RoleRunError ? error.code : undefined;
       const label = relayed ? "Native handoff acknowledged by recipient" : code === "peer-not-sent"

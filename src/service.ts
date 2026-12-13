@@ -50,7 +50,7 @@ export async function startService(options: ServiceOptions) {
       const principles = await knowledge.readPrinciples();
       return {
         sdk, indexes: [guidance, ...indexPaths.map(path => "Use SDK Read when needed for this index: " + path)],
-        hooks, operatorPrinciples: role === "router" ? custom : undefined,
+        hooks, memoryDirectory: knowledge.memoryDir, operatorPrinciples: role === "router" ? custom : undefined,
         principles: role === "work" && custom?.trim() ? [...principles, { text: custom, roles: ["work"] as const }] : principles
       };
     }
