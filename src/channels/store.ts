@@ -59,6 +59,8 @@ export class ChannelStore {
         handed_off_at INTEGER, acknowledged INTEGER NOT NULL DEFAULT 0,
         UNIQUE (channel, conversation_id, message_id, kind, revision)
       );
+      CREATE INDEX IF NOT EXISTS channel_inbox_recent ON channel_inbox (channel, conversation_id, received_at);
+      CREATE INDEX IF NOT EXISTS channel_inbox_timeline ON channel_inbox (channel, conversation_id, sequence);
       CREATE INDEX IF NOT EXISTS channel_inbox_pending ON channel_inbox (sequence) WHERE acknowledged = 0;
       CREATE TABLE IF NOT EXISTS channel_control_lookup (
         sequence INTEGER PRIMARY KEY,
@@ -167,8 +169,9 @@ export class ChannelStore {
     const params = [channel, conversationId, at ?? Number.MAX_SAFE_INTEGER] as const;
     const filter = `channel = ? AND conversation_id = ? AND sequence <= ? AND kind = 'message'
       AND NOT (${superseded("inbox")})`;
-    const { total, revision } = this.#db.prepare(`SELECT count(*) AS total, coalesce(max(sequence), 0) AS revision
-      FROM channel_inbox AS inbox WHERE ${filter}`).get(...params) as {total:number; revision:number};
+    const { total } = this.#db.prepare(`SELECT count(*) AS total FROM channel_inbox AS inbox WHERE ${filter}`).get(...params) as {total:number};
+    const { revision } = this.#db.prepare("SELECT coalesce(max(sequence), 0) AS revision FROM channel_inbox WHERE channel = ? AND conversation_id = ?")
+      .get(channel, conversationId) as {revision:number};
     const rows = this.#db.prepare(`SELECT sequence, body, received_at, stored_at, handed_off_at, acknowledged
       FROM channel_inbox AS inbox WHERE ${filter} ORDER BY sequence DESC LIMIT ? OFFSET ?`)
       .all(...params, limit, offset) as Row[];

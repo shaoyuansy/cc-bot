@@ -1,6 +1,6 @@
 
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { lstat, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
@@ -133,7 +133,7 @@ export async function inventory(...dirs: string[]) {
     .map(x => ({ kind: "memory" as const, path: join(dirs[0]!, x.name), name: basename(x.name, ".md") })),
   ...skill!.filter(x => x.isDirectory()).map(x => ({ kind: "skill" as const, path: join(dirs[1]!, x.name, "SKILL.md"), name: x.name }))];
   return (await Promise.all(rows.map(async row => {
-    const link = await stat(row.path).catch((error: NodeJS.ErrnoException) => {
+    const link = await lstat(row.path).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return undefined;
       throw error;
     });
@@ -168,7 +168,11 @@ export function createAppearance(path: string) {
         if (prior.version !== input.expectedVersion) return webError(409, "SETTINGS_VERSION_CONFLICT");
         if (typeof input.name !== "string" || !input.name.trim() || input.name.length > 80 || typeof input.icon !== "string" ||
           !["moon", "star", "robot", "leaf"].includes(input.icon)) return webError(400, "SETTINGS_INPUT_INVALID");
-        await writeFile(path, JSON.stringify({ name: input.name.trim(), icon: input.icon }), { mode: 0o600 });
+        const temp = path + "." + randomUUID() + ".tmp";
+        try {
+          await writeFile(temp, JSON.stringify({ name: input.name.trim(), icon: input.icon }), { mode: 0o600, flag: "wx" });
+          await rename(temp, path);
+        } finally { await unlink(temp).catch(() => {}); }
         return get();
       });
       pending = action.catch(() => {});

@@ -6,7 +6,7 @@ import { Loading, Notice } from './components/Shared';
 import './styles/feedback.css';
 
 type Feedback = { id: string; state: 'collecting' | 'editing' | 'ready' | 'failed' | 'submitting' | 'submitted' | 'unknown'; title: string; body: string; evidence?: string; target: string; error?: string; url?: string };
-type Destination = { target: string; model: string | null; revision?: string; endpoint?: string };
+type Destination = { target: string; model: string | null; revision?: string; endpoint?: string; submissionAvailable?: boolean };
 const diagnosisErrors: Record<string, string> = {
   FEEDBACK_MODEL_TIMEOUT: '模型请求超时，未生成诊断。',
   FEEDBACK_DIAGNOSIS_DEADLINE: '本次诊断达到 15 分钟时限，已停止。',
@@ -18,7 +18,7 @@ const diagnosisErrors: Record<string, string> = {
   FEEDBACK_MODEL_EMPTY: '模型未返回可用的诊断。',
 };
 
-export const feedbackImageNotice = '图片在 GitHub 页面中手动粘贴或拖入，不会由 Night Bot 读取、上传或发送给 Pi。图片可能包含隐私，无法保证自动脱敏，请先遮盖敏感信息。发布前请在 GitHub 核对正文和图片，最终提交后可能公开可见。';
+export const feedbackImageNotice = '图片在 GitHub 页面中手动粘贴或拖入，不会由 CC Bot 读取、上传或发送给模型。图片可能包含隐私，无法保证自动脱敏，请先遮盖敏感信息。发布前请在 GitHub 核对正文和图片，最终提交后可能公开可见。';
 
 export default function FeedbackPage() {
   const destination = useResource<Destination>('/feedback');
@@ -90,10 +90,10 @@ export default function FeedbackPage() {
     if (!record || record.state !== 'ready' || !nativeImages || !confirm || busy || submitAttempted || editDraft !== null) return;
     // Lock the API route before opening; only an explicit button can hand off.
     setNativeOpened(true); setCopyStatus('');
-    window.open('https://github.com/zzusp/night-bot/issues/new', '_blank', 'noopener,noreferrer');
+    window.open('https://github.com/zzusp/cc-bot/issues/new', '_blank', 'noopener,noreferrer');
   };
   const submit = async () => {
-    if (nativeImages || nativeOpened) return;
+    if (nativeImages || nativeOpened || destination.data?.submissionAvailable === false) return;
     if (!record || record.state !== 'ready' || editDraft !== null || !confirm || busy || submitAttempted || submitLock.current || revokeLock.current || editLock.current) return;
     submitLock.current = true;
     setSubmitAttempted(true); setBusy(true); setError('');
@@ -113,7 +113,7 @@ export default function FeedbackPage() {
       if (!mounted.current) return;
       setRecord(current);
       if (current.state === 'ready') { submitLock.current = false; setSubmitAttempted(false); setError('尚未提交。请重新检查当前内容，再明确确认。'); }
-      else if (current.state === 'submitted' && current.url && /^https:\/\/github\.com\/zzusp\/night-bot\/issues\/\d+$/.test(current.url)) { setUrl(current.url); setError(''); }
+      else if (current.state === 'submitted' && current.url && /^https:\/\/github\.com\/zzusp\/cc-bot\/issues\/\d+$/.test(current.url)) { setUrl(current.url); setError(''); }
       else setError('提交状态仍未确认，请到目标仓库核对；不会重复提交。');
     } catch { if (mounted.current) setError('暂时无法核对提交状态，请稍后重新核对。'); }
     finally { if (mounted.current) setBusy(false); }
@@ -121,6 +121,7 @@ export default function FeedbackPage() {
   return <div className="page-content feedback-page">
     {destination.error && <Notice read error={destination.error} onRetry={destination.refresh} />}
     {!destination.data && destination.loading && <Loading />}
+    {destination.data?.submissionAvailable === false && <p role="status">当前实例只生成反馈草稿，不会把内容提交到 GitHub。需要发布时可复制草稿，自己到目标仓库确认并提交。</p>}
     <section className="settings-card"><form noValidate onSubmit={event => { event.preventDefault(); void collect(); }}>
       <label htmlFor="feedback-title">标题</label><input ref={titleInput} id="feedback-title" maxLength={160} value={title} disabled={busy || !!record || requestLock.current} onChange={event => setTitle(event.target.value)} aria-describedby={error ? 'feedback-error' : undefined} />
       <label htmlFor="feedback-description">问题详情</label><textarea className="resize-none" id="feedback-description" rows={7} maxLength={6000} value={description} disabled={busy || !!record || requestLock.current} onChange={event => setDescription(event.target.value)} placeholder="发生了什么、操作步骤、期望结果" />
@@ -157,9 +158,9 @@ export default function FeedbackPage() {
             <Button disabled={busy || submitAttempted || editDraft !== null} onClick={() => void copyField('body')}>复制完整正文</Button>
             <Button variant="primary" disabled={!confirm || busy || submitAttempted || editDraft !== null} onClick={openGitHub}>打开 GitHub 编辑页 ↗</Button>
           </div>
-          <p>{nativeOpened ? '已转入 GitHub 手动提交，本次反馈不会再经 API 提交。若未弹出编辑页，请允许浏览器弹窗后重试；请在 GitHub 完成并核对 Issue。' : 'Night Bot 不会创建 Issue；关闭或返回此页不会自动提交。'}</p>
+          <p>{nativeOpened ? '已转入 GitHub 手动提交，本次反馈不会再经 API 提交。若未弹出编辑页，请允许浏览器弹窗后重试；请在 GitHub 完成并核对 Issue。' : 'CC Bot 不会创建 Issue；关闭或返回此页不会自动提交。'}</p>
           {copyStatus && <p role="status">{copyStatus}</p>}
-        </div> : <Button variant="primary" disabled={!confirm || submitAttempted || editDraft !== null} busy={busy} onClick={() => void submit()}>确认提交 Issue</Button>}
+        </div> : <Button variant="primary" disabled={!confirm || submitAttempted || editDraft !== null || destination.data?.submissionAvailable === false} busy={busy} onClick={() => void submit()}>确认提交 Issue</Button>}
       </>}
     </section>}
     {record?.evidence && <section className="settings-card feedback-preview" aria-label="本次诊断证据">

@@ -1,5 +1,6 @@
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { CCApplication } from "../application.ts";
 import type { ChannelGateway } from "../channels/gateway.ts";
@@ -11,6 +12,7 @@ import type { TaskLedger } from "../ledger/index.ts";
 import type { Task } from "../ledger/types.ts";
 import type { ConsoleEvent } from "./index.ts";
 import type { ConsoleHistory } from "./history.ts";
+import { attachmentKey } from "../channels/material.ts";
 import { createAppearance, inventory, revisionOf, type WebAPI, webError } from "./web.ts";
 
 export const webRoom = "primary";
@@ -22,12 +24,22 @@ const writtenBody = (e: InboxEntry) => ({
   id: e.message.messageId, role: e.message.own ? "assistant" : "user", text: e.message.text,
   senderName: e.message.senderName, createdAt: new Date(e.message.occurredAt).toISOString(),
   ...(!e.message.own && e.message.channel === webChannel && { requestId: e.message.messageId }),
+  ...(e.message.attachments?.some(x => x.name && x.mediaType && x.bytes) && { attachments: e.message.attachments
+    .filter(x => x.name && x.mediaType && x.bytes)
+    .map(({name, mediaType, bytes}) => ({ name, mediaType, bytes })) }),
   ...(e.disposition && { status: "failed", failure: { reason: e.disposition } })
 });
 
-export function createWebChannel(store: ChannelStore): ChannelAdapter {
+const materialDir = (dataDir: string) => join(dataDir, "console-materials");
+export function createWebChannel(store: ChannelStore, dataDir: string): ChannelAdapter {
   return {
     id: webChannel,
+    receiveResource({ channel, conversationId, messageId, attachment }) {
+      const row = store.message(channel, conversationId, messageId, true);
+      if (channel !== webChannel || conversationId !== webRoom || !row?.message.attachments?.some(x => x.id === attachment.id))
+        throw new Error("Web attachment is not part of this source message");
+      return readFile(join(materialDir(dataDir), attachmentKey({ channel, conversationId, messageId, attachmentId: attachment.id })));
+    },
     async send(intent) {
       const { id, channel, conversationId, text, replyTo } = intent;
       if (conversationId !== webRoom || intent.file) return { id, channel, conversationId, state: "failed" };
@@ -111,25 +123,36 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       });
   };
   const knownChannels = adapters.map(adapter => adapter.id);
+  const ingressErrors = new Set<string>();
+  const feedback = new Map<string, { id: string; title: string; body: string; state: "ready"; target: string }>();
+  const configuredRooms = (id: string): string[] => {
+    if (id === "feishu") return (options.env?.CC_FEISHU_RECOVERY_ROOMS ?? "").split(",").map(r => r.trim()).filter(Boolean);
+    if (id !== "dingtalk") return [];
+    const configured: unknown = JSON.parse(options.env?.CC_DINGTALK_SUBSCRIPTIONS ?? "[]");
+    return Array.isArray(configured) ? configured.flatMap(room => typeof room?.conversationId === "string" ? [room.conversationId] : []) : [];
+  };
   const listChannels = async () => {
     const custom = await names();
     return knownChannels.map(channelId => {
       const intake = channels.store.intake(channelId);
       const adapter = adapters.find(x => x.id === channelId)!;
       const web = channelId === webChannel;
-      return { channelId, type: web ? "web-console" : channelId === "dingtalk" ? "dingtalk-dws" : channelId,
+      const issue = ingressErrors.has(channelId);
+      const savedVersion = revisionOf(JSON.stringify([channelId, intake.pausedAt ?? null]));
+      return { channelId, savedVersion, configurationSource: "runtime", type: web ? "web-console" : channelId === "dingtalk" ? "dingtalk-dws" : channelId,
         name: web ? custom[webKey] || "Web" : channelId === "dingtalk" ? "DingTalk" : channelId === "feishu" ? "Feishu" : channelId,
         enabled: true, connected: web || undefined, connectionState: intake.paused ? "paused" : web ? "ready" : "unknown",
-        ingress: { supported: !web, available: !web, backfill: adapter.history ? "history" : "none",
-          requestedPaused: intake.paused, state: intake.paused ? "paused" : web ? "unavailable" : "receiving", errorCode: null } };
+        ingress: { supported: !web, available: !web, backfill: adapter.history && configuredRooms(channelId).length ? "history" : "none",
+          requestedPaused: intake.paused, state: issue ? "error" : intake.paused ? "paused" : web ? "unavailable" : "receiving",
+          errorCode: issue ? "CHANNEL_HISTORY_RECOVERY_FAILED" : null } };
     });
   };
   const operator = options.env?.CC_BOT_CONSOLE_OPERATOR || "Operator";
   const taskAt = (id: string) => ledger.task(decodeURIComponent(id)) ?? webError(404, "TASK_NOT_FOUND");
   const contexts = (scope: "router" | "work", task?: Task) => {
-    const h = history.page();
-    const e = h.events.find(x => x.role === scope && (!task || x.taskId === task.id) && x.contextWindow);
-    const provider = h.events.find(x => x.role === scope && (!task || x.taskId === task.id) && x.usage?.source === "provider" && x.usage.inputTokens);
+    const h = history.pageScope(scope, { taskId: task?.id, limit: 50 });
+    const e = h.events.find(x => x.contextWindow);
+    const provider = h.events.find(x => x.usage?.source === "provider" && x.usage.inputTokens);
     const token = e?.contextWindow;
     return token ? { status: "ready", basis: scope === "router" ? "router-request-estimate" : "work-request-estimate",
       tokens: token.estimatedTokens, contextWindow: token.maxTokens, requestAt: e.at,
@@ -153,7 +176,8 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     }
     if (get && path === "/settings") {
       const model = options.model || options.env?.CC_BOT_MODEL || "";
-      return ok({ appearance: await appearance.get(), version: revisionOf(model), model: { provider: "claude", model, api: "sdk", baseURL: "" },
+      const brand = await appearance.get();
+      return ok({ appearance: brand, version: brand.version, model: { provider: "claude", model, api: "sdk", baseURL: "" },
         roleModels: { catalog: [], roles: [] }, secrets: {
           model: { configured: !!(options.env?.ANTHROPIC_API_KEY || options.env?.ANTHROPIC_AUTH_TOKEN), writable: false, source: "environment" },
           github: { configured: false, writable: false, source: "not-configured" }
@@ -196,6 +220,56 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       return ok(page(rows, Math.min(offset, Math.floor(Math.max(rows.length - 1, 0) / limit) * limit), limit));
     }
     if (get && path === "/channels") return ok({ items: await listChannels() });
+    if (get && path === "/settings/channels") {
+      const rows = await listChannels();
+      return ok({ version: revisionOf(JSON.stringify(rows.map(x => x.channelId))),
+        items: rows.map(x => ({ type: x.type, name: x.name, configurable: false, fields: null })),
+        channels: rows.map(x => ({ type: x.type, channelId: x.channelId, enabled: x.enabled, editable: false, config: null })) });
+    }
+    const ingress = /^\/channels\/([^/]+)\/ingress$/.exec(path);
+    if (method === "POST" && (ingress || path === "/channels/ingress")) {
+      const channel = decodeURIComponent(ingress?.[1] ?? query.get("channelId") ?? "");
+      if (channel === webChannel || !knownChannels.includes(channel)) return webError(400, "CHANNEL_INGRESS_CONTROL_UNSUPPORTED");
+      const input = await body(), before = channels.store.intake(channel);
+      if (input.confirm !== true) return webError(400, "CHANNEL_INGRESS_CONFIRMATION_REQUIRED");
+      if (typeof input.paused !== "boolean") return webError(400, "CHANNEL_INGRESS_REQUEST_INVALID");
+      if (input.expectedVersion !== revisionOf(JSON.stringify([channel, before.pausedAt ?? null])))
+        return webError(409, "CHANNEL_RUNTIME_VERSION_CONFLICT");
+      const changed = before.paused !== input.paused;
+      if (input.paused) {
+        channels.store.pauseIntake(channel);
+        ingressErrors.delete(channel);
+      } else if (changed || ingressErrors.has(channel)) {
+        try { await channels.resumeIntake(channel, configuredRooms(channel)); ingressErrors.delete(channel); }
+        catch { ingressErrors.add(channel); }
+      }
+      return ok({ ok: true, changed, restartRequired: false, liveApplied: !ingressErrors.has(channel),
+        channel: (await listChannels()).find(x => x.channelId === channel) });
+    }
+    if (get && path === "/feedback") return ok({ target: "zzusp/cc-bot", model: null, submissionAvailable: false });
+    if (method === "POST" && path === "/feedback/draft") {
+      const input = await body();
+      if (typeof input.title !== "string" || typeof input.description !== "string" || !input.title.trim() || !input.description.trim() ||
+          input.title.length > 160 || input.description.length > 6000) return webError(400, "FEEDBACK_INPUT_INVALID");
+      const row = { id: randomUUID(), state: "ready" as const, title: input.title.trim(), body: input.description.trim(), target: "zzusp/cc-bot" };
+      feedback.set(row.id, row);
+      return ok(row, 201);
+    }
+    const feedbackId = /^\/feedback\/([0-9a-f-]{36})$/.exec(path)?.[1];
+    if (feedbackId) {
+      const row = feedback.get(feedbackId);
+      if (!row) return webError(404, "FEEDBACK_NOT_FOUND");
+      if (get) return ok(row);
+      if (method === "DELETE") { feedback.delete(feedbackId); return ok({ ok: true }); }
+      if (method === "PATCH") {
+        const next = await body();
+        if (typeof next.title !== "string" || typeof next.body !== "string" || !next.title.trim() || !next.body.trim() ||
+            next.title.length > 160 || next.body.length > 48000) return webError(400, "FEEDBACK_INPUT_INVALID");
+        const updated = { ...row, title: next.title, body: next.body };
+        feedback.set(feedbackId, updated);
+        return ok(updated);
+      }
+    }
     if (get && path === "/conversations") return ok({ items: await listRooms() });
     const conversation = /^\/conversations\/([^/]+)\/(messages|name|tasks)(?:\/([^/]+))?$/.exec(path);
     if (conversation) {
@@ -261,14 +335,52 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     if (method === "POST" && path === "/chat") {
       const input = await body();
       if (input.conversationId !== webRoom) return webError(400, "WEB_CHAT_SINGLETON");
-      if (input.attachments !== undefined) return webError(400, "CHAT_ATTACHMENTS_UNAVAILABLE");
+
       if (typeof input.requestId !== "string" || !/^[0-9a-f-]{36}$/.test(input.requestId) ||
-          typeof input.text !== "string" || !input.text.trim() || Buffer.byteLength(input.text) > 64 * 1024)
+          typeof input.text !== "string" || Buffer.byteLength(input.text) > 64 * 1024)
         return webError(400, "INVALID_REQUEST");
-      const stored = channels.store.message(webChannel, webRoom, input.requestId);
-      if (stored && stored.message.text !== input.text) return webError(409, "ROUTER_OPERATOR_REQUEST_CONFLICT");
-      channels.receive({ channel: webChannel, conversationId: webRoom, messageId: input.requestId, senderId: "console-operator",
-        senderName: operator, text: input.text, occurredAt: Date.now(), revision: "original", kind: "message", origin: "live" });
+      const requestId = input.requestId;
+      const raw = input.attachments ?? [];
+      if (!Array.isArray(raw) || raw.length > 8) return webError(400, "CHAT_ATTACHMENTS_INVALID");
+      let total = 0;
+      const files = raw.map((value: { name?: unknown; mediaType?: unknown; data?: unknown } | null, index: number) => {
+        if (!value || typeof value.name !== "string" || !value.name.trim() || value.name.length > 255 ||
+          typeof value.mediaType !== "string" || !/^[a-z0-9][a-z0-9.+_-]{0,63}\/[a-z0-9][a-z0-9.+_-]{0,63}$/.test(value.mediaType) ||
+          typeof value.data !== "string" || !value.data.length) return webError(400, "CHAT_ATTACHMENTS_INVALID");
+        const buffer = Buffer.from(value.data, "base64");
+        if (!buffer.length || buffer.toString("base64") !== value.data) return webError(400, "CHAT_ATTACHMENTS_INVALID");
+        total += buffer.length;
+        if (total > 8 * 1024 * 1024) return webError(413, "CHAT_ATTACHMENTS_TOO_LARGE");
+        const id = revisionOf(JSON.stringify([index, value.name, value.mediaType, value.data]));
+        const entry = { id, name: value.name, mediaType: value.mediaType, bytes: buffer.length,
+          kind: value.mediaType.startsWith("image/") ? "image" as const : "file" as const };
+        return { buffer, entry };
+      });
+      if (!input.text.trim() && !files.length) return webError(400, "INVALID_REQUEST");
+      const attached = files.map(file => file.entry);
+      const source = { channel: webChannel, conversationId: webRoom, messageId: requestId };
+      const verify = () => {
+        const stored = channels.store.message(source.channel, source.conversationId, source.messageId);
+        if (stored && (stored.message.text !== input.text ||
+          JSON.stringify(stored.message.attachments?.map(x=>x.id) ?? []) !== JSON.stringify(attached.map(x=>x.id))))
+          return webError(409, "ROUTER_OPERATOR_REQUEST_CONFLICT");
+        return !!stored;
+      };
+      if (!verify() && files.length) {
+        const dir = materialDir(dataDir);
+        await mkdir(dir, { recursive: true });
+        for (const { buffer, entry } of files) {
+          const target = join(dir, attachmentKey({ ...source, attachmentId: entry.id }));
+          const temp = target + "." + randomUUID() + ".tmp";
+          try {
+            await writeFile(temp, buffer, { mode: 0o600, flag: "wx" });
+            await rename(temp, target);
+          } finally { await unlink(temp).catch(() => {}); }
+        }
+      }
+      if (!verify()) channels.receive({ ...source, senderId: "console-operator", senderName: operator,
+        text: input.text, occurredAt: Date.now(), revision: "original", kind: "message", origin: "live",
+        ...(attached.length && { attachments: attached }) });
       return ok({ conversationId: webRoom, accepted: true, status: "accepted" }, 202);
     }
     if (get && (path === "/evolution" || path.startsWith("/evolution/items/"))) {
@@ -293,10 +405,12 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     }
     function session(task?: Task) {
       const scope = task ? "work" : "router";
-      const rows = history.page(query.get("before") ?? undefined).events.filter(x => x.role === scope && (!task || task.id === x.taskId));
-      const active = app.snapshot().roles?.some(x => x.role === scope && x.status === "running") ?? false;
-      return { items: [...rows].reverse().map(projectEvent), total: rows.length, before: undefined, status: "ready", scope: "cc-sdk-observations",
-        sessionId: task?.sessions.work ?? null, live: { active, items: [] } };
+      const { events: rows, nextCursor, cursorUnavailable } = history.pageScope(scope, { taskId: task?.id, before: query.get("before") ?? undefined, limit });
+      if (cursorUnavailable) return webError(409, "SESSION_PAGE_STALE");
+      const active = task ? task.phase === "running" && !task.interruption
+        : app.snapshot().roles?.some(x => x.role === scope && x.status === "running") ?? false;
+      return { items: [...rows].reverse().map(projectEvent), total: rows.length, before: nextCursor, status: "ready",
+        scope: "cc-sdk-observations", sessionId: task?.sessions.work ?? null, live: { active, items: [] } };
     }
     return undefined;
   };

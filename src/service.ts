@@ -31,7 +31,7 @@ export async function startService(options: ServiceOptions) {
   const inbox = new ChannelStore(join(dataDir, "channels.sqlite"));
   const hasLegacyAssets = options.console && await access(new URL("index.html", consoleAssets)).then(() => true, () => false);
   const adapters = hasLegacyAssets && !options.adapters.some(adapter => adapter.id === "web")
-    ? [...options.adapters, createWebChannel(inbox)] : options.adapters;
+    ? [...options.adapters, createWebChannel(inbox, dataDir)] : options.adapters;
   const channels = new ChannelGateway({ store: inbox, adapters, onInboxAdded: wakeRouter });
   const ledger = new TaskLedger(join(dataDir, "tasks.sqlite"));
   for (const task of ledger.tasks()) if (task.phase === "running" && !task.interruption) {

@@ -13,6 +13,8 @@ export class ConsoleHistory {
   readonly #trace: StatementSync;
   readonly #event: StatementSync;
   readonly #receiptEvents: StatementSync;
+  readonly #scope: StatementSync;
+  readonly #scopeTask: StatementSync;
   #writeFailed = false;
 
   constructor(path: string) {
@@ -26,6 +28,8 @@ export class ConsoleHistory {
         event TEXT NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS console_events_trace ON console_events (json_extract(event, '$.traceId'), seq);
+      CREATE INDEX IF NOT EXISTS console_events_role ON console_events (json_extract(event, '$.role'), seq);
+      CREATE INDEX IF NOT EXISTS console_events_task ON console_events (json_extract(event, '$.taskId'), json_extract(event, '$.role'), seq);
     `);
     this.#insert = this.#db.prepare("INSERT INTO console_events(id, event) VALUES (?, ?) ON CONFLICT(id) DO NOTHING");
     this.#trim = this.#db.prepare("DELETE FROM console_events WHERE seq <= ?");
@@ -33,6 +37,8 @@ export class ConsoleHistory {
     this.#cursor = this.#db.prepare("SELECT seq FROM console_events WHERE id = ?");
     this.#older = this.#db.prepare("SELECT event FROM console_events WHERE seq < ? ORDER BY seq DESC LIMIT ?");
     this.#trace = this.#db.prepare("SELECT event FROM console_events WHERE json_extract(event, '$.traceId') = ? AND seq < ? ORDER BY seq DESC LIMIT ?");
+    this.#scope = this.#db.prepare("SELECT event FROM console_events WHERE json_extract(event, '$.role') = ? AND seq < ? ORDER BY seq DESC LIMIT ?");
+    this.#scopeTask = this.#db.prepare("SELECT event FROM console_events WHERE json_extract(event, '$.taskId') = ? AND json_extract(event, '$.role') = ? AND seq < ? ORDER BY seq DESC LIMIT ?");
     this.#event = this.#db.prepare("SELECT event FROM console_events WHERE id = ?");
     this.#receiptEvents = this.#db.prepare(`SELECT id, json_extract(event, '$.kind') AS kind, json_extract(event, '$.at') AS at
       FROM console_events WHERE id GLOB 'receipt:*' ORDER BY seq DESC LIMIT 400`);
@@ -70,6 +76,15 @@ export class ConsoleHistory {
       : cursor ? this.#older.all(cursor.seq, eventPageSize + 1) : this.#recent.all(eventPageSize + 1);
     const events = rows.slice(0, eventPageSize).map(row => JSON.parse(row.event as string) as ConsoleEvent);
     return { events, nextCursor: rows.length > eventPageSize ? events.at(-1)?.id : undefined };
+  }
+
+  pageScope(role: NonNullable<ConsoleEvent["role"]>, { taskId, before, limit }: { taskId?: string; before?: string; limit: number }): ConsoleHistoryPage {
+    const cursor = before === undefined ? undefined : this.#cursor.get(before);
+    if (before !== undefined && !cursor) return { events: [], cursorUnavailable: true };
+    const args = [role, cursor?.seq ?? Number.MAX_SAFE_INTEGER, limit + 1] as const;
+    const rows = taskId ? this.#scopeTask.all(taskId, ...args) : this.#scope.all(...args);
+    const events = rows.slice(0, limit).map(row => JSON.parse(row.event as string) as ConsoleEvent);
+    return { events, nextCursor: rows.length > limit ? events.at(-1)?.id : undefined };
   }
 
   recentReceipts(): NonNullable<ConsoleSnapshot["receipts"]> {

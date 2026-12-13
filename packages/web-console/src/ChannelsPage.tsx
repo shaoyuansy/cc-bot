@@ -189,9 +189,9 @@ function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingress
   };
   const reset = () => { setDraft(emptyChannel()); setErrors({}); setError(null); setFeedback(''); setSaved(false); setUnknownSave(null); };
   return <>
-    {editing ? <ActionMenu label={`渠道操作：${channelId}`} actions={[{ label: '编辑配置', onSelect: openDialog },
+    {editing ? <ActionMenu label={`渠道操作：${channelId}`} actions={[{ label: '编辑配置', onSelect: openDialog, disabled: channelStatus?.configurationSource === 'runtime', description: channelStatus?.configurationSource === 'runtime' ? '此渠道由运行配置管理。' : undefined },
       ...(onIngress && channelStatus ? [{ label: ingressPending ? '核对接收状态' : ingressAction(channelStatus), onSelect: onIngress, disabled: !ingressPending && !!ingressUnavailable(channelStatus), description: ingressPending ? '上次操作结果未确认，只读核对后才能继续。' : ingressUnavailable(channelStatus) }] : []),
-      ...(onDelete ? [{ label: '删除渠道', onSelect: onDelete, danger: true }] : [])]} />
+      ...(onDelete ? [{ label: '删除渠道', onSelect: onDelete, danger: true, disabled: channelStatus?.configurationSource === 'runtime', description: channelStatus?.configurationSource === 'runtime' ? '此渠道由运行配置管理。' : undefined }] : [])]} />
       : <button ref={addTriggerRef} type="button" className="channel-card channel-card--add" aria-haspopup="dialog" onClick={event => openDialog(event.currentTarget)}>
           <span className="channel-symbol" aria-hidden="true"><RiAddLine size={21} /></span><span>添加渠道</span>
         </button>}
@@ -375,7 +375,7 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
         : <ActionMenu label={`渠道操作：${item.channelId}`} actions={[
           { label: pendingIngress.has(item.channelId) ? '核对接收状态' : ingressAction(item), disabled: !pendingIngress.has(item.channelId) && !!ingressUnavailable(item), description: pendingIngress.has(item.channelId) ? '上次操作结果未确认，只读核对后才能继续。' : ingressUnavailable(item), onSelect: trigger => setIngressRequest({ item, trigger }) },
           { label: '编辑会话名称', disabled: !own.length, description: !conversations.data ? '会话列表暂不可用。' : !own.length ? '该渠道暂无会话。' : undefined, onSelect: trigger => { if (trigger && own.length) setRename({ item: own[0], choices: own.length > 1 ? own : undefined, trigger }); } },
-          { label: '删除渠道', danger: true, onSelect: trigger => setRemovalRequest({ item, trigger }) }]} />}</div>}
+          { label: '删除渠道', danger: true, disabled: item.configurationSource === 'runtime', description: item.configurationSource === 'runtime' ? '此渠道由运行配置管理。' : undefined, onSelect: trigger => setRemovalRequest({ item, trigger }) }]} />}</div>}
     </div>;})}<ChannelConfiguration addTriggerRef={addChannelTrigger} onSaved={channels.refresh} /></div>
     <div className="section-heading"><div><h2>渠道会话 <span>{!conversations.data ? '—' : items.length}</span></h2>{channel && <Badge>{channel}</Badge>}</div><Search value={search} onChange={setSearch} label="搜索会话" /></div>
     {conversations.error && <Notice error={conversations.error} onRetry={conversations.refresh} stale={!!conversations.data} />}

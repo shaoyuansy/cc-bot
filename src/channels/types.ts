@@ -9,6 +9,8 @@ export interface Attachment {
   id: string;
   kind: "image" | "file" | "audio" | "video";
   name?: string;
+  mediaType?: string;
+  bytes?: number;
   resourceType?: "mediaId" | "fileId";
 }
 
