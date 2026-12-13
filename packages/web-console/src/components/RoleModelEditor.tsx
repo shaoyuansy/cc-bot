@@ -7,7 +7,7 @@ import {Confirm} from './ConfirmDialog';
 const labels = {router:'Router',task:'任务执行'};
 const effortLabels:Record<string,string> = {'model-default':'模型默认',off:'关闭',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高'};
 const sourceLabels:Record<string,string> = {process:'进程环境', 'project-env':'安装环境文件', 'user-env':'用户环境文件',environment:'启动环境'};
-const describe = (selection:RoleModelSelection) => `${selection.provider} / ${selection.model} · ${effortLabels[selection.reasoningEffort??'model-default']??selection.reasoningEffort}`;
+const describe = (selection:RoleModelSelection) => `${selection.provider} / ${selection.model||'SDK 默认'} · ${effortLabels[selection.reasoningEffort??'model-default']??selection.reasoningEffort}`;
 const same = (a:RoleModelSelection,b:RoleModelSelection) => a.provider===b.provider&&a.model===b.model&&a.reasoningEffort===b.reasoningEffort;
 
 export function RoleModelEditor({state,catalog,version,onSaved,onReload,reloading,onStateChange}:{state:RoleModelState;catalog:RoleModelCatalog[];version:string;onSaved:()=>void;onReload:()=>void;reloading:boolean;onStateChange:(role:string,dirty:boolean,busy:boolean,locked?:boolean)=>void}) {
@@ -18,7 +18,8 @@ export function RoleModelEditor({state,catalog,version,onSaved,onReload,reloadin
  useEffect(()=>{onStateChange(state.role,dirty,busy,locked);return()=>onStateChange(state.role,false,false)},[state.role,dirty,busy,locked,onStateChange]);
  const label=labels[state.role],prefix=`role-${state.role}`,stale=dirty&&draftVersion!==version;
  const provider=catalog.find(row=>row.provider===draft.provider),model=provider?.models.find(row=>row.id===draft.model),effort=draft.reasoningEffort??'model-default';
- const invalid=!model||effort!=='model-default'&&!model.reasoningEfforts.includes(effort),disabled=busy||locked||stale||!!pendingVersion;
+ const managed=state.editable===false;
+ const invalid=!model||effort!=='model-default'&&!model.reasoningEfforts.includes(effort),disabled=managed||busy||locked||stale||!!pendingVersion;
  const change=(selection:RoleModelSelection)=>{setDraft(selection);if(!dirty)setDraftVersion(version);setDirty(true);setError('');setFeedback('')};
  const save=async()=>{
   if(inFlight.current||disabled||invalid)return;
@@ -43,9 +44,10 @@ export function RoleModelEditor({state,catalog,version,onSaved,onReload,reloadin
  };
  return <section className="settings-card settings-role-card" aria-labelledby={`${prefix}-title`}>
   <h2 id={`${prefix}-title`}>{label}</h2>
-  {!state.nextStart&&!state.environmentOverrides.length&&<p role="alert">无法核验下次启动模型，请检查路由与推理深度配置。</p>}
+  {managed&&<p>当前模型：{describe(state.running)}。Router 与执行会话使用同一套 SDK 启动配置，网页只读。</p>}
+  {!managed&&!state.nextStart&&!state.environmentOverrides.length&&<p role="alert">无法核验下次启动模型，请检查路由与推理深度配置。</p>}
   {state.restartRequired&&<Badge tone="warning">待重启</Badge>}
-  {state.environmentOverrides.length>0&&<div className="role-model-environment"><p>环境变量优先于保存配置，重启仍会覆盖对应字段。请修改或移除环境变量后再重启。</p>{state.nextStart?<p>按当前环境重启：{describe(state.nextStart)}</p>:<p role="alert">当前环境变量与保存配置不兼容，需修改或移除后才能正常启动。</p>}<ul>{state.environmentOverrides.map(item=><li key={item.name}>{item.name} · {sourceLabels[item.source]??'启动环境'}</li>)}</ul></div>}
+  {!managed&&state.environmentOverrides.length>0&&<div className="role-model-environment"><p>环境变量优先于保存配置，重启仍会覆盖对应字段。请修改或移除环境变量后再重启。</p>{state.nextStart?<p>按当前环境重启：{describe(state.nextStart)}</p>:<p role="alert">当前环境变量与保存配置不兼容，需修改或移除后才能正常启动。</p>}<ul>{state.environmentOverrides.map(item=><li key={item.name}>{item.name} · {sourceLabels[item.source]??'启动环境'}</li>)}</ul></div>}
   <form noValidate onKeyDown={event=>{if(event.key==='Enter'&&(event.nativeEvent.isComposing||event.nativeEvent.keyCode===229))event.preventDefault()}} onSubmit={event=>{event.preventDefault();if(disabled)return;if(invalid){setError('请选择此路由支持的模型与推理深度。');document.getElementById(`${prefix}-model`)?.focus();return}setConfirm(true)}}>
    <div className="settings-role-fields"><div className="settings-field"><label htmlFor={`${prefix}-provider`}>{label}模型路由</label>
    <BoardSelect id={`${prefix}-provider`} value={draft.provider} disabled={disabled} aria-describedby={error ? `${prefix}-error` : undefined} onChange={event=>{const next=catalog.find(row=>row.provider===event.target.value);change({provider:event.target.value,model:next?.models[0]?.id??''})}}>
@@ -54,7 +56,7 @@ export function RoleModelEditor({state,catalog,version,onSaved,onReload,reloadin
    </BoardSelect>
    </div><div className="settings-field"><label htmlFor={`${prefix}-model`}>{label}模型</label>
    <BoardSelect id={`${prefix}-model`} value={draft.model} disabled={disabled||!provider?.models.length} aria-invalid={!!error&&invalid} aria-describedby={error ? `${prefix}-error` : undefined} onChange={event=>change({provider:draft.provider,model:event.target.value})}>
-    {!model&&<option value={draft.model} disabled>{draft.model||'未选择模型'}（不可用）</option>}
+    {!model&&<option value={draft.model} disabled>{managed&&!draft.model?'SDK 默认':(draft.model||'未选择模型')+'（不可用）'}</option>}
     {provider?.models.map(row=><option key={row.id} value={row.id}>{row.name===row.id?row.id:`${row.name} (${row.id})`}</option>)}
    </BoardSelect>
    </div><div className="settings-field"><label htmlFor={`${prefix}-effort`}>{label}推理深度</label>

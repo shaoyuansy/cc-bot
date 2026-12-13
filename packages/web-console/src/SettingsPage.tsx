@@ -70,10 +70,10 @@ export default function SettingsPage({onClose,registerClose}:{onClose?:()=>void;
   {query.loading&&!query.data?<Loading/>:query.data?<>
    <div className="settings-workspace-layout">
     <aside className="settings-sidebar"><h2 id="settings-modal-title" className="settings-sidebar-title">设置</h2><div className="settings-navigation" role="tablist" aria-label="设置分类" aria-orientation="vertical">
-     {sections.filter(item=>item.id!=='worklog'||query.data?.workLog).map(item=>{
+     {sections.map(item=>{
       const Icon=item.icon;
       return <button type="button" key={item.id} id={`settings-tab-${item.id}`} role="tab" aria-selected={section===item.id} aria-controls={`settings-panel-${item.id}`} tabIndex={section===item.id?0:-1} onClick={()=>setSection(item.id)} onKeyDown={event=>{
-       const available=sections.filter(item=>item.id!=='worklog'||query.data?.workLog);
+       const available=sections;
        const index=available.findIndex(tab=>tab.id===item.id);
        const next=event.key==='Home'?0:event.key==='End'?available.length-1:['ArrowDown','ArrowRight'].includes(event.key)?(index+1)%available.length:['ArrowUp','ArrowLeft'].includes(event.key)?(index+available.length-1)%available.length:-1;
        if(next<0)return;event.preventDefault();setSection(available[next].id);document.getElementById(`settings-tab-${available[next].id}`)?.focus();
@@ -94,9 +94,9 @@ export default function SettingsPage({onClose,registerClose}:{onClose?:()=>void;
      <div role="tabpanel" id="settings-panel-appearance" aria-labelledby="settings-tab-appearance" hidden={section!=='appearance'} tabIndex={0}><ReadErrorVisibility active={section==='appearance'}>
       <Configuration onStateChange={onRoleState} key={refreshKey} data={query.data} refresh={query.refresh} onReload={reload} reloading={query.loading||busyRoles}/>
      </ReadErrorVisibility></div>
-     {query.data.workLog&&<div role="tabpanel" id="settings-panel-worklog" aria-labelledby="settings-tab-worklog" hidden={section!=='worklog'} tabIndex={0}><ReadErrorVisibility active={section==='worklog'}>
-      <WorkLogEditor key={`work-log-${refreshKey}`} state={query.data.workLog} version={query.data.version} onSaved={query.refresh} onReload={reload} reloading={query.loading||busyRoles} onStateChange={onRoleState}/>
-     </ReadErrorVisibility></div>}
+     <div role="tabpanel" id="settings-panel-worklog" aria-labelledby="settings-tab-worklog" hidden={section!=='worklog'} tabIndex={0}><ReadErrorVisibility active={section==='worklog'}>
+      {query.data.workLog?<WorkLogEditor key={`work-log-${refreshKey}`} state={query.data.workLog} version={query.data.version} onSaved={query.refresh} onReload={reload} reloading={query.loading||busyRoles} onStateChange={onRoleState}/>:<section className="settings-card" aria-labelledby="work-log-title"><h2 id="work-log-title">每日工作日志</h2><p>当前 CC Bot 尚未接入自动工作日志。此设置不会创建定时任务，也不会自动写入日志。</p><form><fieldset disabled><label htmlFor="work-log-enabled">自动记录</label><BoardSelect id="work-log-enabled" value="unavailable" disabled><option value="unavailable">未支持</option></BoardSelect><label htmlFor="work-log-time">每天执行时间（24 小时制）</label><input id="work-log-time" placeholder="23:59"/><label htmlFor="work-log-timezone">执行时区（local = 服务器时区）</label><input id="work-log-timezone" placeholder="local / Asia/Shanghai"/><Button type="button" disabled>保存工作日志配置</Button></fieldset></form></section>}
+     </ReadErrorVisibility></div>
      <div role="tabpanel" id="settings-panel-credentials" aria-labelledby="settings-tab-credentials" hidden={section!=='credentials'} tabIndex={0}><ReadErrorVisibility active={section==='credentials'}>
       <SecretEditor key={`github-${refreshKey}`} kind="github" state={query.data.secrets.github} version={query.data.version} onSaved={query.refresh} onStateChange={onRoleState}/>
      </ReadErrorVisibility></div>
