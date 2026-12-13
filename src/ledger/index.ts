@@ -151,6 +151,20 @@ export class TaskLedger {
     return (rows as BodyRow[]).map(row => bodyOf<LedgerEvent>(row)!);
   }
 
+  workLogEvents(from: string, to: string) {
+    return this.#db.prepare(`
+      SELECT e.task_id AS taskId, json_extract(t.body, '$.title') AS title,
+        json_extract(e.body, '$.at') AS at, json_extract(e.body, '$.kind') AS kind,
+        json_extract(e.body, '$.accepted') AS accepted
+      FROM task_events e JOIN tasks t ON t.id=e.task_id
+      WHERE json_extract(e.body, '$.at') >= ? AND json_extract(e.body, '$.at') < ?
+        AND json_extract(e.body, '$.kind') IN ('work-complete', 'review', 'delivered')
+      ORDER BY e.seq
+    `).all(from, to) as {
+      taskId: string; title: string; at: string; kind: "work-complete" | "review" | "delivered"; accepted: number | null;
+    }[];
+  }
+
   reviewHistory(taskId: string, before: string | undefined, limit: number) {
     const cursor = before === undefined ? undefined : this.#db.prepare(`
       SELECT seq FROM task_events WHERE task_id=? AND id=? AND json_extract(body, '$.kind')='review'

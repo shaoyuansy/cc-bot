@@ -23,15 +23,16 @@ export function WorkLogEditor({state,version,onSaved,onReload,reloading,onStateC
    const receipt=await api<{ok:boolean;version:string;changed:boolean;workLog:WorkLogState}>('/settings/work-log',{method:'PUT',body:{...draft,expectedVersion:draftVersion}});
    if(!receipt?.ok||typeof receipt.version!=='string'||typeof receipt.changed!=='boolean'||!receipt.workLog||!same(receipt.workLog.saved,draft))throw new Error('UNKNOWN_SAVE');
    const latest=await api<OperatorSettings>('/settings');
-   if(latest.version!==receipt.version||!latest.workLog||!same(latest.workLog.saved,draft))throw new Error('UNKNOWN_SAVE');
+   if((latest.workLog?.version??latest.version)!==receipt.version||!latest.workLog||!same(latest.workLog.saved,draft))throw new Error('UNKNOWN_SAVE');
    if(!mounted.current)return;
    pendingBase.current=draftVersion;setPendingVersion(receipt.version);setDraftVersion(receipt.version);setDirty(false);
-   setFeedback(receipt.workLog.environmentOverrides.length?'工作日志配置已保存。环境变量仍会覆盖对应字段，请核对后正常重启。':receipt.changed?'工作日志配置已保存，正常重启后生效。':'工作日志配置未变化。');onSaved();
+   setFeedback(receipt.workLog.environmentOverrides.length?'工作日志配置已保存。环境变量仍会覆盖对应字段，请核对后正常重启。':receipt.changed?(receipt.workLog.appliesImmediately?'工作日志配置已保存。':'工作日志配置已保存，正常重启后生效。'):'工作日志配置未变化。');onSaved();
   }catch(cause){if(!mounted.current)return;const rejected=cause instanceof ApiError&&cause.status===400;setLocked(!rejected);setError(rejected?errorText(cause):'无法确认最新保存结果。草稿已保留，不会自动重试，请重新读取设置并核对。')}
   finally{inFlight.current=false;if(mounted.current)setBusy(false)}
  };
  return <section className="settings-card" aria-labelledby="work-log-title"><h2 id="work-log-title">每日工作日志</h2>
   <p>当前运行：{describe(state.running)}</p><p>当前保存：{describe(state.saved)}</p>
+  {state.appliesImmediately&&<p>只记录有实际任务结果的日期，日志保存在此实例。{state.lastRecorded?` 最近一份：${state.lastRecorded}。`:''}</p>}
   {state.restartRequired&&<Badge tone="warning">待重启</Badge>}
   {state.environmentOverrides.length>0&&<div className="role-model-environment"><p>环境变量优先于保存配置，重启仍会覆盖对应字段。</p>{state.nextStart?<p>按当前环境重启：{describe(state.nextStart)}</p>:<p role="alert">当前环境变量无效，请修改或移除后再重启。</p>}<ul>{state.environmentOverrides.map(item=><li key={item.name}>{item.name}</li>)}</ul></div>}
   <form noValidate onKeyDown={event=>{if(event.key==='Enter'&&(event.nativeEvent.isComposing||event.nativeEvent.keyCode===229))event.preventDefault()}} onSubmit={event=>{event.preventDefault();void save()}}>

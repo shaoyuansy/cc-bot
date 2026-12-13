@@ -262,7 +262,7 @@ export interface ModelProvider {provider:string;name:string;api:string;baseURL:s
 export interface ModelCatalog {version:string;editable?:boolean;providers:ModelProvider[]}
 export interface ModelCatalogSaved {ok:true;changed:boolean;checkOnly:boolean;version:string;restartRequired:boolean;liveApplied:false}
 export interface WorkLogSelection {enabled:boolean;time:string;timezone:string}
-export interface WorkLogState {saved:WorkLogSelection;running:WorkLogSelection;nextStart:WorkLogSelection|null;environmentOverrides:{name:string;source:string}[];restartRequired:boolean}
+export interface WorkLogState {version?:string;appliesImmediately?:boolean;lastRecorded?:string;saved:WorkLogSelection;running:WorkLogSelection;nextStart:WorkLogSelection|null;environmentOverrides:{name:string;source:string}[];restartRequired:boolean}
 export interface OperatorSettings {
  workLog?: WorkLogState;
  roleModels: {catalog:RoleModelCatalog[];roles:RoleModelState[]};
