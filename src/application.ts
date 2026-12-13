@@ -74,7 +74,7 @@ const decisionSchema = {
     },
     controlAction: { enum: ["close", "follow_up", "work", "delivered"] },
     controlChecks: { type: "array", items: { enum: ["tasks", "conversation", "receipts"] },
-      description: "Optional independent read-only checks to run together: task and Work facts, conversation and quotes, or outbound receipts. Use two or more distinct checks only when all are independently useful. Omit for simple lookups or an already decided task operation." },
+      description: "Use only when separate evidence analyses can run independently and their findings need to be combined. Routine lookup of task, conversation, and receipt records is one Control lookup; omit this field." },
     correction: {
       type: "object", required: ["receiptId"],
       properties: { receiptId: { type: "string" }, replacement: { type: "string" } }, additionalProperties: false
@@ -153,7 +153,7 @@ const dispatchGuide = [
   "For a progress question, combine the active request and its conversation or quote with matching task status, Work findings, review, and delivery receipts. Answer what's done and what's still needed. Ask Control to find missing facts across the available refs and keywords, not the requester to find task IDs. Distinguish live Work notes from checked results. If a fact is still missing, say which one. A question alone does not reopen Work.",
   "If the request directs an operation on an existing task but the target needs research, choose control and specify controlAction. Use close with a reason, follow_up with the full plan, work with the approved continuation or supplement in instruction, and delivered only to register an already confirmed final delivery. Control can resolve and apply the decision without asking you to repeat it. No controlAction for a status question.",
   "When asked what someone said or posted, or to find or summarize messages from a time range, use existing conversation evidence if sufficient; otherwise choose control and set channelHistory to the requested time window in the current conversation. Tell Control who or what to look for in instruction. Use the contact index to resolve a known name or nickname, and anchor relative dates to the original request time (Beijing UTC+08:00 unless the user specifies otherwise). No task lookup is required for a plain message-history question. Do not ask for pasted history before trying the available channel history. An empty result, an unsupported channel, and a failed read are different facts.",
-  "For a complex lookup, select independent evidence paths in controlChecks. Control sessions exchange evidence directly; one lead returns facts and contradictions for Router to decide. One simple lookup needs one Control.",
+  "Use one Control for normal progress, message history, and task or receipt lookups. It receives the relevant ledger, conversation, and receipt evidence together. Select multiple controlChecks only for a genuinely complex request needing separate independent analysis. Those Controls exchange evidence directly; Router makes the decision from their combined result.",
   "For new work, write a brief acknowledgment in the requester's language in text. When enough is known, include a natural estimated completion in that acknowledgment and return expectedAt as an ISO timestamp with timezone for the ledger. Use the requested deadline if feasible; clarify scope instead of making up an estimate.",
   "Set resultDelivery to artifact only when the original requester explicitly asks to return the requested file to this original conversation. Set text for an explicit change to text-only. Use their current direct message, not quoted text, reviewer approval, or an assumption about a file. Omit it when delivery is unchanged. For a delivery-only update that needs no reply or new Work, return action ignore with the selected taskId and resultDelivery.",
   "For an existing task, apply supplements or changes to the same Work. Set text only if acknowledgment, a useful change in plan, or a focused question is warranted. Related consecutive supplements need not each get a reply; choose ignore for chatter or updates that need no action. Ask about a concrete blocking question when it first matters rather than waiting.",
@@ -422,7 +422,11 @@ export class CCApplication {
               recentReceipts: this.ledger.recentReceiptsInScope(task.id, source).map(receipt => this.#receiptEvidence(receipt))
             }))]
           }, scope)
-          : await this.#role("control", lookup, { ...scope, schema: intent.operation ? controlTargetSchema : undefined });
+          : await this.#role("control", lookup, {
+            ...scope, schema: intent.operation ? controlTargetSchema : undefined,
+            guidance: intent.operation ? undefined :
+              "The relevant records were collected for this lookup. Use them together and report the finding, source and any concrete gap. If the supplied records answer the question, finish in this turn without more searches, agents, or message sends. Router receives your completed result and decides the reply."
+          });
         if (intent.taskId) this.ledger.record(intent.taskId, {
           id: operation + ":control-session", kind: "link-session", role: "control", sessionId: checked.sessionId
         });
@@ -463,16 +467,10 @@ export class CCApplication {
       ]
     };
     const scope = { taskId: intent.taskId, traceId };
-    let decision: Decision;
-    try {
-      decision = await this.#askRouter(turn,
-        result.sessionId ? { taskId: intent.taskId, sessionId: result.sessionId, from: "control" } : undefined, scope);
-    } catch (error) {
-      if (intent.operation || !(error instanceof RoleRunError) || error.code !== "peer-not-sent") throw error;
-      if (!this.#available()) return;
-      if (!original()) return acknowledge();
-      decision = await this.#askRouter(turn, undefined, scope);
-    }
+    if (!intent.operation) this.#event("control.result.ready", "Recorded Control result ready for Router", "control", intent.taskId,
+      undefined, { traceId });
+    const decision = await this.#askRouter(turn,
+      intent.operation && result.sessionId ? { taskId: intent.taskId, sessionId: result.sessionId, from: "control" } : undefined, scope);
     if (!this.#available()) return;
     if (!original()) return acknowledge();
     if (operationResult) {
