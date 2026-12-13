@@ -129,7 +129,16 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
   };
   const knownChannels = adapters.map(adapter => adapter.id);
   const ingressErrors = new Set<string>();
-  const feedback = new Map<string, { id: string; title: string; body: string; state: "ready"; target: string }>();
+  type Feedback = { id: string; title: string; body: string; state: "ready"; target: string };
+  const feedback = new Map<string, { owner: string; expires: number; draft: Feedback }>();
+  const safeFeedback = (text: string) => Array.from(new Set([
+    options.env?.CC_BOT_CONSOLE_TOKEN, options.env?.ANTHROPIC_API_KEY, options.env?.ANTHROPIC_AUTH_TOKEN
+  ].filter((value): value is string => !!value && value.length > 8)))
+    .reduce((value, secret) => value.replaceAll(secret, "[redacted]"), text);
+  const cleanFeedback = () => {
+    const now = Date.now();
+    for (const [id, draft] of feedback) if (draft.expires <= now) feedback.delete(id);
+  };
   const configuredRooms = (id: string): string[] => {
     if (id === "feishu") return (options.env?.CC_FEISHU_RECOVERY_ROOMS ?? "").split(",").map(r => r.trim()).filter(Boolean);
     if (id !== "dingtalk") return [];
@@ -167,7 +176,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         : h.events[0]?.compact ? "awaiting-model-usage" : undefined };
   };
   const webapi: WebAPI = async request => {
-    const { path, query, method, body } = request;
+    const { path, query, method, body, sessionId } = request;
     const get = method === "GET" || method === "HEAD", ok = (value: unknown, status?: number) => ({value, status});
     const offset = number(query.get("offset"), 0), limit = Math.min(Math.max(number(query.get("limit"), 20), 1), 500);
     const principles = /^\/settings\/(router|execution)-principles$/.exec(path);
@@ -256,23 +265,26 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const input = await body();
       if (typeof input.title !== "string" || typeof input.description !== "string" || !input.title.trim() || !input.description.trim() ||
           input.title.length > 160 || input.description.length > 6000) return webError(400, "FEEDBACK_INPUT_INVALID");
-      const row = { id: randomUUID(), state: "ready" as const, title: input.title.trim(), body: input.description.trim(), target: "zzusp/cc-bot" };
-      feedback.set(row.id, row);
+      cleanFeedback();
+      if (feedback.size >= 16) return webError(429, "FEEDBACK_LIMIT");
+      const row = { id: randomUUID(), state: "ready" as const, title: safeFeedback(input.title.trim()),
+        body: safeFeedback(input.description.trim()), target: "zzusp/cc-bot" };
+      feedback.set(row.id, { owner: sessionId, expires: Date.now() + 30 * 60 * 1000, draft: row });
       return ok(row, 201);
     }
     const feedbackId = /^\/feedback\/([0-9a-f-]{36})$/.exec(path)?.[1];
     if (feedbackId) {
-      const row = feedback.get(feedbackId);
-      if (!row) return webError(404, "FEEDBACK_NOT_FOUND");
-      if (get) return ok(row);
+      cleanFeedback();
+      const record = feedback.get(feedbackId);
+      if (!record || record.owner !== sessionId) return webError(404, "FEEDBACK_NOT_FOUND");
+      if (get) return ok(record.draft);
       if (method === "DELETE") { feedback.delete(feedbackId); return ok({ ok: true }); }
       if (method === "PATCH") {
         const next = await body();
         if (typeof next.title !== "string" || typeof next.body !== "string" || !next.title.trim() || !next.body.trim() ||
             next.title.length > 160 || next.body.length > 48000) return webError(400, "FEEDBACK_INPUT_INVALID");
-        const updated = { ...row, title: next.title, body: next.body };
-        feedback.set(feedbackId, updated);
-        return ok(updated);
+        record.draft = { ...record.draft, title: safeFeedback(next.title), body: safeFeedback(next.body) };
+        return ok(record.draft);
       }
     }
     if (get && path === "/conversations") return ok({ items: await listRooms() });

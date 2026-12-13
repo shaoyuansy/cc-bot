@@ -10,7 +10,7 @@ const ttl = 8 * 60 * 60;
 type BrowserSession = { csrfToken: string; expiration: number };
 export type WebReply = { status?: number; value: unknown };
 export type WebRequest = {
-  path: string; query: URLSearchParams; method: string; base: string;
+  path: string; query: URLSearchParams; method: string; base: string; sessionId: string;
   body: () => Promise<Record<string, unknown>>;
 };
 export type WebAPI = (request: WebRequest) => Promise<WebReply | undefined> | WebReply | undefined;
@@ -117,7 +117,7 @@ export async function openLegacyConsole(directory: URL, { token, api, appearance
         res.setHeader("Set-Cookie", cookieText("", 0, secure));
         return deliver({ ok: true });
       }
-      const answer = await api({ path: path.slice(4), query: url.searchParams, method, base, body: () => jsonBody(req) });
+      const answer = await api({ path: path.slice(4), query: url.searchParams, method, base, sessionId: authId!, body: () => jsonBody(req) });
       return answer ? deliver(answer.value, answer.status) : deliver({ error: "CC_CONSOLE_CAPABILITY_UNAVAILABLE" }, 501);
     } catch (error) {
       if (error instanceof RequestError) return deliver({ error: error.code }, error.status);
