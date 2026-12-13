@@ -218,7 +218,7 @@ type PeerHandoff = { taskId?: string; sessionId: string; from?: "control" | "wor
 type PeerRelay = { to: string; message: string; summary: string };
 type TraceScope = Pick<ConsoleEvent, "traceId" | "taskId">;
 type ControlPeer = { name: string; reference: string };
-type ControlTeam = { references: readonly string[]; send: (publisher: AbortController) => Promise<void> };
+type ControlTeam = { references: readonly string[]; send: (publisher: AbortController, progress: PeerPublisherProgress) => Promise<void> };
 
 const controlFocus: Record<ControlCheck, string> = {
   tasks: "Check matching task identities, current ledger state, and Work or Review evidence.",
@@ -499,10 +499,10 @@ export class CCApplication {
       message: lookup.message, evidence: evidence[check],
       currentFacts: ["Original lookup: " + lookup.objective]
     });
-    const workers = (send?: AbortController) => jobs.map(({ check, reference }) =>
+    const workers = (send?: AbortController, publisherProgress?: PeerPublisherProgress) => jobs.map(({ check, reference }) =>
       this.#role("control", request(check, send && { name: lead, reference }), {
         traceId: scope.traceId, sessionName: "cc-control-" + check + "-" + team,
-        controlPeer: send && { name: lead, reference }, publisher: send,
+        controlPeer: send && { name: lead, reference }, publisher: send, publisherProgress,
         guidance: send ? "You are one parallel evidence worker, not the Control lead. The application already fetched the scoped records in the evidence. Interpret them; when a fact is not present, report the gap instead of searching the filesystem or discovering agents. Send your findings to the supplied lead using native SendMessage. Include concrete evidence and uncertainty. Do not take actions or send to Router." : undefined
       }));
     if (this.#options.run) {
@@ -514,7 +514,7 @@ export class CCApplication {
     return this.#role("control", leadTurn, {
       ...scope, sessionName: lead, guidance, controlTeam: {
         references: jobs.map(job => job.reference),
-        send: async publisher => { await Promise.all(workers(publisher)); }
+        send: async (publisher, progress) => { await Promise.all(workers(publisher, progress)); }
       }
     });
   }
@@ -1680,7 +1680,7 @@ export class CCApplication {
               input.controlTeam!.references.some(reference => event.origin?.kind === "peer" && event.origin.body?.includes(reference))) {
               this.#event("control.peer.received", "Control lead received native peer evidence", role, input.taskId, undefined, scope);
             }
-          });
+          }, 60_000);
         } finally {
           await receiver.close();
         }
