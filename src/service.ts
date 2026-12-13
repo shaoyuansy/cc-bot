@@ -7,6 +7,7 @@ import { TaskLedger } from "./ledger/index.ts";
 import { openKnowledge } from "./knowledge/index.ts";
 import { startConsole } from "./console/index.ts";
 import { consoleAssets } from "./console/web.ts";
+import { createWorkLog } from "./console/work-log.ts";
 import { createWebAPI, createWebChannel } from "./console/web-api.ts";
 import { ConsoleHistory } from "./console/history.ts";
 import { openRoleRunner, RoleRunError } from "./role-runner.ts";
@@ -34,6 +35,7 @@ export async function startService(options: ServiceOptions) {
     ? [...options.adapters, createWebChannel(inbox, dataDir)] : options.adapters;
   const channels = new ChannelGateway({ store: inbox, adapters, onInboxAdded: wakeRouter });
   const ledger = new TaskLedger(join(dataDir, "tasks.sqlite"));
+  const workLog = await createWorkLog(dataDir, ledger);
   for (const task of ledger.tasks()) if (task.phase === "running" && !task.interruption) {
     const sessionId = task.sessions.work;
     ledger.record(task.id, { kind: "interrupted", sessionId, reason: sessionId ? "unknown-effect" : "disconnected" });
@@ -57,7 +59,7 @@ export async function startService(options: ServiceOptions) {
   });
   const web = options.console && eventHistory && await startConsole({
     ...options.console, snapshot: () => app.snapshot(),
-    legacy: hasLegacyAssets ? createWebAPI({ app, channels, ledger, knowledge, history: eventHistory, options, adapters, dataDir }) : undefined,
+    legacy: hasLegacyAssets ? createWebAPI({ app, channels, ledger, knowledge, history: eventHistory, options, adapters, dataDir, workspace, workLog }) : undefined,
     history: (before, _, traceId) => eventHistory.page(before, traceId),
     reviews: (taskId, before, limit) => ledger.reviewHistory(taskId, before, limit)
   });
@@ -83,6 +85,7 @@ export async function startService(options: ServiceOptions) {
   const tick = (inboxOnly = false) => {
     if (stop.signal.aborted) return;
     if (!inboxOnly) {
+      void workLog.tick().catch(() => console.error("Daily Work Log check failed"));
       activeReplies ??= app.reconcileReplies().catch(() => {
         if (!stop.signal.aborted) console.error("Ordinary reply receipt check failed");
       }).finally(() => { activeReplies = undefined; });
@@ -159,6 +162,7 @@ export async function startService(options: ServiceOptions) {
       await web?.close();
       eventHistory?.close();
       inbox.close();
+      await workLog.close();
       ledger.close();
     }
   };

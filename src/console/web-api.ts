@@ -14,6 +14,8 @@ import type { ConsoleEvent } from "./index.ts";
 import type { ConsoleHistory } from "./history.ts";
 import { nativeSessionPage } from "./web-sessions.ts";
 import { attachmentKey } from "../channels/material.ts";
+import { createWebSettings } from "./web-settings.ts";
+import type { createWorkLog } from "./work-log.ts";
 import { createAppearance, inventory, revisionOf, type WebAPI, webError } from "./web.ts";
 
 export const webRoom = "primary";
@@ -92,10 +94,12 @@ const number = (input: string | null, fallback: number) => input !== null && /^\
 const page = <T>(items: readonly T[], offset: number, limit: number) =>
   ({ items: items.slice(offset, offset + limit), total: items.length, offset, nextOffset: offset + limit < items.length ? offset + limit : null });
 
-export function createWebAPI({ app, channels, ledger, knowledge, history, options, adapters, dataDir }:
+export function createWebAPI({ app, channels, ledger, knowledge, history, options, adapters, dataDir, workspace, workLog }:
   { app: CCApplication; channels: ChannelGateway; ledger: TaskLedger; knowledge: Knowledge; history: ConsoleHistory;
-    options: { env?: NodeJS.ProcessEnv; model?: string }; adapters: readonly ChannelAdapter[]; dataDir: string }) {
+    options: { env?: NodeJS.ProcessEnv; model?: string }; adapters: readonly ChannelAdapter[]; dataDir: string; workspace: string;
+    workLog: Awaited<ReturnType<typeof createWorkLog>> }) {
   const appearance = createAppearance(join(dataDir, "console-appearance.json"));
+  const operatorSettings = createWebSettings({ dataDir, workspace, env: options.env, model: options.model, skillsDir: knowledge.skillsDir, workLog });
   const namesFile = join(dataDir, "console-conversation-names.json");
   const names = async () => readFile(namesFile, "utf8").then(x => JSON.parse(x) as Record<string, string>)
     .catch((err: NodeJS.ErrnoException) => {
@@ -162,7 +166,8 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       : { status: "unavailable", reason: task && !task.sessions.work ? "task-not-started"
         : h.events[0]?.compact ? "awaiting-model-usage" : undefined };
   };
-  const webapi: WebAPI = async ({ path, query, method, body }) => {
+  const webapi: WebAPI = async request => {
+    const { path, query, method, body } = request;
     const get = method === "GET" || method === "HEAD", ok = (value: unknown, status?: number) => ({value, status});
     const offset = number(query.get("offset"), 0), limit = Math.min(Math.max(number(query.get("limit"), 20), 1), 500);
     const principles = /^\/settings\/(router|execution)-principles$/.exec(path);
@@ -177,14 +182,11 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       }
     }
     if (get && path === "/settings") {
-      const model = options.model || options.env?.CC_BOT_MODEL || "";
-      const brand = await appearance.get();
-      return ok({ appearance: brand, version: brand.version, model: { provider: "claude", model, api: "sdk", baseURL: "" },
-        roleModels: { catalog: [], roles: [] }, secrets: {
-          model: { configured: !!(options.env?.ANTHROPIC_API_KEY || options.env?.ANTHROPIC_AUTH_TOKEN), writable: false, source: "environment" },
-          github: { configured: false, writable: false, source: "not-configured" }
-        }, restartRequired: false, githubScope: "" });
+      const brand = await appearance.get(), settings = operatorSettings.project();
+      return ok({ ...settings, appearance: brand, version: brand.version });
     }
+    const settings = await operatorSettings.api(request);
+    if (settings) return settings;
     if (path === "/settings/appearance" && method === "PUT") return ok(await appearance.save(await body()));
     if (get && path === "/overview") {
       const tasks = ledger.tasks();
