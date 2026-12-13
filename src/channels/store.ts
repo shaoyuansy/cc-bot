@@ -221,7 +221,7 @@ export class ChannelStore {
         correction.body AS intent
       FROM channel_correction AS correction JOIN channel_inbox AS inbox USING (sequence)
       JOIN channel_receipt AS receipt ON receipt.id = json_extract(correction.body, '$.receiptId')
-      WHERE inbox.acknowledged = 1 AND json_extract(receipt.body, '$.state') = 'recalled'
+      WHERE inbox.acknowledged = 1 AND json_extract(receipt.body, '$.state') IN ('sent', 'recalled', 'failed')
       ORDER BY inbox.sequence LIMIT ?`).all(limit) as (Row & { intent: string })[];
     return rows.map(row => ({ entry: entry(row), correction: JSON.parse(row.intent) as MessageCorrection }));
   }
