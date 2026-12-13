@@ -1,0 +1,69 @@
+/* Flat field rows follow pi-web ToolCallBlock's content layout. The shared
+ * tool card owns borders and disclosure. */
+.specialized-tool-content { min-width: 0; color: var(--board-text); }
+.specialized-tool-fields { display: grid; gap: 6px; margin: 0; font-size: 12px; line-height: 1.6; }
+.specialized-tool-fields > div { display: grid; grid-template-columns: minmax(64px, auto) minmax(0, 1fr); gap: 6px 12px; align-items: baseline; }
+.specialized-tool-fields dt { color: var(--board-muted); }
+.specialized-tool-fields dd { margin: 0; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.specialized-tool-content .specialized-tool-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.specialized-tool-fields dd > .specialized-tool-fields + .specialized-tool-fields { border-top: 1px solid var(--board-border); margin-top: 6px; padding-top: 6px; }
+.resident-plan { min-width: 0; color: var(--board-text); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.resident-plan-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin: 0 0 4px; font-weight: 600; }
+.resident-plan-heading span, .resident-plan-note { color: var(--board-muted); font-weight: 400; }
+.resident-plan-tasks { padding: 0; margin: 0; list-style: none; }
+.resident-plan-tasks > li, .resident-plan-dependencies { padding: 6px 0; border-top: 1px solid var(--board-border); }
+.resident-plan-task-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.resident-plan-task-heading > span { flex-shrink: 0; color: var(--board-muted); font-size: 11px; }
+.resident-plan p:not(.resident-plan-heading) { margin: 4px 0; white-space: pre-wrap; }
+.resident-plan ul { margin: 3px 0 0; padding-inline-start: 1.4em; }
+
+/* Action and settlement keep human-readable content on one surface. */
+.resident-action, .resident-settlement { min-width: 0; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.resident-action-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 3px 8px; margin-bottom: 4px; }
+.resident-action-heading > strong { font-weight: 600; }
+.resident-action-state { color: var(--board-muted); font-size: 11px; white-space: nowrap; }
+.resident-action-notice { margin: 0 0 4px; color: var(--board-muted); }
+.resident-action-copy, .resident-settlement dl { display: grid; gap: 3px; margin: 0; }
+.resident-action-copy > div, .resident-settlement dl > div { display: grid; grid-template-columns: minmax(52px, auto) minmax(0, 1fr); align-items: baseline; gap: 4px 8px; }
+.resident-action-copy dt, .resident-settlement dt { color: var(--board-muted); }
+.resident-action-copy dd, .resident-settlement dd { margin: 0; min-width: 0; white-space: pre-wrap; }
+.resident-action-copy ul { margin: 0; padding-inline-start: 1.3em; }
+/* The second disclosure is for supporting information, not a nested card. */
+.resident-more { margin-top: 4px; font-size: 12px; line-height: 1.55; }
+.resident-more > summary { display: list-item; cursor: pointer; width: fit-content; max-width: 100%; padding: 3px 2px; color: var(--board-muted); border-radius: 3px; }
+.resident-more > summary:focus-visible { outline: 2px solid var(--board-focus); outline-offset: 1px; }
+.resident-more-body { margin: 2px 0 0; padding: 4px 0 4px 8px; border-inline-start: 1px solid var(--board-border); display: grid; gap: 6px; }
+.resident-more:not([open]) > .resident-more-body { display: none; }
+.resident-query-tasks { margin: 0; padding: 0; list-style: none; }
+.resident-query-tasks > li + li { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--board-border); }
+.resident-settlement p { margin: 0; }
+.resident-settlement dl { margin-top: 3px; }
+.resident-settlement ul { display: flex; flex-wrap: wrap; gap: 3px 12px; margin: 0; padding: 0; list-style: none; }
+.resident-settlement ul > li { white-space: nowrap; }
+.resident-settlement-events { margin: 4px 0 0; padding-inline-start: 22px; }
+.resident-settlement-events > li { padding-block: 5px; }
+.resident-settlement-events > li + li { border-top: 1px solid var(--board-border); }
+.resident-settlement-events > li::marker { color: var(--board-muted); font-variant-numeric: tabular-nums; }
+.resident-settlement-event-title { display: block; font-weight: 600; overflow-wrap: anywhere; }
+.resident-settlement-event-title q { quotes: '“' '”'; }
+.resident-settlement-event-meta { display: flex; margin-top: 1px; gap: 1px 10px; flex-wrap: wrap; align-items: baseline; font-size: 11px; color: var(--board-muted); }
+.resident-settlement-event-meta time { font-variant-numeric: tabular-nums; }
+.resident-settlement-unlisted { color: var(--board-muted); }
+.resident-settlement .resident-settlement-unlisted { margin-top: 3px; }
+.resident-settlement li strong { font-variant-numeric: tabular-nums; }
+
+.compact-tool-terms ul { margin: 2px 0 0; padding-inline-start: 1.3em; }
+.compact-tool-items { padding: 0; margin: 0; list-style: none; }
+.compact-tool-items > li { padding-block: 4px; }
+.compact-tool-items > li + li { border-top: 1px solid var(--board-border); }
+
+.task-tool-details { font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.task-tool-details p { margin: 3px 0 0; }
+.task-tool-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 4px; font-size: 12px; }
+.task-tool-heading > span, .task-tool-todo-state { color: var(--board-muted); font-size: 11px; }
+.task-tool-counts { display: flex; gap: 4px 9px; flex-wrap: wrap; }
+.task-tool-todos { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.task-tool-todos li { display: flex; justify-content: space-between; align-items: baseline; gap: 6px 12px; white-space: pre-wrap; }
+.task-tool-todo-state { flex-shrink: 0; }
+.task-tool-failure { margin: 0; color: var(--board-danger); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }

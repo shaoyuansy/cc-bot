@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { access, mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { CCApplication } from "./application.ts";
 import { ChannelGateway, ChannelStore } from "./channels/index.ts";
@@ -6,6 +6,8 @@ import type { ChannelAdapter } from "./channels/index.ts";
 import { TaskLedger } from "./ledger/index.ts";
 import { openKnowledge } from "./knowledge/index.ts";
 import { startConsole } from "./console/index.ts";
+import { consoleAssets } from "./console/web.ts";
+import { createWebAPI, createWebChannel } from "./console/web-api.ts";
 import { ConsoleHistory } from "./console/history.ts";
 import { openRoleRunner, RoleRunError } from "./role-runner.ts";
 import type { ApplicationOptions } from "./application.ts";
@@ -27,7 +29,10 @@ export async function startService(options: ServiceOptions) {
   await mkdir(dataDir, { recursive: true });
   const knowledge = await openKnowledge(dataDir);
   const inbox = new ChannelStore(join(dataDir, "channels.sqlite"));
-  const channels = new ChannelGateway({ store: inbox, adapters: options.adapters, onInboxAdded: wakeRouter });
+  const hasLegacyAssets = options.console && await access(new URL("index.html", consoleAssets)).then(() => true, () => false);
+  const adapters = hasLegacyAssets && !options.adapters.some(adapter => adapter.id === "web")
+    ? [...options.adapters, createWebChannel(inbox)] : options.adapters;
+  const channels = new ChannelGateway({ store: inbox, adapters, onInboxAdded: wakeRouter });
   const ledger = new TaskLedger(join(dataDir, "tasks.sqlite"));
   for (const task of ledger.tasks()) if (task.phase === "running" && !task.interruption) {
     const sessionId = task.sessions.work;
@@ -40,14 +45,19 @@ export async function startService(options: ServiceOptions) {
     stageRouterMemory: knowledge.stageRouterMemory,
     resources: async role => {
       const { indexPaths, guidance, hooks, ...sdk } = knowledge.session(role);
+      const custom = role === "router" || role === "work"
+        ? (await knowledge.operatorPrinciples.read(role === "router" ? "router" : "execution")).text : undefined;
+      const principles = await knowledge.readPrinciples();
       return {
         sdk, indexes: [guidance, ...indexPaths.map(path => "Use SDK Read when needed for this index: " + path)],
-        hooks, principles: await knowledge.readPrinciples()
+        hooks, operatorPrinciples: role === "router" ? custom : undefined,
+        principles: role === "work" && custom?.trim() ? [...principles, { text: custom, roles: ["work"] as const }] : principles
       };
     }
   });
   const web = options.console && eventHistory && await startConsole({
     ...options.console, snapshot: () => app.snapshot(),
+    legacy: hasLegacyAssets ? createWebAPI({ app, channels, ledger, knowledge, history: eventHistory, options, adapters, dataDir }) : undefined,
     history: (before, _, traceId) => eventHistory.page(before, traceId),
     reviews: (taskId, before, limit) => ledger.reviewHistory(taskId, before, limit)
   });

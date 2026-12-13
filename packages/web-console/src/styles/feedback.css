@@ -1,0 +1,38 @@
+.feedback-page { max-width: 1000px; margin-inline: auto; width: 100%; }
+.feedback-page dl { display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 6px 16px; margin-block: 12px 0; }
+.feedback-page dt { color: var(--board-muted); }
+.feedback-page dd { margin: 0; overflow-wrap: anywhere; }
+.feedback-page textarea { width: 100%; min-width: 0; padding: 10px; font: inherit; color: var(--board-text); background: var(--board-surface); border: 1px solid var(--board-border-strong); border-radius: var(--board-radius-control); resize: none; }
+.feedback-page textarea:focus-visible { outline: 2px solid var(--board-primary); outline-offset: 2px; }
+.feedback-page .feedback-consent { display: flex; align-items: flex-start; gap: 10px; margin-block: 12px; font-weight: 400; cursor: pointer; line-height: 1.6; }
+.feedback-page .feedback-consent input { width: 18px; min-height: 18px; height: 18px; margin-top: 3px; flex: 0 0 18px; }
+.feedback-preview pre { margin-block: 16px; max-height: 55vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 16px; border-radius: var(--board-radius-control); background: var(--board-panel); color: var(--board-text); font: 12px/1.7 var(--board-mono); }
+@media (max-width: 520px) { .feedback-page dl { grid-template-columns: 1fr; gap: 4px; } .feedback-page dd { margin-bottom: 8px; } }
+.feedback-preview-fields { display: grid; gap: 10px; margin-top: 16px; min-width: 0; }
+.feedback-preview-fields textarea { font: 12px/1.7 var(--board-mono); }
+.feedback-evidence summary { cursor: pointer; line-height: 1.6; padding-block: 4px; }
+.feedback-evidence summary:focus-visible { outline: 2px solid var(--board-primary); outline-offset: 2px; }
+
+.feedback-mode { border: 0; padding: 0; margin: 8px 0 0; min-width: 0; }
+.feedback-mode legend { font-weight: 500; }
+
+.feedback-github-handoff { border: 1px solid var(--board-border-strong); border-radius: var(--board-radius-control); padding: 16px; min-width: 0; }
+.feedback-github-handoff ol { padding-left: 20px; margin: 0 0 16px; line-height: 1.8; }
+.feedback-handoff-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.feedback-github-handoff p { color: var(--board-muted); line-height: 1.6; margin: 12px 0 0; }
+
+.feedback-privacy { margin-block: 0; min-width: 0; }
+.feedback-privacy-summary { margin: 0; color: var(--board-muted); font-size: 12px; line-height: 1.65; }
+.feedback-image-notice { color: var(--board-muted); font-size: 12px; line-height: 1.65; }
+
+/* The form grid owns spacing; do not stack privacy and consent margins. */
+.feedback-page .feedback-privacy + .feedback-consent { margin-top: 0; }
+
+/* Align diagnostic feedback with the form, never with the full page canvas. */
+.feedback-page .feedback-diagnosis { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 20px; }
+.feedback-diagnosis-status { display: flex; align-items: center; gap: 12px; min-width: 0; color: var(--board-text); }
+.feedback-diagnosis-status strong { font-size: 14px; font-weight: 500; }
+.feedback-diagnosis-icon { display: grid; place-items: center; width: 36px; height: 36px; flex-shrink: 0; border-radius: 50%; color: var(--board-muted); background: var(--board-panel); }
+.feedback-diagnosis > .board-button { flex-shrink: 0; }
+.feedback-actions { width: 100%; max-width: 1000px; margin-inline: auto; display: flex; justify-content: flex-end; }
+@media (max-width: 520px) { .feedback-page .feedback-diagnosis { gap: 8px; padding: 14px; } .feedback-diagnosis-status { gap: 8px; } }

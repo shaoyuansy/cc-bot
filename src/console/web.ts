@@ -1,0 +1,178 @@
+
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+import type { IncomingMessage, ServerResponse } from "node:http";
+
+export const consoleAssets = new URL("../../packages/web-console/dist/", import.meta.url);
+const cookie = "cc_console";
+const ttl = 8 * 60 * 60;
+type BrowserSession = { csrfToken: string; expiration: number };
+export type WebReply = { status?: number; value: unknown };
+export type WebRequest = {
+  path: string; query: URLSearchParams; method: string; base: string;
+  body: () => Promise<Record<string, unknown>>;
+};
+export type WebAPI = (request: WebRequest) => Promise<WebReply | undefined> | WebReply | undefined;
+
+class RequestError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string) { super(code); this.status = status; this.code = code; }
+}
+const credentialsEqual = (a: string, b: string) => timingSafeEqual(digest(a), digest(b));
+export const digest = (v: string) => createHash("sha256").update(v).digest();
+export const revisionOf = (v: string) => digest(v).toString("hex");
+export const webError = (status: number, code: string): never => { throw new RequestError(status, code); };
+
+async function jsonBody(req: IncomingMessage) {
+  if (req.headers["content-type"]?.split(";")[0] !== "application/json") return webError(400, "INVALID_REQUEST");
+  let count = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    count += (chunk as Buffer).length;
+    if (count > 12 * 1024 * 1024) return webError(413, "PAYLOAD_TOO_LARGE");
+    chunks.push(chunk as Buffer);
+  }
+  const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString());
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return webError(400, "INVALID_REQUEST");
+  return parsed as Record<string, unknown>;
+}
+
+export async function openLegacyConsole(directory: URL, { token, api, appearance, operatorName = "Operator" }: {
+  token?: string; api: WebAPI; appearance: () => Promise<unknown>; operatorName?: string;
+}) {
+  const index = await readFile(new URL("index.html", directory), "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!index) return undefined;
+  const assets = new Map<string, { url: URL; mime: string }>();
+  const codes: Record<string, string> = { js: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8",
+    svg: "image/svg+xml", woff2: "font/woff2", png: "image/png" };
+  for (const resource of await readdir(new URL("assets/", directory), { withFileTypes: true })) {
+    if (!resource.isFile()) continue;
+    const mime = codes[resource.name.split(".").at(-1) ?? ""];
+    if (mime) assets.set("/assets/" + resource.name, { url: new URL("assets/" + encodeURIComponent(resource.name), directory), mime });
+  }
+  const sessions = new Map<string, BrowserSession>();
+  const cookieText = (secret: string, age: number, https: boolean) =>
+    [cookie + "=" + secret, "Path=/", "HttpOnly", "SameSite=Strict", "Max-Age=" + age, ...(https ? ["Secure"] : [])].join("; ");
+  const logins = new Map<string, number[]>();
+  return async (req: IncomingMessage, res: ServerResponse, url: URL, base: string): Promise<boolean> => {
+    const { pathname: path } = url, method = req.method ?? "GET";
+    const read = method === "GET" || method === "HEAD";
+    const deliver = (value: unknown, status = 200) => {
+      res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" }).end(method === "HEAD" ? undefined : JSON.stringify(value));
+      return true;
+    };
+    if (read && path === "/") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(method === "HEAD" ? undefined : index);
+      return true;
+    }
+    const asset = assets.get(path);
+    if (read && asset) {
+      res.writeHead(200, { "Content-Type": asset.mime, "Cache-Control": "public, max-age=31536000, immutable" })
+        .end(method === "HEAD" ? undefined : await readFile(asset.url));
+      return true;
+    }
+    if (!path.startsWith("/api/") || path === "/api/snapshot" || path === "/api/events") return false;
+    const now = Date.now();
+    const secure = base.startsWith("https:");
+    const authId = req.headers.cookie?.split(";").map(x => x.trim()).find(x => x.startsWith(cookie + "="))?.slice(cookie.length + 1);
+    const session = authId === undefined ? undefined : sessions.get(authId);
+    const authenticated = session && session.expiration > now ? session : undefined;
+    function openSession() {
+      const id = randomBytes(24).toString("base64url");
+      const current = { csrfToken: randomBytes(24).toString("base64url"), expiration: now + ttl * 1000 };
+      for (const [key, value] of sessions) if (value.expiration <= now) sessions.delete(key);
+      sessions.set(id, current);
+      res.setHeader("Set-Cookie", cookieText(id, ttl, secure));
+      return current;
+    }
+    const claims = (s: BrowserSession) => ({ authenticated: true, csrfToken: s.csrfToken, operator: { name: operatorName }, channelId: "web" });
+    try {
+      if (read && path === "/api/appearance") return deliver(await appearance());
+      if (!read && req.headers.origin !== base) return deliver({ error: "CSRF_INVALID" }, 403);
+      if (path === "/api/login" && method === "POST") {
+        const ip = req.socket.remoteAddress ?? "";
+        const prior = (logins.get(ip) ?? []).filter(t => now - t < 60_000);
+        if (prior.length >= 10) return deliver({ error: "RATE_LIMIT" }, 429);
+        const body = await jsonBody(req);
+        if (typeof body.token !== "string" || !!token && !credentialsEqual(body.token, token)) {
+          for (const [key, stamps] of logins) if (now - stamps.at(-1)! >= 60_000) logins.delete(key);
+          logins.set(ip, [...prior, now]); return deliver({ error: "AUTH_REQUIRED" }, 401);
+        }
+        logins.delete(ip);
+        if (authId) sessions.delete(authId);
+        return deliver(claims(openSession()));
+      }
+      if (read && path === "/api/session") return authenticated ? deliver(claims(authenticated))
+        : deliver({ error: "AUTH_REQUIRED" }, 401);
+      if (!authenticated) return deliver({ error: "AUTH_REQUIRED" }, 401);
+      if (!read && !credentialsEqual(req.headers["x-csrf-token"] as string ?? "", authenticated.csrfToken))
+        return deliver({ error: "CSRF_INVALID" }, 403);
+      if (path === "/api/logout" && method === "POST") {
+        sessions.delete(authId!);
+        res.setHeader("Set-Cookie", cookieText("", 0, secure));
+        return deliver({ ok: true });
+      }
+      const answer = await api({ path: path.slice(4), query: url.searchParams, method, base, body: () => jsonBody(req) });
+      return answer ? deliver(answer.value, answer.status) : deliver({ error: "CC_CONSOLE_CAPABILITY_UNAVAILABLE" }, 501);
+    } catch (error) {
+      if (error instanceof RequestError) return deliver({ error: error.code }, error.status);
+      if (error instanceof SyntaxError || error instanceof URIError) return deliver({ error: "INVALID_REQUEST" }, 400);
+      return deliver({ error: "CC_CONSOLE_READ_FAILED" }, 503);
+    }
+  };
+}
+
+export async function inventory(...dirs: string[]) {
+  const [memory, skill] = await Promise.all(dirs.map(directory => readdir(directory, { withFileTypes: true })));
+  const rows = [...memory!.filter(x => x.isFile() && x.name.endsWith(".md"))
+    .map(x => ({ kind: "memory" as const, path: join(dirs[0]!, x.name), name: basename(x.name, ".md") })),
+  ...skill!.filter(x => x.isDirectory()).map(x => ({ kind: "skill" as const, path: join(dirs[1]!, x.name, "SKILL.md"), name: x.name }))];
+  return (await Promise.all(rows.map(async row => {
+    const link = await stat(row.path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (!link?.isFile()) return undefined;
+    const text = await readFile(row.path, "utf8");
+    const lines = text.split(/\r?\n/), id = revisionOf(JSON.stringify([row.kind, row.name]));
+    const title = lines.find(s => s.startsWith("# "))?.slice(2) ?? row.name;
+    return {
+      path: row.path, text, data: { id, kind: row.kind, name: title, summary: lines.find(s => s.startsWith("> "))?.slice(2),
+        scope: "bot", status: "applied", revision: revisionOf(text), updatedAt: link.mtime.toISOString(),
+        ...(row.kind === "skill" && { origin: "installed" }) }
+    };
+  }))).filter(row => row !== undefined);
+}
+
+export function createAppearance(path: string) {
+  const defaultAppearance = { name: "CC Bot", icon: "moon" };
+  let pending: Promise<unknown> = Promise.resolve();
+  const get = async () => {
+    const state = await readFile(path, "utf8").then(body => JSON.parse(body) as typeof defaultAppearance)
+      .catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return defaultAppearance;
+        throw error;
+      });
+    return { ...state, version: revisionOf(JSON.stringify(state)) };
+  };
+  return {
+    get,
+    save(input: Record<string, unknown>) {
+      const action = pending.then(async () => {
+        const prior = await get();
+        if (prior.version !== input.expectedVersion) return webError(409, "SETTINGS_VERSION_CONFLICT");
+        if (typeof input.name !== "string" || !input.name.trim() || input.name.length > 80 || typeof input.icon !== "string" ||
+          !["moon", "star", "robot", "leaf"].includes(input.icon)) return webError(400, "SETTINGS_INPUT_INVALID");
+        await writeFile(path, JSON.stringify({ name: input.name.trim(), icon: input.icon }), { mode: 0o600 });
+        return get();
+      });
+      pending = action.catch(() => {});
+      return action;
+    }
+  };
+}

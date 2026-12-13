@@ -4,6 +4,7 @@ import { basename, join, relative, resolve } from "node:path";
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import type { Role } from "../runtime.ts";
 import type { RolePrinciple } from "../turn.ts";
+import { openOperatorPrinciples } from "./operator-principles.ts";
 
 export type RouterMemoryChange = { entry: string; text: string; replace?: string };
 
@@ -21,6 +22,7 @@ export interface Knowledge {
   contactsEntriesDir: string;
   contactsIndexPath: string;
   skillsDir: string;
+  operatorPrinciples: ReturnType<typeof openOperatorPrinciples>;
   readPrinciples(): Promise<readonly RolePrinciple[]>;
   refreshIndexes(): Promise<void>;
   stageRouterMemory(changes: readonly RouterMemoryChange[]): Promise<void>;
@@ -201,6 +203,7 @@ export async function openKnowledge(dataDir: string): Promise<Knowledge> {
   return {
     memoryDir, memoryEntriesDir, memoryIndexPath, contactsDir, contactsEntriesDir, contactsIndexPath,
     skillsDir, refreshIndexes, stageRouterMemory, readPrinciples: () => readPrinciples(principlesPath),
+    operatorPrinciples: openOperatorPrinciples(dataDir),
     session(role) {
       const router = role === "router";
       return {

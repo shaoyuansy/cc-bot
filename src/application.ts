@@ -20,7 +20,7 @@ import type { RolePrinciple, Turn } from "./turn.ts";
 export interface ApplicationOptions extends Omit<RoleRunOptions, "role" | "resume" | "outputFormat" | "resources" | "guidance" | "hooks" | "agents"> {
   channels: ChannelGateway;
   ledger: TaskLedger;
-  resources?: (role: Role) => Promise<{ sdk: RoleRunOptions["resources"]; indexes?: string[]; hooks?: RoleRunOptions["hooks"]; principles?: readonly RolePrinciple[] }>;
+  resources?: (role: Role) => Promise<{ sdk: RoleRunOptions["resources"]; indexes?: string[]; hooks?: RoleRunOptions["hooks"]; principles?: readonly RolePrinciple[]; operatorPrinciples?: string }>;
   run?: typeof runRole;
   stageRouterMemory?: (changes: readonly RouterMemoryChange[]) => Promise<void>;
   eventHistory?: ConsoleHistory;
@@ -1462,6 +1462,8 @@ export class CCApplication {
   async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; workSource?: SourceRef; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress } = {}) {
     const preparingAt = role === "router" && input.traceId && this.#options.resources ? performance.now() : undefined;
     const resources = await this.#options.resources?.(role);
+    if (role === "router" && !input.relay && resources?.operatorPrinciples?.trim())
+      turn = { ...turn, operatorPrinciples: resources.operatorPrinciples };
     if (preparingAt !== undefined) {
       this.#event("router.resources", "Application prepared Router resources", role, input.taskId,
         Math.round(performance.now() - preparingAt), { traceId: input.traceId });
