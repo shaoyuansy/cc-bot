@@ -12,6 +12,7 @@ import type { TaskLedger } from "../ledger/index.ts";
 import type { Task } from "../ledger/types.ts";
 import type { ConsoleEvent } from "./index.ts";
 import type { ConsoleHistory } from "./history.ts";
+import { nativeSessionPage } from "./web-sessions.ts";
 import { attachmentKey } from "../channels/material.ts";
 import { createAppearance, inventory, revisionOf, type WebAPI, webError } from "./web.ts";
 
@@ -201,11 +202,12 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         case undefined: return ok(projectTask(task));
         case "context-window": return ok(contexts("work", task));
         case "learning": return ok({ status: "unavailable", reason: "CC_SDK_LEARNING_PROVENANCE_UNAVAILABLE", reviews: null, changes: null });
-        case "session": return ok(session(task));
+        case "session": return ok(await session(task));
+        case "executions": return ok(page(ledger.events(task.id).filter(event => event.kind === "work-complete" || event.kind === "review").map(event => ({ id: event.id, kind: event.kind, at: event.at, sessionId: event.sessionId })), offset, limit));
       }
     }
     if (get && path === "/router/context-window") return ok(contexts("router"));
-    if (get && path === "/router/session") return ok(session());
+    if (get && path === "/router/session") return ok(await session());
     if (get && path === "/router/inbox-summary") {
       const { items, counts, total } = channels.store.consoleInbox(offset, limit, query.get("status"));
       return ok({ counts, total, nextOffset: offset + limit < total ? offset + limit : null,
@@ -332,9 +334,20 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const record = channels.store.message(webChannel, webRoom, decodeURIComponent(receipt[1]!));
       return record ? ok({ conversationId: webRoom, status: "accepted" }) : webError(404, "REQUEST_NOT_FOUND");
     }
-    if (method === "POST" && path === "/chat") {
+    const taskInput = /^\/tasks\/([^/]+)\/input(?:\/([^/]+))?$/.exec(path);
+    if (get && taskInput?.[2]) {
+      const task = taskAt(taskInput[1]!);
+      const requestId = decodeURIComponent(taskInput[2]);
+      const stored = channels.store.message(webChannel, webRoom, requestId)?.message.operatorTaskInput;
+      return stored?.taskId === task.id ? ok({ ...stored, requestId, status: "accepted" }) : webError(404, "REQUEST_NOT_FOUND");
+    }
+    if (method === "POST" && (path === "/chat" || (taskInput && !taskInput[2]))) {
       const input = await body();
-      if (input.conversationId !== webRoom) return webError(400, "WEB_CHAT_SINGLETON");
+      const task = taskInput ? taskAt(taskInput[1]!) : undefined;
+      const sessionId = task?.sessions.work;
+      if (task && (!sessionId || input.sessionId !== sessionId)) return webError(409, "TASK_INPUT_SESSION_CHANGED");
+      const operatorTaskInput = task && sessionId ? { taskId: task.id, sessionId } : undefined;
+      if (!task && input.conversationId !== webRoom) return webError(400, "WEB_CHAT_SINGLETON");
 
       if (typeof input.requestId !== "string" || !/^[0-9a-f-]{36}$/.test(input.requestId) ||
           typeof input.text !== "string" || Buffer.byteLength(input.text) > 64 * 1024)
@@ -362,6 +375,8 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const verify = () => {
         const stored = channels.store.message(source.channel, source.conversationId, source.messageId);
         if (stored && (stored.message.text !== input.text ||
+          stored.message.operatorTaskInput?.taskId !== operatorTaskInput?.taskId ||
+          stored.message.operatorTaskInput?.sessionId !== operatorTaskInput?.sessionId ||
           JSON.stringify(stored.message.attachments?.map(x=>x.id) ?? []) !== JSON.stringify(attached.map(x=>x.id))))
           return webError(409, "ROUTER_OPERATOR_REQUEST_CONFLICT");
         return !!stored;
@@ -380,8 +395,9 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       }
       if (!verify()) channels.receive({ ...source, senderId: "console-operator", senderName: operator,
         text: input.text, occurredAt: Date.now(), revision: "original", kind: "message", origin: "live",
-        ...(attached.length && { attachments: attached }) });
-      return ok({ conversationId: webRoom, accepted: true, status: "accepted" }, 202);
+        ...(attached.length && { attachments: attached }), ...(operatorTaskInput && { operatorTaskInput }) });
+      return ok(operatorTaskInput ? { ...operatorTaskInput, requestId, status: "accepted" }
+        : { conversationId: webRoom, accepted: true, status: "accepted" }, 202);
     }
     if (get && (path === "/evolution" || path.startsWith("/evolution/items/"))) {
       const files = await inventory(knowledge.memoryEntriesDir, knowledge.skillsDir);
@@ -403,12 +419,16 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         skills: { activeCount: skills, candidateCount: 0, loadCount: null, lastUsedAt: null, trackingSince: null,
           coverage: "bot-installed-and-learned", totalCount: skills, installedCount: skills, inventoryComplete: true } });
     }
-    function session(task?: Task) {
+    async function session(task?: Task) {
       const scope = task ? "work" : "router";
-      const { events: rows, nextCursor, cursorUnavailable } = history.pageScope(scope, { taskId: task?.id, before: query.get("before") ?? undefined, limit });
-      if (cursorUnavailable) return webError(409, "SESSION_PAGE_STALE");
       const active = task ? task.phase === "running" && !task.interruption
         : app.snapshot().roles?.some(x => x.role === scope && x.status === "running") ?? false;
+      const sessionId = task ? task.sessions.work : await readFile(join(dataDir, "router-session"), "utf8").then(text => text.trim())
+        .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return undefined; });
+      const native = await nativeSessionPage({ dataDir, sessionId, query, active });
+      if (native) return native;
+      const { events: rows, nextCursor, cursorUnavailable } = history.pageScope(scope, { taskId: task?.id, before: query.get("before") ?? undefined, limit });
+      if (cursorUnavailable) return webError(409, "SESSION_PAGE_STALE");
       return { items: [...rows].reverse().map(projectEvent), total: rows.length, before: nextCursor, status: "ready",
         scope: "cc-sdk-observations", sessionId: task?.sessions.work ?? null, live: { active, items: [] } };
     }

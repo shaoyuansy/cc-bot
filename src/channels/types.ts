@@ -24,6 +24,7 @@ export interface InboundMessage extends Destination {
   kind: "message" | "recall" | "reaction";
   replyTo?: string;
   replyToConversationId?: string;
+  operatorTaskInput?: { taskId: string; sessionId: string };
   origin?: "live" | "history";
   mentions?: string[];
   attachments?: Attachment[];

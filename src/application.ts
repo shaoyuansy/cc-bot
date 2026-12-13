@@ -746,7 +746,9 @@ export class CCApplication {
   #routeContext(entry: InboxEntry): RouteContext {
     const source = sourceOf(entry);
     const text = entry.message.text;
-    const exact = this.ledger.tasksForMessage(source);
+    const explicit = source.channel === "web" && entry.message.senderId === "console-operator" && entry.message.operatorTaskInput
+      ? this.ledger.task(entry.message.operatorTaskInput.taskId) : undefined;
+    const exact = explicit ? [explicit] : this.ledger.tasksForMessage(source);
     const quoteSource = quoteOf(entry);
     const quote = quoteSource ? this.#tasksForQuote(quoteSource) : [];
     const local = new Set(this.ledger.tasksInScope(source).map(task => task.id));
@@ -770,8 +772,8 @@ export class CCApplication {
     const candidates = [...new Map([...exact, ...quote, ...candidatesByTitle].map(task => [task.id, task])).values()];
     const recipients = this.#recipientEvidence([source, ...(quoteSource ? [quoteSource] : []),
       ...candidates.filter(task => local.has(task.id)).flatMap(task => task.sources)]);
-    const turn: Turn = { objective: "Understand and process this channel message.", message: text, history,
-      evidence: [...candidates.map(task => this.#controlEvidence(task, source,
+    const turn: Turn = { objective: explicit ? "Process a supplement entered on this existing task's Work page." : "Understand and process this channel message.", message: text, history,
+      evidence: [...(explicit ? ["The console operator selected this task for the supplement: " + explicit.id] : []), ...candidates.map(task => this.#controlEvidence(task, source,
         exact.some(item => item.id === task.id), quote.some(item => item.id === task.id))),
         requestReference(entry), ...recipients, ...this.#outboundEvidence(source, localReplyTo(entry.message))] };
     return { candidates, exact, quote, turn };
@@ -827,7 +829,8 @@ export class CCApplication {
   async #applyDecision(entry: InboxEntry, candidates: Task[], decision: Decision, workBatch?: Map<string, QueuedBatchWork>) {
     const source = sourceOf(entry), text = entry.message.text;
     if (decision.action === "ignore" && !decision.resultDelivery) return true;
-    let task = candidates.find(candidate => candidate.id === decision.taskId);
+    const explicit = source.channel === "web" && entry.message.senderId === "console-operator" && entry.message.operatorTaskInput;
+    let task = candidates.find(candidate => candidate.id === (explicit ? explicit.taskId : decision.taskId));
     if (task) task = this.ledger.task(task.id) ?? task;
     const operation = operationOf(entry), traceId = traceOf(entry);
     if (decision.action === "ignore") {
