@@ -1535,7 +1535,7 @@ export class CCApplication {
   async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; workSource?: SourceRef; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}) {
     const preparingAt = role === "router" && input.traceId && this.#options.resources ? performance.now() : undefined;
     const resources = await this.#options.resources?.(role);
-    if (role === "router" && !input.relay && resources?.operatorPrinciples?.trim())
+    if (role === "router" && !input.relay && resources?.operatorPrinciples !== undefined)
       turn = { ...turn, operatorPrinciples: resources.operatorPrinciples };
     if (preparingAt !== undefined) {
       this.#event("router.resources", "Application prepared Router resources", role, input.taskId,

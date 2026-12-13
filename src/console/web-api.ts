@@ -159,7 +159,8 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       tokens: token.estimatedTokens, contextWindow: token.maxTokens, requestAt: e.at,
       ...(provider && { providerInput: { tokens: provider.usage!.inputTokens, at: provider.at,
         sameRequest: !!provider.requestId && provider.requestId === e.requestId } }) }
-      : { status: "unavailable", reason: task && !task.sessions.work ? "task-not-started" : "awaiting-model-usage" };
+      : { status: "unavailable", reason: task && !task.sessions.work ? "task-not-started"
+        : h.events[0]?.compact ? "awaiting-model-usage" : undefined };
   };
   const webapi: WebAPI = async ({ path, query, method, body }) => {
     const get = method === "GET" || method === "HEAD", ok = (value: unknown, status?: number) => ({value, status});
