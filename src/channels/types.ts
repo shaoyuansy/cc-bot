@@ -56,6 +56,7 @@ export interface ControlLookup {
   taskId?: string;
   operation?: ControlTaskOperation;
   outboundQuery?: string;
+  channelHistory?: { from: string; to: string };
 }
 
 export interface ControlLookupResult {

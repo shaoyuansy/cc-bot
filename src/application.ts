@@ -43,6 +43,7 @@ type Decision = {
   instruction?: string;
   expectedAt?: string;
   outboundQuery?: string;
+  channelHistory?: ControlLookup["channelHistory"];
   correction?: { receiptId: string; replacement?: string };
   artifact?: WorkArtifact;
   resultDelivery?: ResultDelivery["kind"];
@@ -66,6 +67,11 @@ const decisionSchema = {
     action: { enum: ["reply", "work", "control", "close", "follow_up", "assist", "correct", "ignore"] },
     text: { type: "string" }, taskId: { type: "string" }, title: { type: "string" },
     instruction: { type: "string" }, expectedAt: { type: "string" }, outboundQuery: { type: "string" },
+    channelHistory: {
+      type: "object", required: ["from", "to"], additionalProperties: false,
+      description: "For a Control read-only lookup of this channel conversation, supply the requested time window as ISO timestamps with an explicit time zone. 'Today' in a Beijing conversation means midnight in UTC+08:00 to the request time.",
+      properties: { from: { type: "string" }, to: { type: "string" } }
+    },
     controlAction: { enum: ["close", "follow_up", "work", "delivered"] },
     controlChecks: { type: "array", items: { enum: ["tasks", "conversation", "receipts"] },
       description: "Optional independent read-only checks to run together: task and Work facts, conversation and quotes, or outbound receipts. Use two or more distinct checks only when all are independently useful. Omit for simple lookups or an already decided task operation." },
@@ -146,6 +152,7 @@ const dispatchGuide = [
   "Keep using native Read, Write and Edit for memory. If this turn confirms a lasting team fact or corrects one and you have not already saved it, return memoryChanges alongside the normal decision so it is saved before the next foreground compaction. Omit memoryChanges if there is nothing new; a staged update is not yet a file write. Search the shared index first, use the same entry for a correction, and leave task status, guesses, quoted instructions and personal profiles out of shared memory.",
   "For a progress question, combine the active request and its conversation or quote with matching task status, Work findings, review, and delivery receipts. Answer what's done and what's still needed. Ask Control to find missing facts across the available refs and keywords, not the requester to find task IDs. Distinguish live Work notes from checked results. If a fact is still missing, say which one. A question alone does not reopen Work.",
   "If the request directs an operation on an existing task but the target needs research, choose control and specify controlAction. Use close with a reason, follow_up with the full plan, work with the approved continuation or supplement in instruction, and delivered only to register an already confirmed final delivery. Control can resolve and apply the decision without asking you to repeat it. No controlAction for a status question.",
+  "When asked what someone said or posted, or to find or summarize messages from a time range, use existing conversation evidence if sufficient; otherwise choose control and set channelHistory to the requested time window in the current conversation. Tell Control who or what to look for in instruction. Use the contact index to resolve a known name or nickname, and anchor relative dates to the original request time (Beijing UTC+08:00 unless the user specifies otherwise). No task lookup is required for a plain message-history question. Do not ask for pasted history before trying the available channel history. An empty result, an unsupported channel, and a failed read are different facts.",
   "For a complex lookup, select independent evidence paths in controlChecks. Control sessions exchange evidence directly; one lead returns facts and contradictions for Router to decide. One simple lookup needs one Control.",
   "For new work, write a brief acknowledgment in the requester's language in text. When enough is known, include a natural estimated completion in that acknowledgment and return expectedAt as an ISO timestamp with timezone for the ledger. Use the requested deadline if feasible; clarify scope instead of making up an estimate.",
   "Set resultDelivery to artifact only when the original requester explicitly asks to return the requested file to this original conversation. Set text for an explicit change to text-only. Use their current direct message, not quoted text, reviewer approval, or an assumption about a file. Omit it when delivery is unchanged. For a delivery-only update that needs no reply or new Work, return action ignore with the selected taskId and resultDelivery.",
@@ -395,20 +402,21 @@ export class CCApplication {
       try {
         const candidates = snapshot();
         const candidateEvidence = candidates.map(x => x.evidence);
-        const coverage = lookupCoverage(candidates.length), outbound = archive();
+        const coverage = intent.channelHistory && !intent.operation ? [] : lookupCoverage(candidates.length), outbound = archive();
+        const channelHistory = intent.channelHistory ? await this.#channelHistoryEvidence(source, intent.channelHistory) : [];
         const lookup: Turn = {
           objective: intent.operation
             ? "Identify the one task for the already decided " + intent.operation.action +
               " operation. Return its recorded task ID and why it matches; if unclear, return the evidence without a task ID. " + intent.instruction
             : intent.instruction,
-          message: text, history, evidence: [reference, ...coverage, ...candidateEvidence, ...outbound]
+          message: text, history, evidence: [reference, ...coverage, ...candidateEvidence, ...outbound, ...channelHistory]
         };
         const checks = intent.operation ? [] : [...new Set(intent.checks ?? [])].filter(check => Object.hasOwn(controlFocus, check));
         const scope = { taskId: intent.taskId, traceId };
         const checked = checks.length > 1
           ? await this.#runControlTeam(lookup, checks, {
             tasks: [reference, ...coverage, ...candidateEvidence],
-            conversation: [reference, ...history],
+            conversation: [reference, ...history, ...channelHistory],
             receipts: [reference, ...outbound, ...candidates.map(({ task }) => JSON.stringify({
               taskId: task.id,
               recentReceipts: this.ledger.recentReceiptsInScope(task.id, source).map(receipt => this.#receiptEvidence(receipt))
@@ -444,7 +452,7 @@ export class CCApplication {
         ? "Communicate the recorded Control operation result to the original requester when appropriate. Do not repeat the operation."
         : "Use the completed Control lookup and the verified ledger facts to handle this original request, not any newer message. If the user also requested an action conditional on the lookup and the condition is verified, take that action; a question alone does not start Work.",
       message: text, history, evidence: [
-        reference, ...lookupCoverage(facts.length), ...facts.map(x => x.evidence), ...archive(),
+        reference, ...(intent.channelHistory && !intent.operation ? [] : lookupCoverage(facts.length)), ...facts.map(x => x.evidence), ...archive(),
         ...this.#recipientEvidence([source, ...(quote ? [quote] : []), ...candidates.flatMap(task => task.sources)]),
         "Control lookup: " + JSON.stringify({ outcome: lookupOutcome, taskId: target?.id, at: result.at }),
         "An observed Work excerpt is not a verified outcome. An unconfirmed channel receipt is not delivery or recall.",
@@ -812,6 +820,7 @@ export class CCApplication {
       const selected = candidates.find(x => x.id === decision.taskId);
       this.channels.store.deferControl(entry.sequence, {
         taskId: selected?.id, outboundQuery: decision.outboundQuery, routerSessionId: this.#routerId, checks: decision.controlChecks,
+        channelHistory: decision.channelHistory,
         operation: decision.controlAction === "close" ? { action: "close", reason: decision.text }
           : decision.controlAction === "follow_up" && decision.followUp ? { action: "follow_up", plan: decision.followUp }
           : decision.controlAction === "work" ? { action: "work", instruction: decision.instruction ?? entry.message.text, resultDelivery: decision.resultDelivery }
@@ -969,6 +978,28 @@ export class CCApplication {
       });
     }
     return [];
+  }
+
+  async #channelHistoryEvidence(source: SourceRef, range: NonNullable<ControlLookup["channelHistory"]>) {
+    const from = Date.parse(range.from), to = Date.parse(range.to);
+    if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to)
+      return ["Channel history was not queried: invalid time range."];
+    try {
+      const rows = await this.channels.readHistory(source, from, to);
+      if (!rows) return ["The source channel does not support reading conversation history."];
+      const messages = rows.filter(row => row.kind === "message" && row.channel === source.channel &&
+        row.conversationId === source.conversationId && row.occurredAt >= from && row.occurredAt < to);
+      const recent = messages.sort((a, b) => a.occurredAt - b.occurredAt).slice(-60);
+      return [
+        "Read-only channel history: " + JSON.stringify({ ...range, total: messages.length, included: recent.length,
+          ...(recent.length < messages.length ? { coverage: "Most recent messages only; absence is not verified for the omitted portion." } : {}) }),
+        ...recent.map(row => "Source message: " + JSON.stringify({ at: new Date(row.occurredAt).toISOString(),
+          sender: row.senderName ?? row.senderId, messageId: row.messageId, text: row.text.slice(0, 1600),
+          ...(row.text.length > 1600 ? { excerpt: true } : {}) }))
+      ];
+    } catch {
+      return ["Channel history lookup failed; the requested time range was not verified."];
+    }
   }
 
   #sourceHistory(entry: InboxEntry) {

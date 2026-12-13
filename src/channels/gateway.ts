@@ -86,6 +86,10 @@ export class ChannelGateway {
     return receipt;
   }
 
+  async readHistory({ channel, conversationId }: Destination, from: number, to: number): Promise<InboundMessage[] | undefined> {
+    return this.#adapters.get(channel)?.history?.(conversationId, from, to);
+  }
+
   async catchUp(channel: string, conversationId: string, initialFrom: number, through = Date.now()): Promise<number> {
     const adapter = this.#adapter(channel);
     if (!adapter.history) return 0;
