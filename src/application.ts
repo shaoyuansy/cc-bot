@@ -152,7 +152,10 @@ const dispatchGuide = [
   "Use follow_up for a time, prerequisite, or already-confirmed assistance receipt, with the actual next step, assignee, and check time. When a timed prerequisite check finds no change, keep the dependency and set the next check time."
 ].join("\n");
 const workArtifactGuide = 'If completing a file for delivery, append one plain final line <work-artifact>{"name":"relative/path","kind":"file"}</work-artifact> to your result, using the exact path relative to this task workspace and kind "image" for an image. Omit the line for a text-only result or scratch files.';
-const reviewGuide = "Judge the Work result against the original request and linked requirement updates. The assigned Work instruction describes this run; it does not replace the task's acceptance criteria. Open the reported artifacts or evidence needed to check the result. If you approve a work artifact for delivery, return artifact with the exact task-relative path and kind of the file you checked. If unacceptable, return the exact missing condition and what to verify after rework. Do not contact the channel.";
+const scopedSamples = "When the request explicitly supplies sample data for a bounded test, use those inputs as the test evidence. For real work, verify against the sources the task requires.";
+const workGuide = "Prepare the requested result for Router. Router handles the final reply to the requester and verifies its receipt after review. "
+  + scopedSamples + " " + workArtifactGuide;
+const reviewGuide = "Judge the Work result against the original request and linked requirement updates. The assigned Work instruction describes this run; it does not replace the task's acceptance criteria. This review happens before any final Router delivery. Assess the proposed response or artifact now; Router sends it and verifies the receipt after approval. If Work itself was assigned an external action, check its evidence and flag it if incomplete. " + scopedSamples + " Open the reported artifacts or evidence needed to check the result. If you approve a work artifact for delivery, return artifact with the exact task-relative path and kind of the file you checked. If unacceptable, return the exact missing condition and what to verify after rework. Do not contact the channel.";
 
 function workCompletion(text: string): { result: string; artifact?: WorkArtifact } {
   const marker = /(?:^|\r?\n)<work-artifact>([^\r\n]*)<\/work-artifact>\s*$/u.exec(text);
@@ -521,7 +524,19 @@ export class CCApplication {
     try {
       decision = await this.#askRouter(turn);
       if (task && decision.action === "control") {
-        const facts = await this.#role("control", { ...turn, objective: decision.instruction ?? "Verify the current facts for this due task." }, { taskId: task.id });
+        const current = this.ledger.task(task.id) ?? task;
+        const source = current.source;
+        const original = source && this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
+        const facts = await this.#role("control", {
+          task: current.id,
+          objective: "Answer Router's fact question for this already identified task using the recorded evidence. Inspect linked evidence only for a specific missing fact, and report what is still unknown.",
+          message: decision.instruction ?? "Summarize the recorded facts needed for this due item.",
+          currentFacts: [JSON.stringify(notice), source ? this.#controlEvidence(current, source, true, false) : describe(current),
+            JSON.stringify({ originalWorkSession: current.sessions.work, workInstruction: current.work?.instruction }),
+            ...(prerequisite ? ["Prerequisite: " + describe(prerequisite)] : []),
+            ...(original && !original.disposition ? ["Original request text: " + original.message.text] : [])],
+          citations: original && !original.disposition ? [requestReference(original)] : source ? [JSON.stringify(source)] : []
+        }, { taskId: task.id });
         decision = await this.#askRouter({ ...turn, evidence: [...(turn.evidence ?? []), facts.text] });
       }
     } catch (error) {
@@ -1177,7 +1192,7 @@ export class CCApplication {
             ...(current.interruption?.reason === "unknown-effect"
               ? ["The prior turn's effect is unknown. Check what already happened before continuing; do not repeat it blindly."] : [])
           ]
-        }, { resume: current.sessions.work, taskId: task.id, traceId, handoff, guidance: workArtifactGuide,
+        }, { resume: current.sessions.work, taskId: task.id, traceId, handoff, guidance: workGuide,
           workSource: inputs[0] && sourceOf(inputs[0]) });
       } catch (error) {
         const sessionId = error instanceof RoleRunError ? error.sessionId ?? current.sessions.work : current.sessions.work;
@@ -1206,16 +1221,16 @@ export class CCApplication {
   async #finishWork(task: Task, traceId?: string) {
     const work = task.work!;
     traceId ??= this.#recordedEvent("work:" + work.eventId)?.traceId;
+    const current = this.ledger.task(task.id) ?? task;
+    const readSource = ({ channel, conversationId, messageId }: SourceRef) => {
+      const entry = this.channels.store.message(channel, conversationId, messageId, true);
+      return entry?.disposition ? undefined : entry;
+    };
+    const original = current.source && readSource(current.source);
+    const updates = (current.requirementSources ?? []).map(readSource)
+      .filter((entry): entry is InboxEntry => !!entry && entry.sequence !== original?.sequence);
     let judged = task;
     if (!task.review) {
-      const current = this.ledger.task(task.id) ?? task;
-      const readSource = ({ channel, conversationId, messageId }: SourceRef) => {
-        const entry = this.channels.store.message(channel, conversationId, messageId, true);
-        return entry?.disposition ? undefined : entry;
-      };
-      const original = current.source && readSource(current.source);
-      const updates = (current.requirementSources ?? []).map(readSource)
-        .filter((entry): entry is InboxEntry => !!entry && entry.sequence !== original?.sequence);
       const requirements = [...(original ? [original] : []), ...updates];
       const receivedSessionEventId = work.eventId + ":review-received";
       const receivedSession = this.ledger.event(receivedSessionEventId);
@@ -1282,12 +1297,48 @@ export class CCApplication {
       this.#startWork(judged, "Address this review in the original Work: " + verdict.reason, handoff, undefined, traceId);
       return;
     }
-    const delivery = await this.#askRouter({
-      objective: "The attached work passed temporary review. Decide how to deliver it or close the internal task."
-        + (judged.resultDelivery ? " A final reply uses the recorded request's delivery mode. Supply the reply text; do not repeat the file path." :
-          verdict.artifact ? " If delivering the checked artifact, use the recorded review artifact." : ""),
-      message: task.title, evidence: [describe(judged), ...this.#recipientEvidence(judged.sources)]
-    }, { ...handoff, from: "review" }, { taskId: task.id, traceId }).catch((error: unknown) => {
+    const source = judged.source;
+    const deliveryId = work.eventId + ":delivery";
+    const channelReceipt = this.channels.store.receipt(deliveryId);
+    const finalReceipts = this.ledger.finalReceiptsForWork(work.eventId);
+    const hasFinalRecord = !!this.ledger.receipt(deliveryId) || finalReceipts.length > 0;
+    const deliveryTurn: Turn = {
+      objective: "The attached work passed temporary review. Decide how to deliver the reviewed result to the original requester or close the internal task."
+        + " Use the recorded state of this exact delivery: not-started means no final send was initiated; unknown or pending channel state is not a reason to resend."
+        + " A prior acknowledgment is not a final receipt. Ask Control only for a specific fact missing from the evidence."
+        + (judged.resultDelivery ? " A final reply uses the recorded request's delivery mode. Supply the reply text; do not repeat the file path." : verdict.artifact ? " If delivering the checked artifact, use the recorded review artifact." : ""),
+      message: original?.message.text || task.title,
+      evidence: [
+        source ? "Original delivery binding (reply to this message): " + JSON.stringify(source) : describe(judged),
+        ...(original ? [requestReference(original)] : []),
+        ...updates.slice(-3).map(entry => "Requirement update: " + JSON.stringify({
+          source: sourceOf(entry), revision: entry.message.revision, text: entry.message.text
+        })),
+        ...(source ? [this.#controlEvidence(judged, source, true, false)] : []),
+        "Recorded final delivery operation: " + JSON.stringify({
+          id: deliveryId, state: channelReceipt?.state ?? (hasFinalRecord ? "ledger-recorded" : "not-started"),
+          channelReservation: !!channelReceipt, finalLedgerRecord: hasFinalRecord,
+          finalReceipts: finalReceipts.map(receipt => this.#receiptEvidence(receipt))
+        }),
+        ...this.#recipientEvidence(judged.sources)
+      ]
+    };
+    const scope = { taskId: task.id, traceId };
+    const delivery = await this.#askRouter(deliveryTurn, { ...handoff, from: "review" }, scope).then(async decision => {
+      if (decision?.action !== "control") return decision;
+      const checked = await this.#role("control", {
+        task: task.id,
+        objective: "Answer Router's specific fact question for this reviewed result. Report the recorded facts, not a delivery decision.",
+        message: decision.instruction ?? decision.outboundQuery ?? "Check the reviewed result and its delivery records.",
+        evidence: [deliveryTurn.message, ...deliveryTurn.evidence ?? [],
+          ...(source ? this.#outboundEvidence(source, undefined, decision.outboundQuery) : [])]
+      }, scope);
+      return this.#askRouter({
+        ...deliveryTurn,
+        objective: deliveryTurn.objective + " With Control's lookup complete, decide the final disposition using the recorded delivery state.",
+        evidence: [...deliveryTurn.evidence ?? [], "Control lookup: " + checked.text]
+      }, undefined, scope);
+    }).catch((error: unknown) => {
       if (error instanceof RoleRunError) {
         if (error.code === "router-paused" || error.availability) {
           this.#deferredReviews.set(task.id, work.eventId);
@@ -1330,7 +1381,7 @@ export class CCApplication {
         return;
       }
       if (!attach && !delivery.text) return;
-      const receipt = await this.#reply(task.source, delivery.text ?? "", work.eventId + ":delivery", current, true, attach ? file : undefined, traceId);
+      const receipt = await this.#reply(task.source, delivery.text ?? "", deliveryId, current, true, attach ? file : undefined, traceId);
       const after = this.ledger.task(task.id), confirmed = this.ledger.receipt(receipt.id);
       if (receipt.state === "sent" && after?.phase === "completed" && after.work?.eventId === work.eventId &&
           after.review?.accepted === true && confirmed && deliveryFulfillsRequest(after, confirmed))
