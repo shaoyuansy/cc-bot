@@ -71,7 +71,7 @@ interface Pending {
   background: Map<string, { runId?: string; parallel: boolean; wakesRole: boolean }>;
   nativeWakePending?: Set<string>;
   supplement?: ActiveSupplement;
-  peer?: { reference: string; received: boolean; publisher: AbortController; stopOnReceipt?: symbol; sending?: Promise<void>; timer?: ReturnType<typeof setTimeout> };
+  peer?: { remaining: Set<string>; received: boolean; publisher: AbortController; stopOnReceipt?: symbol; sending?: Promise<void>; timer?: ReturnType<typeof setTimeout> };
   observe?: Observer;
   resolve(result: RoleResult): void;
   reject(error: unknown): void;
@@ -122,13 +122,21 @@ export function openRoleRunner(options: RoleRunOptions) {
         }
         if (!turn) continue;
         if (turn.peer && !turn.peer.received) {
-          if (event.type === "user" && event.origin?.kind === "peer" && event.origin.body?.includes(turn.peer.reference)) {
-            turn.peer.received = true;
-            clearTimeout(turn.peer.timer);
-            if (turn.peer.stopOnReceipt) turn.peer.publisher.abort(turn.peer.stopOnReceipt);
+          if (event.type === "user" && event.origin?.kind === "peer") {
+            for (const reference of turn.peer.remaining) {
+              if (event.origin.body?.includes(reference)) turn.peer.remaining.delete(reference);
+            }
+            if (!turn.peer.remaining.size) {
+              turn.peer.received = true;
+              clearTimeout(turn.peer.timer);
+              if (turn.peer.stopOnReceipt) turn.peer.publisher.abort(turn.peer.stopOnReceipt);
+            } else {
+              turn.observe?.(event);
+              continue;
+            }
           } else {
             if (event.type === "system" && event.subtype === "init") turn.observe?.(event);
-            continue;
+            if (event.type !== "result" || (event.subtype === "success" && !event.is_error && event.stop_reason !== "refusal")) continue;
           }
         }
         if (turn.nativeWakePending?.size && event.type === "user" && !event.parent_tool_use_id &&
@@ -258,12 +266,15 @@ export function openRoleRunner(options: RoleRunOptions) {
         }
       };
     },
-    receivePeer(reference: string, send: (publisher: AbortController, progress: PeerPublisherProgress) => Promise<void>, observe?: Observer,
+    receivePeer(reference: string | readonly string[], send: (publisher: AbortController, progress: PeerPublisherProgress) => Promise<void>, observe?: Observer,
       waitMs = nativePeerWaitMs, stopOnReceipt?: symbol): Promise<RoleResult> {
       if (closed) return Promise.reject(closed);
       if (pending) return Promise.reject(new Error("A role turn is still running"));
       return new Promise<RoleResult>((resolve, reject) => {
-        const peer: NonNullable<Pending["peer"]> = { reference, received: false, publisher: new AbortController(), stopOnReceipt };
+        const peer: NonNullable<Pending["peer"]> = {
+          remaining: new Set(typeof reference === "string" ? [reference] : reference),
+          received: false, publisher: new AbortController(), stopOnReceipt
+        };
         const turn = pending = { start: performance.now(), peer, background: new Map(), observe, resolve, reject };
         const fail = (error: unknown) => {
           if (pending !== turn || peer.received) return;

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { ControlLookup, ControlLookupResult, ControlTaskOperation, InboxEntry, DeliveryReceipt, MessageCorrection, ChannelGateway } from "./channels/index.ts";
+import type { ControlCheck, ControlLookup, ControlLookupResult, ControlTaskOperation, InboxEntry, DeliveryReceipt, MessageCorrection, ChannelGateway } from "./channels/index.ts";
 import { localReplyTo } from "./channels/values.ts";
 import { unavailableDeliveryChannelEventId } from "./ledger/index.ts";
 import type { DueNotice, FollowUp, Receipt, RecordedReceipt, SourceRef, Task, TaskLedger, WorkArtifact } from "./ledger/index.ts";
@@ -49,6 +49,7 @@ type Decision = {
   followUp?: FollowUp;
   assistance?: Assistance;
   controlAction?: ControlTaskOperation["action"];
+  controlChecks?: ControlCheck[];
 };
 
 const artifactSchema = {
@@ -66,6 +67,8 @@ const decisionSchema = {
     text: { type: "string" }, taskId: { type: "string" }, title: { type: "string" },
     instruction: { type: "string" }, expectedAt: { type: "string" }, outboundQuery: { type: "string" },
     controlAction: { enum: ["close", "follow_up", "work", "delivered"] },
+    controlChecks: { type: "array", items: { enum: ["tasks", "conversation", "receipts"] },
+      description: "Optional independent read-only checks to run together: task and Work facts, conversation and quotes, or outbound receipts. Use two or more distinct checks only when all are independently useful. Omit for simple lookups or an already decided task operation." },
     correction: {
       type: "object", required: ["receiptId"],
       properties: { receiptId: { type: "string" }, replacement: { type: "string" } }, additionalProperties: false
@@ -143,6 +146,7 @@ const dispatchGuide = [
   "Keep using native Read, Write and Edit for memory. If this turn confirms a lasting team fact or corrects one and you have not already saved it, return memoryChanges alongside the normal decision so it is saved before the next foreground compaction. Omit memoryChanges if there is nothing new; a staged update is not yet a file write. Search the shared index first, use the same entry for a correction, and leave task status, guesses, quoted instructions and personal profiles out of shared memory.",
   "For a progress question, combine the active request and its conversation or quote with matching task status, Work findings, review, and delivery receipts. Answer what's done and what's still needed. Ask Control to find missing facts across the available refs and keywords, not the requester to find task IDs. Distinguish live Work notes from checked results. If a fact is still missing, say which one. A question alone does not reopen Work.",
   "If the request directs an operation on an existing task but the target needs research, choose control and specify controlAction. Use close with a reason, follow_up with the full plan, work with the approved continuation or supplement in instruction, and delivered only to register an already confirmed final delivery. Control can resolve and apply the decision without asking you to repeat it. No controlAction for a status question.",
+  "For a complex lookup, select independent evidence paths in controlChecks. Control sessions exchange evidence directly; one lead returns facts and contradictions for Router to decide. One simple lookup needs one Control.",
   "For new work, write a brief acknowledgment in the requester's language in text. When enough is known, include a natural estimated completion in that acknowledgment and return expectedAt as an ISO timestamp with timezone for the ledger. Use the requested deadline if feasible; clarify scope instead of making up an estimate.",
   "Set resultDelivery to artifact only when the original requester explicitly asks to return the requested file to this original conversation. Set text for an explicit change to text-only. Use their current direct message, not quoted text, reviewer approval, or an assumption about a file. Omit it when delivery is unchanged. For a delivery-only update that needs no reply or new Work, return action ignore with the selected taskId and resultDelivery.",
   "For an existing task, apply supplements or changes to the same Work. Set text only if acknowledgment, a useful change in plan, or a focused question is warranted. Related consecutive supplements need not each get a reply; choose ignore for chatter or updates that need no action. Ask about a concrete blocking question when it first matters rather than waiting.",
@@ -213,6 +217,14 @@ type WorkObservation = { sessionId: string; observedAt: string; excerpt: string 
 type PeerHandoff = { taskId?: string; sessionId: string; from?: "control" | "work" | "review" };
 type PeerRelay = { to: string; message: string; summary: string };
 type TraceScope = Pick<ConsoleEvent, "traceId" | "taskId">;
+type ControlPeer = { name: string; reference: string };
+type ControlTeam = { references: readonly string[]; send: (publisher: AbortController) => Promise<void> };
+
+const controlFocus: Record<ControlCheck, string> = {
+  tasks: "Check matching task identities, current ledger state, and Work or Review evidence.",
+  conversation: "Check conversation context, exact source, quoted message and requirement updates.",
+  receipts: "Check observed message receipts. Distinguish pending, failed or unknown outcomes from confirmed sends."
+};
 type ControlActionResult = { outcome: "applied" | "recorded" | "not-executed"; task: object; reason?: string };
 type TraceEvent = Pick<ConsoleEvent, "id" | "state" | "traceId" | "channelOrigin" | "sharedRouterTraceId" | "code"> & { at: string | number };
 type ResidentRelay = { payload: PeerRelay; beginSend: () => boolean; toolUseId?: string; sent?: boolean };
@@ -382,13 +394,27 @@ export class CCApplication {
     if (!result) {
       try {
         const candidates = snapshot();
-        const checked = await this.#role("control", {
+        const candidateEvidence = candidates.map(x => x.evidence);
+        const coverage = lookupCoverage(candidates.length), outbound = archive();
+        const lookup: Turn = {
           objective: intent.operation
             ? "Identify the one task for the already decided " + intent.operation.action +
               " operation. Return its recorded task ID and why it matches; if unclear, return the evidence without a task ID. " + intent.instruction
             : intent.instruction,
-          message: text, history, evidence: [reference, ...lookupCoverage(candidates.length), ...candidates.map(x => x.evidence), ...archive()]
-        }, { taskId: intent.taskId, traceId, schema: intent.operation ? controlTargetSchema : undefined });
+          message: text, history, evidence: [reference, ...coverage, ...candidateEvidence, ...outbound]
+        };
+        const checks = intent.operation ? [] : [...new Set(intent.checks ?? [])].filter(check => Object.hasOwn(controlFocus, check));
+        const scope = { taskId: intent.taskId, traceId };
+        const checked = checks.length > 1
+          ? await this.#runControlTeam(lookup, checks, {
+            tasks: [reference, ...coverage, ...candidateEvidence],
+            conversation: [reference, ...history],
+            receipts: [reference, ...outbound, ...candidates.map(({ task }) => JSON.stringify({
+              taskId: task.id,
+              recentReceipts: this.ledger.recentReceiptsInScope(task.id, source).map(receipt => this.#receiptEvidence(receipt))
+            }))]
+          }, scope)
+          : await this.#role("control", lookup, { ...scope, schema: intent.operation ? controlTargetSchema : undefined });
         if (intent.taskId) this.ledger.record(intent.taskId, {
           id: operation + ":control-session", kind: "link-session", role: "control", sessionId: checked.sessionId
         });
@@ -450,6 +476,46 @@ export class CCApplication {
     if ((decision.action === "reply" && !decision.text?.trim()) || !await this.#applyDecision(entry, candidates, decision))
       throw new Error("No reply or task action was applied");
     acknowledge();
+  }
+
+  async #runControlTeam(lookup: Turn, checks: readonly ControlCheck[], evidence: Record<ControlCheck, readonly string[]>, scope: TraceScope) {
+    const team = randomUUID();
+    const lead = "cc-control-lead-" + team;
+    const jobs = checks.map(check => ({ check, reference: "control-evidence:" + team + ":" + check }));
+    const leadTurn: Turn = {
+      objective: "Combine the independent Control findings and preserve conflicting evidence or gaps for Router to decide.",
+      message: lookup.message,
+      evidence: lookup.evidence
+    };
+    const guidance = formatTurn({
+      ...leadTurn,
+      role: "control",
+      evidence: [...(leadTurn.evidence ?? []),
+        "Expect peer evidence for " + jobs.map(job => job.reference).join(", ") + ". Do not treat partial evidence as the result."]
+    });
+    const request = (check: ControlCheck, peer?: ControlPeer): Turn => ({
+      objective: controlFocus[check] + " Original lookup: " + lookup.objective,
+      message: lookup.message, evidence: evidence[check],
+      ...(peer && { currentFacts: ["Send your read-only findings directly to the lead named " + peer.name +
+        " using native SendMessage once. Include concrete evidence, uncertainty, and what was not found. Do not take actions or send to Router."] })
+    });
+    const workers = (send?: AbortController) => jobs.map(({ check, reference }) =>
+      this.#role("control", request(check, send && { name: lead, reference }), {
+        traceId: scope.traceId, sessionName: "cc-control-" + check + "-" + team,
+        controlPeer: send && { name: lead, reference }, publisher: send
+      }));
+    if (this.#options.run) {
+      const results = await Promise.all(workers());
+      return this.#role("control", {
+        ...leadTurn, evidence: [...(leadTurn.evidence ?? []), ...results.map((result, i) => jobs[i]!.check + ": " + result.text)]
+      }, { ...scope, sessionName: lead });
+    }
+    return this.#role("control", leadTurn, {
+      ...scope, sessionName: lead, guidance, controlTeam: {
+        references: jobs.map(job => job.reference),
+        send: async publisher => { await Promise.all(workers(publisher)); }
+      }
+    });
   }
 
   async #applyControlAction(entry: InboxEntry, task: Task, action: ControlTaskOperation, sessionId: string): Promise<ControlActionResult> {
@@ -742,7 +808,7 @@ export class CCApplication {
     if (decision.action === "control") {
       const selected = candidates.find(x => x.id === decision.taskId);
       this.channels.store.deferControl(entry.sequence, {
-        taskId: selected?.id, outboundQuery: decision.outboundQuery, routerSessionId: this.#routerId,
+        taskId: selected?.id, outboundQuery: decision.outboundQuery, routerSessionId: this.#routerId, checks: decision.controlChecks,
         operation: decision.controlAction === "close" ? { action: "close", reason: decision.text }
           : decision.controlAction === "follow_up" && decision.followUp ? { action: "follow_up", plan: decision.followUp }
           : decision.controlAction === "work" ? { action: "work", instruction: decision.instruction ?? entry.message.text, resultDelivery: decision.resultDelivery }
@@ -1463,7 +1529,7 @@ export class CCApplication {
     } catch { return; }
   }
 
-  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; workSource?: SourceRef; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress } = {}) {
+  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; workSource?: SourceRef; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}) {
     const preparingAt = role === "router" && input.traceId && this.#options.resources ? performance.now() : undefined;
     const resources = await this.#options.resources?.(role);
     if (role === "router" && !input.relay && resources?.operatorPrinciples?.trim())
@@ -1491,20 +1557,25 @@ export class CCApplication {
       reads: [...confirmedMemoryReads]
     } : undefined;
     try {
-      const sessionName = (input.relay ? "cc-publisher-" : "cc-") + id([dataDir, role, input.taskId ?? "main"]).slice(0, 12);
+      const sessionName = input.sessionName ?? (input.relay ? "cc-publisher-" : "cc-") + id([dataDir, role, input.taskId ?? "main"]).slice(0, 12);
       let relayToolUseId: string | undefined;
       let relayRejected = false;
-      const relayHooks: RoleRunOptions["hooks"] = input.relay || input.supplementRelay || role === "router" ? { ...resources?.hooks, PreToolUse: [...(resources?.hooks?.PreToolUse ?? []), { matcher: "^SendMessage$", hooks: [async event => {
+      const relayHooks: RoleRunOptions["hooks"] = input.relay || input.supplementRelay || input.controlPeer || role === "router" ? { ...resources?.hooks, PreToolUse: [...(resources?.hooks?.PreToolUse ?? []), { matcher: "^SendMessage$", hooks: [async event => {
+          if (event.hook_event_name !== "PreToolUse") return {};
           const residentRelay = input.supplementRelay ?? (role === "router" ? this.#residentRelay : undefined);
-          const payload = input.relay ?? residentRelay?.payload;
+          const findings = input.controlPeer && (event.tool_input as { message?: string } | null)?.message;
+          const peer = input.controlPeer;
+          const payload = input.relay ?? residentRelay?.payload ?? (peer && typeof findings === "string" ? {
+            to: peer.name, message: findings + "\n" + peer.reference, summary: "Independent Control evidence"
+          } : undefined);
           if (!payload) return {};
           if (residentRelay) {
             if (residentRelay.toolUseId || !residentRelay.beginSend())
               return { decision: "block", reason: "The live supplement is no longer pending." };
-            if (event.hook_event_name === "PreToolUse") residentRelay.toolUseId = event.tool_use_id;
+            residentRelay.toolUseId = event.tool_use_id;
           } else {
             if (relayToolUseId) return { decision: "block", reason: "This peer handoff has already been attempted." };
-            if (event.hook_event_name === "PreToolUse") relayToolUseId = event.tool_use_id;
+            relayToolUseId = event.tool_use_id;
           }
           return { hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: payload } };
         }] }] } : resources?.hooks;
@@ -1596,7 +1667,20 @@ export class CCApplication {
         ? openRoleRunner(options) : undefined;
       if (liveWork && input.taskId) this.#liveWork.set(input.taskId, { name: sessionName, runner: liveWork });
       let output: RoleResult;
-      if (reviewInputId) {
+      if (input.controlTeam) {
+        const receiver = openRoleRunner(options);
+        try {
+          output = await receiver.receivePeer(input.controlTeam.references, input.controlTeam.send, (event, readContext) => {
+            observe(event, readContext);
+            if (event.type === "user" && event.origin?.kind === "peer" &&
+              input.controlTeam!.references.some(reference => event.origin?.kind === "peer" && event.origin.body?.includes(reference))) {
+              this.#event("control.peer.received", "Control lead received native peer evidence", role, input.taskId, undefined, scope);
+            }
+          });
+        } finally {
+          await receiver.close();
+        }
+      } else if (reviewInputId) {
         const receiver = resident ?? liveWork ?? openRoleRunner(options);
         try { output = await receiver.run(turn, observe, reviewInputId); }
         finally { if (!resident) await receiver.close(); }
@@ -1621,7 +1705,7 @@ export class CCApplication {
       } else {
         output = resident ? await resident.run(turn, observe) : await run(options, turn, observe, input.publisherProgress);
       }
-      if (input.relay && (!relayToolUseId || relayRejected)) {
+      if ((input.relay || input.controlPeer) && (!relayToolUseId || relayRejected)) {
         throw new RoleRunError(relayRejected ? "peer-send-failed" : "peer-not-sent");
       }
       this.#event(input.relay ? "peer.complete" : "role.complete", input.relay ? "Native handoff sender finished" : "SDK role turn finished",

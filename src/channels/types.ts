@@ -43,8 +43,11 @@ export interface InboxEntry {
 export type ControlTaskOperation = { action: "close"; reason?: string } | { action: "follow_up"; plan: FollowUp }
   | { action: "work"; instruction: string; resultDelivery?: ResultDelivery["kind"] } | { action: "delivered" };
 
+export type ControlCheck = "tasks" | "conversation" | "receipts";
+
 export interface ControlLookup {
   instruction: string;
+  checks?: ControlCheck[];
   routerSessionId?: string;
   candidates: { id: string; exact: boolean; quote: boolean }[];
   taskId?: string;
