@@ -9,6 +9,7 @@ import type {
 } from "./types.ts";
 
 export type * from "./types.ts";
+export const unavailableDeliveryChannelEventId = (workEventId: string) => workEventId + ":delivery-channel-unavailable";
 
 type BodyRow = { body: string };
 const bodyOf = <T>(row: BodyRow | undefined): T | undefined =>
@@ -264,7 +265,7 @@ export class TaskLedger {
     return rows.map(row => bodyOf<RecordedReceipt>(row)!);
   }
 
-  recordReceipt(receipt: Receipt): RecordedReceipt {
+  recordReceipt(receipt: Receipt, channelRecorded = false): RecordedReceipt {
     return this.#transaction(() => {
       const task = this.#requireTask(receipt.taskId);
       const current = this.receipt(receipt.id);
@@ -294,6 +295,15 @@ export class TaskLedger {
         const workEventId = current?.workEventId ?? next.workEventId;
         next.final = current?.final ?? next.final;
         if (workEventId !== undefined) next.workEventId = workEventId;
+      }
+      if (channelRecorded && next.purpose === "reply" && next.final && next.workEventId && next.id === next.workEventId + ":delivery" &&
+        task.phase === "completed" && task.work?.eventId === next.workEventId && task.review?.accepted === true &&
+        task.source && sameSource(task.source, next.source) &&
+        task.interruption?.eventId === unavailableDeliveryChannelEventId(next.workEventId)) {
+        this.#acknowledgeDue("interruption:" + task.interruption.eventId, next.at);
+        task.interruption = undefined;
+        task.updatedAt = next.at;
+        this.#db.prepare("UPDATE tasks SET body=? WHERE id=?").run(JSON.stringify(task), task.id);
       }
       if (current && isDeepStrictEqual({ ...next, at: current.at }, current)) return current;
       this.#db.prepare(`INSERT INTO receipts (id,body) VALUES (?,?)
@@ -384,7 +394,8 @@ export class TaskLedger {
       const task = bodyOf<Task>(row)!;
       if (task.interruption) {
         const { eventId, at: dueAt, reason } = task.interruption;
-        add({ id: "interruption:" + eventId, kind: "interruption", taskId: task.id, dueAt, reason });
+        const restoringDelivery = task.work && eventId === unavailableDeliveryChannelEventId(task.work.eventId) && hasActiveWork?.(task.id);
+        if (!restoringDelivery) add({ id: "interruption:" + eventId, kind: "interruption", taskId: task.id, dueAt, reason });
       }
       if (task.followUp) {
         const { eventId, plan } = task.followUp;

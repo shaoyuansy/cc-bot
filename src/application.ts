@@ -4,6 +4,7 @@ import { mkdir, lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ControlLookup, ControlLookupResult, ControlTaskOperation, InboxEntry, DeliveryReceipt, MessageCorrection, ChannelGateway } from "./channels/index.ts";
 import { localReplyTo } from "./channels/values.ts";
+import { unavailableDeliveryChannelEventId } from "./ledger/index.ts";
 import type { DueNotice, FollowUp, Receipt, RecordedReceipt, SourceRef, Task, TaskLedger, WorkArtifact } from "./ledger/index.ts";
 import { RoleRunError, roleInterruption, openRoleRunner, runRole } from "./role-runner.ts";
 import { observeSdkEvents } from "./console/index.ts";
@@ -564,13 +565,13 @@ export class CCApplication {
       if (receipt.outcome !== "sent") {
         const current = await this.channels.refresh(receipt.id, this.#options.abortController?.signal);
         if (current?.state === "failed") {
-          this.ledger.recordReceipt({ ...receipt, outcome: "failed", at: new Date().toISOString() });
+          this.ledger.recordReceipt({ ...receipt, outcome: "failed", at: new Date().toISOString() }, true);
           this.#observedReceipt(receipt.id, "delivery", "failed", receipt.taskId);
           onFollowUp?.();
           continue;
         }
         if (current?.state !== "sent" || !current.messageId) continue;
-        this.ledger.recordReceipt({ ...receipt, outcome: "sent", messageId: current.messageId, at: new Date().toISOString() });
+        this.ledger.recordReceipt({ ...receipt, outcome: "sent", messageId: current.messageId, at: new Date().toISOString() }, true);
       }
       this.#observedReceipt(receipt.id, "delivery", "sent", receipt.taskId);
       const task = this.ledger.task(receipt.taskId);
@@ -1091,13 +1092,22 @@ export class CCApplication {
       const deferred = this.#deferredReviews.get(task.id);
       this.#deferredReviews.delete(task.id);
       if (task.phase !== "completed" || !task.work || task.followUp) continue;
-      const interruption = task.interruption;
+      const workEventId = task.work.eventId, interruption = task.interruption;
       const missedReviewReturn = interruption?.reason === "disconnected" &&
         interruption.detail === reviewReturnDisconnected && task.review?.accepted === true ? interruption : undefined;
-      if (interruption && !missedReviewReturn) continue;
-      if (deferred && deferred !== task.work.eventId) continue;
-      const receipts = this.ledger.finalReceiptsForWork(task.work.eventId);
-      const assistance = this.ledger.receipt(task.work.eventId + ":assistance");
+      const missingDeliveryChannel = interruption?.eventId === unavailableDeliveryChannelEventId(workEventId) && task.review?.accepted === true;
+      if (interruption && !missedReviewReturn && !missingDeliveryChannel) continue;
+      if (deferred && deferred !== workEventId) continue;
+      const receipts = this.ledger.finalReceiptsForWork(workEventId);
+      if (missingDeliveryChannel) {
+        const delivery = receipts.find(receipt => receipt.id === workEventId + ":delivery");
+        if (delivery && this.channels.store.receipt(delivery.id)) {
+          this.ledger.recordReceipt(delivery, true);
+          continue;
+        }
+        if (!task.source || !this.channels.hasAdapter(task.source.channel)) continue;
+      }
+      const assistance = this.ledger.receipt(workEventId + ":assistance");
       if (assistance) receipts.push(assistance);
       const attempted = receipts.some(receipt => receipt.outcome !== "unknown" || this.channels.store.receipt(receipt.id));
       if (attempted) continue;
@@ -1272,6 +1282,13 @@ export class CCApplication {
         this.#event("work.artifact", detail, "work", task.id, undefined, { state: "failed", traceId });
         return;
       }
+      if (!this.channels.hasAdapter(task.source.channel)) {
+        const id = unavailableDeliveryChannelEventId(work.eventId);
+        const detail = "The original delivery channel is not configured. No send was attempted; the approved result is retained.";
+        this.ledger.record(task.id, { id, kind: "interrupted", reason: "delivery-failed", detail });
+        this.#event("channel.send", detail, "router", task.id, undefined, { id, state: "failed", traceId, code: "delivery-channel-unavailable" });
+        return;
+      }
       const receipt = await this.#reply(task.source, delivery.text ?? "", work.eventId + ":delivery", judged, true, file, traceId);
       if (receipt.state === "sent") this.ledger.record(task.id, {kind:"delivered",receiptId:receipt.id});
     } else if (delivery.action === "close") {
@@ -1312,7 +1329,7 @@ export class CCApplication {
       id: receipt.id, taskId: task.id, source,
       outcome: state === "sent" ? "sent" : state === "failed" ? "failed" : "unknown",
       messageId: receipt.messageId, ...(delivery && { final: true, workEventId: task.work?.eventId })
-    });
+    }, true);
     const observed = state === "sent" && !receipt.messageId ? "unknown" : state;
     this.#observedReceipt(receipt.id, delivery ? "delivery" : operation.endsWith(":ack") ? "ack" : "reply", observed, task?.id);
     return receipt;
