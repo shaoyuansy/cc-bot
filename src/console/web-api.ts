@@ -342,13 +342,13 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const task = taskAt(taskInput[1]!);
       const requestId = decodeURIComponent(taskInput[2]);
       const stored = channels.store.message(webChannel, webRoom, requestId)?.message.operatorTaskInput;
-      return stored?.taskId === task.id ? ok({ ...stored, requestId, status: "accepted" }) : webError(404, "REQUEST_NOT_FOUND");
+      return stored?.taskId === task.id ? ok({ ...stored, requestId, status: "accepted" }) : webError(404, "TASK_INPUT_NOT_FOUND");
     }
     if (method === "POST" && (path === "/chat" || (taskInput && !taskInput[2]))) {
       const input = await body();
       const task = taskInput ? taskAt(taskInput[1]!) : undefined;
       const sessionId = task?.sessions.work;
-      if (task && (!sessionId || input.sessionId !== sessionId)) return webError(409, "TASK_INPUT_SESSION_CHANGED");
+      if (task && (!sessionId || input.sessionId !== sessionId)) return webError(409, "TASK_INPUT_SESSION_STALE");
       const operatorTaskInput = task && sessionId ? { taskId: task.id, sessionId } : undefined;
       if (!task && input.conversationId !== webRoom) return webError(400, "WEB_CHAT_SINGLETON");
 
@@ -381,7 +381,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
           stored.message.operatorTaskInput?.taskId !== operatorTaskInput?.taskId ||
           stored.message.operatorTaskInput?.sessionId !== operatorTaskInput?.sessionId ||
           JSON.stringify(stored.message.attachments?.map(x=>x.id) ?? []) !== JSON.stringify(attached.map(x=>x.id))))
-          return webError(409, "ROUTER_OPERATOR_REQUEST_CONFLICT");
+          return webError(409, task ? "DYNAMIC_COMMAND_ID_CONFLICT" : "ROUTER_OPERATOR_REQUEST_CONFLICT");
         return !!stored;
       };
       if (!verify() && files.length) {
