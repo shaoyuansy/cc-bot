@@ -101,7 +101,7 @@ const $ = id => document.getElementById(id);
 const map = (value, options) => Object.hasOwn(options, value) ? options[value] : value;
 const roles = {router:"Router",control:"Control",work:"Work",review:"审核"};
 const roleState = {idle:"空闲",running:"运行中",starting:"启动中",stopped:"已停止",paused:"已暂停",failed:"失败"};
-const taskState = {queued:"已入队",running:"执行中",working:"执行中",reviewing:"待审",completed:"执行完成",closed:"已关闭",cancelled:"已取消",waiting:"待跟进",delivered:"已交付"};
+const taskState = {queued:"已入队",running:"执行中",working:"执行中",reviewing:"待审",completed:"执行完成",closed:"已完成",cancelled:"已完成",waiting:"待跟进",delivered:"已完成"};
 const waitKind = {person:"等人协助",prerequisite:"等前置任务完成",time:"等到指定时间"};
 const receiptKind = {reply:"回复",assistance:"协助",delivery:"交付"};
 const receiptState = {prepared:"仅已登记",sent:"渠道确认发送",failed:"发送失败",unknown:"效果未确认"};

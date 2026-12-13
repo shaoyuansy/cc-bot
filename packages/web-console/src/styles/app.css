@@ -189,8 +189,7 @@ html, body, #root { width: 100%; min-width: 0; }
 .task-state--follow-up { --task-ink: var(--board-success); --task-fill: var(--board-success-soft); }
 .task-glyph--ledger-gap { color: var(--board-warning); background: var(--board-warning-soft); }
 .task-state--peer-wait { --task-ink: var(--board-warning); --task-fill: var(--board-warning-soft); }
-.task-state--delivered { --task-ink: var(--board-task-delivered); --task-fill: var(--board-task-delivered-soft); }
-.task-state--closed { --task-ink: var(--board-task-closed); --task-fill: var(--board-task-closed-soft); }
+.task-state--finished { --task-ink: var(--board-task-delivered); --task-fill: var(--board-task-delivered-soft); }
 .task-glyph.task-state:not(.task-state--running) { color: var(--task-ink); }
 .board-badge.task-state:not(.task-state--running) { color: var(--task-ink); background: var(--task-fill); }
 .task-state-badge-icon { display: inline-flex; flex-shrink: 0; }

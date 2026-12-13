@@ -1,21 +1,13 @@
-import { RiCheckboxCircleLine, RiGroupLine, RiPulseLine, RiSendPlaneLine, RiErrorWarningLine } from '@remixicon/react';
+import { RiCheckboxCircleLine, RiGroupLine, RiPulseLine, RiErrorWarningLine } from '@remixicon/react';
 import type { Task, TaskFollowUpPlan } from '../api';
 import { Badge } from './BoardPrimitives';
-
-function ClosedFlag({ size }: { size: number }) {
-  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8}
-    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d="M5 21V3l14 6-14 6" />
-  </svg>;
-}
 
 export const taskStates = {
   running: {label: '推进中', icon: RiPulseLine},
   review: {label: '待复核', icon: RiCheckboxCircleLine},
   'follow-up': {label: '待跟进', icon: RiCheckboxCircleLine},
   'peer-wait': {label: '内部协作', icon: RiGroupLine},
-  delivered: {label: '已交付', icon: RiSendPlaneLine},
-  closed: {label: '已关闭', icon: ClosedFlag},
+  finished: {label: '已完成', icon: RiCheckboxCircleLine},
 } as const;
 
 export type TaskState = keyof typeof taskStates;
@@ -29,8 +21,8 @@ const gapHint = '没有可确认的交付、关闭或跟进记录，需要核对
 
 // Incoming run and control states remain distinct from the task lifecycle.
 export function taskPresentation(task: Task): TaskPresentation {
-  if (['closed', 'cancelled', 'canceled'].includes(task.state) || task.controlState === 'cancelled') return {state: 'closed'};
-  if (task.state === 'delivered') return {state: 'delivered'};
+  if (['closed', 'cancelled', 'canceled'].includes(task.state) || task.controlState === 'cancelled') return {state: 'finished'};
+  if (task.state === 'delivered') return {state: 'finished'};
   if (task.state === 'paused' || task.controlState === 'paused') return {ledgerGap: true};
   const plan = task.followUpPlan;
   if (task.pendingFollowUp === true && typeof plan?.action === 'string' && plan.action.trim()

@@ -46,7 +46,8 @@ export function Status({ value }: { value?: string }) {
   return <Badge tone={tone}>{label}</Badge>;
 }
 export function TaskStatus({ value, showIcon }: { value?: string; showIcon?: boolean }) {
-  return isTaskState(value) ? <TaskStateBadge state={value} showIcon={showIcon} /> : <Status value={value} />;
+  const state = value === 'delivered' || value === 'closed' || value === 'cancelled' ? 'finished' : value;
+  return isTaskState(state) ? <TaskStateBadge state={state} showIcon={showIcon} /> : <Status value={value} />;
 }
 export function Notice({ error, onRetry, stale = false, message, read, title, source }: { error: unknown; onRetry?: () => void; stale?: boolean; message?: string; read?: boolean; title?: string; source?: string }) {
   const grouped=useReadFailure({error,retry:onRetry,stale,message,title,source}, read ?? !!onRetry);

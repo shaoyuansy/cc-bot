@@ -50,7 +50,8 @@ export function TaskOverview({ task }: { task: Task }) {
         {notice && <div><dt>阶段通知</dt><dd>{waiting ? '等待通知送达' : notice.state === 'delivered' ? '已送达' : notice.state === 'not-reached' ? '未触发' : notice.state === 'failed' ? '发送失败' : notice.state === 'superseded' ? '通知已失效' : '送达未确认'}</dd></div>}
         {notice?.text && notice.state !== 'delivered' && <div><dt>阶段结果</dt><dd>{notice.text}</dd></div>}
         {waiting && <div><dt>后续步骤</dt><dd>通知送达后继续</dd></div>}
-        {presentation.state === 'closed' && <div><dt>关闭原因</dt><dd>{task.closeReason || '未记录'}</dd></div>}
+        {presentation.state === 'finished' && <div><dt>完成方式</dt><dd>{task.state === 'delivered' ? '已交付' : '已关闭'}</dd></div>}
+        {presentation.state === 'finished' && task.state !== 'delivered' && <div><dt>关闭原因</dt><dd>{task.closeReason || '未记录'}</dd></div>}
       </dl>
     </section>
     <section className="detail-section task-objective-card"><h3>任务目标</h3>{task.objective ? <ObjectiveMarkdown text={task.objective} /> : <p className="task-empty">暂无任务目标</p>}</section>

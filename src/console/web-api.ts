@@ -56,7 +56,7 @@ export function createWebChannel(store: ChannelStore, dataDir: string): ChannelA
   };
 }
 
-const taskFilter = (task: Task) => task.phase === "closed" ? "closed" : task.phase === "delivered" ? "delivered"
+const taskFilter = (task: Task) => task.phase === "closed" || task.phase === "delivered" ? "finished"
   : task.followUp || task.interruption ? "follow-up" : "progressing";
 
 function projectTask(task: Task) {
@@ -204,7 +204,8 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         conversations: await listRooms(), timestamp: new Date().toISOString() });
     }
     if (get && path === "/tasks") {
-      const state = query.get("state");
+      const requested = query.get("state");
+      const state = requested === "closed" || requested === "delivered" ? "finished" : requested;
       return ok(page(ledger.tasks().filter(t => !state || (state === "not-running" ? t.phase === "queued" : taskFilter(t) === state)).map(projectTask), offset, limit));
     }
     const taskRow = /^\/tasks\/([^/]+)(?:\/(session|context-window|learning|dialogue|executions))?$/.exec(path);
