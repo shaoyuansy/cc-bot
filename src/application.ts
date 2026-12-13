@@ -481,7 +481,7 @@ export class CCApplication {
   async #runControlTeam(lookup: Turn, checks: readonly ControlCheck[], evidence: Record<ControlCheck, readonly string[]>, scope: TraceScope) {
     const team = randomUUID();
     const lead = "cc-control-lead-" + team;
-    const jobs = checks.map(check => ({ check, reference: "control-evidence:" + team + ":" + check }));
+    const jobs = checks.map(check => ({ check, reference: "control-evidence:" + randomUUID() + ":" + check }));
     const leadTurn: Turn = {
       objective: "Combine the independent Control findings and preserve conflicting evidence or gaps for Router to decide.",
       message: lookup.message,
@@ -494,15 +494,16 @@ export class CCApplication {
         "Expect peer evidence for " + jobs.map(job => job.reference).join(", ") + ". Do not treat partial evidence as the result."]
     });
     const request = (check: ControlCheck, peer?: ControlPeer): Turn => ({
-      objective: controlFocus[check] + " Original lookup: " + lookup.objective,
+      objective: controlFocus[check] + (peer ? " From the supplied records, send findings directly to " + peer.name +
+        " by calling native SendMessage once. Use the exact recipient already named; the tool call, not your final text, is the handoff." : ""),
       message: lookup.message, evidence: evidence[check],
-      ...(peer && { currentFacts: ["Send your read-only findings directly to the lead named " + peer.name +
-        " using native SendMessage once. Include concrete evidence, uncertainty, and what was not found. Do not take actions or send to Router."] })
+      currentFacts: ["Original lookup: " + lookup.objective]
     });
     const workers = (send?: AbortController) => jobs.map(({ check, reference }) =>
       this.#role("control", request(check, send && { name: lead, reference }), {
         traceId: scope.traceId, sessionName: "cc-control-" + check + "-" + team,
-        controlPeer: send && { name: lead, reference }, publisher: send
+        controlPeer: send && { name: lead, reference }, publisher: send,
+        guidance: send ? "You are one parallel evidence worker, not the Control lead. The application already fetched the scoped records in the evidence. Interpret them; when a fact is not present, report the gap instead of searching the filesystem or discovering agents. Send your findings to the supplied lead using native SendMessage. Include concrete evidence and uncertainty. Do not take actions or send to Router." : undefined
       }));
     if (this.#options.run) {
       const results = await Promise.all(workers());
