@@ -525,6 +525,15 @@ export class CCApplication {
     }
   }
 
+  async reconcileCorrections() {
+    const store = this.channels.store;
+    for (const { entry, correction } of store.confirmedCorrections(15)) {
+      if (this.#options.abortController?.signal.aborted) break;
+      await this.#correct(entry, correction);
+      store.finishCorrection(entry.sequence);
+    }
+  }
+
   async reconcileReplies() {
     const store = this.channels.store;
     const limit = 15;
@@ -742,8 +751,9 @@ export class CCApplication {
     const recalled = local?.state === "sent" ? await this.channels.recall(local.id) : local;
     const confirmed = recalled?.state === "recalled";
     this.#event("channel.recall", confirmed ? "Channel confirmed recall" : "Channel did not confirm recall", "router", taskId,
-      undefined, { id: traceId + ":recall", traceId });
+      undefined, { id: traceId + (confirmed ? ":recall:confirmed" : ":recall"), traceId });
     const replacement = correction.replacement?.trim();
+    if (recalled?.state === "recall-unknown" && replacement) return store.acknowledge([entry.sequence], true);
     if (!confirmed || !replacement) return;
     const operation = id([recalled.id, "replacement"]), existing = store.receipt(operation);
     if (existing) return this.#observeReply(this.ledger.receipt(operation), existing);
