@@ -1214,3 +1214,30 @@ for (const viaControl of [false, true]) test("a clarified task goal renames the 
   await f.app.waitForControl();
   assert.equal(f.ledger.task(id)?.title,newTitle,"an ordinary reply must not rename the task");
 });
+
+
+for (const suppliedPublicText of [true, false]) test("final contact update keeps internal verification evidence out of the outward reply, publicText=" + suppliedPublicText, async t => {
+  const clean = "已和测试联系人确认，资料已更新：\n• 称呼：测试联系人\n• 职责：负责发布。";
+  const internal = clean + "\n\n核对证据：\n• /opt/cc-bot/data/knowledge/contacts/index.md:8\n• 来源钉钉消息 msgFixtureMint==";
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "review") {
+      assert.match(options.guidance ?? "", /internal locator/);
+      assert.ok(turn.evidence?.some(x=>x.includes("index.md:8")));
+      return result("contact-review", "", {accepted:true, finalApproved:true,reason:"Verified internally.",
+        ...(suppliedPublicText ? {requesterReply:clean} : {})});
+    }
+    if (options.role === "work") return result("contact-lead",internal);
+    return result("router","",{action:"work",title:"核对测试联系人资料",instruction:"核对并更新已有资料"});
+  });
+  f.channels.receive(message("contact-request","和测试联系人确认，更新资料"));
+  await f.app.poll();
+  await f.app.waitForWork();
+  const task = f.ledger.tasks()[0]!;
+  assert.equal(task.phase,"delivered");
+  assert.equal(task.work?.result,internal);
+  assert.equal(task.review?.requesterReply,suppliedPublicText?clean:undefined);
+  const final = f.sent.filter(x=>x.text===clean);
+  assert.equal(final.length,1);
+  assert.equal(final[0]?.replyTo,"contact-request");
+  assert.ok(f.sent.every(x=>!x.text.includes("/opt/")&&!x.text.includes("msgFixtureMint")));
+});

@@ -33,7 +33,7 @@ export interface Task {
   updatedAt: string;
   expectedAt?: string;
   work?: { eventId: string; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; at: string };
-  review?: { sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; finalApproved?: boolean; at: string };
+  review?: { sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; finalApproved?: boolean; requesterReply?: string; at: string };
   delivery?: { eventId: string; receiptId: string; at: string };
   closure?: { eventId: string; reason: string; cancelled: boolean; at: string };
   followUp?: { eventId: string; plan: FollowUp };
@@ -55,7 +55,7 @@ export type TaskEvent = (
   | { kind: "start" }
   | { kind: "estimate"; expectedAt: string }
   | { kind: "work-complete"; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest }
-  | { kind: "review"; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; workEventId?: string; finalApproved?: boolean }
+  | { kind: "review"; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; workEventId?: string; finalApproved?: boolean; requesterReply?: string }
   | { kind: "interrupted"; sessionId?: string; reason: InterruptionReason; detail?: string }
   | { kind: "resume" }
   | { kind: "delivered"; receiptId: string }
