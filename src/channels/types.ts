@@ -44,7 +44,7 @@ export interface InboxEntry {
 }
 
 export type ControlTaskOperation = { action: "close"; reason?: string } | { action: "follow_up"; plan: FollowUp }
-  | { action: "work"; instruction: string; resultDelivery?: ResultDelivery["kind"] } | { action: "delivered" };
+  | { action: "work"; instruction: string; resultDelivery?: ResultDelivery["kind"]; updatedTitle?: string } | { action: "delivered" };
 
 export type ControlCheck = "tasks" | "conversation" | "receipts";
 

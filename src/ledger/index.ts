@@ -705,6 +705,7 @@ export class TaskLedger {
           (task.requirementSources ??= []).push(event.source);
         }
         if (event.resultDelivery) task.resultDelivery = event.resultDelivery;
+        if (event.requirement && event.updatedTitle) task.title = event.updatedTitle;
         return;
       case "link-session":
         task.sessions[event.role] = event.sessionId;

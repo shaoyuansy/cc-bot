@@ -50,7 +50,7 @@ export type WorkMemoryEvidence = { principles: string[]; reads: string[] };
 export type WorkPermissionDenial = { tool: string; count: number };
 
 export type TaskEvent = (
-  | { kind: "add-source"; source: SourceRef; requirement?: true; resultDelivery?: ResultDelivery }
+  | { kind: "add-source"; source: SourceRef; requirement?: true; resultDelivery?: ResultDelivery; updatedTitle?: string }
   | { kind: "link-session"; role: SessionRole; sessionId: string }
   | { kind: "start" }
   | { kind: "estimate"; expectedAt: string }
