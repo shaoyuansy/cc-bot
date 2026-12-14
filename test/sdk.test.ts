@@ -378,7 +378,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     async send(intent) {
       delivered.push(intent.text);
       replyTargets.push(intent.replyTo);
-      return { id: intent.id, state: "sent", messageId: delivered.length === 1 ? "native-result" : "native-reply-" + delivered.length,
+      return { id: intent.id, state: "sent", messageId: intent.text === "The requested fixture was verified." ? "native-result" : "native-reply-" + delivered.length,
         channel: intent.channel, conversationId: intent.conversationId };
     }
   }] });
@@ -393,7 +393,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     });
     assert.equal(await app.poll(), 1);
     await app.waitForWork();
-    assert.deepEqual(delivered, ["The requested fixture was verified."]);
+    assert.deepEqual(delivered, ["接到了，我来处理。\n目前还不能确认完成时间。","The requested fixture was verified."]);
     const [task] = ledger.tasks();
     assert.equal(task!.phase, "delivered");
     assert.ok(task!.sessions.router && task!.sessions.work && task!.sessions.review);
@@ -454,12 +454,12 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       });
       assert.equal(await app.poll(), 1);
       for (let i = 0; i < 150 && !delivered.includes("B verified first."); i++) await delay(100);
-      assert.deepEqual(delivered, ["The requested fixture was verified.", "B verified first."]);
+      assert.deepEqual(delivered, ["接到了，我来处理。\n目前还不能确认完成时间。", "The requested fixture was verified.", "B verified first."]);
       assert.equal(store.pendingControl(2, [])[0]?.entry.message.messageId, "fixture-progress");
     } finally { release.resolve(); }
     await app.waitForControl();
-    assert.deepEqual(delivered, ["The requested fixture was verified.", "B verified first.", "The fixture was verified and delivered."]);
-    assert.deepEqual(replyTargets, ["fixture-original", "fixture-b", "fixture-progress"]);
+    assert.deepEqual(delivered, ["接到了，我来处理。\n目前还不能确认完成时间。", "The requested fixture was verified.", "B verified first.", "The fixture was verified and delivered."]);
+    assert.deepEqual(replyTargets, ["fixture-original", "fixture-original", "fixture-b", "fixture-progress"]);
     const progressTrace = history.page().events.find(event => event.kind === "control.result.ready" && event.role === "control")?.traceId;
     assert.ok(progressTrace && progressTrace !== deliveredStage.traceId);
     const progressEvents = history.page(undefined, progressTrace).events;
@@ -731,7 +731,7 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
     await approvedReview.promise;
     assert.equal(reviewForRouter,0);
     await app.waitForWork();
-    assert.deepEqual(sent,[{room:"work-room",original:"original",text:"Full verified result"}]);
+    assert.deepEqual(sent,[{room:"work-room",original:"original",text:"接到了，我来处理。\n目前还不能确认完成时间。"},{room:"work-room",original:"original",text:"Full verified result"}]);
     releaseOrdinary.resolve();
     assert.equal(await ordinary,1);
     await app.waitForWork();
@@ -741,14 +741,14 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
     assert.equal(task.sessions.work,initialId);
     assert.equal(task.sessions.review,deniedReview);
     assert.equal(task.phase,"delivered");
-    assert.deepEqual(sent,[{room:"work-room",original:"original",text:"Full verified result"},
+    assert.deepEqual(sent,[{room:"work-room",original:"original",text:"接到了，我来处理。\n目前还不能确认完成时间。"},{room:"work-room",original:"original",text:"Full verified result"},
       {room:"other-room",original:"ordinary",text:"Unrelated answer"}]);
     await app.close();
     const restarted = new CCApplication({ ...f, channels, ledger });
     try {
       assert.equal(await restarted.poll(), 0);
       await restarted.waitForWork();
-      assert.equal(sent.length, 2);
+      assert.equal(sent.length, 3);
     } finally {
       await restarted.close();
     }

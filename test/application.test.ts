@@ -285,7 +285,7 @@ test("quota stops queued review and patrol, then resumes results and stored mess
   assert.equal(f.channels.store.pendingCount(), 2);
   assert.equal(await f.app.poll(), 0);
   assert.equal(await f.app.patrol(), undefined);
-  assert.deepEqual([deliveries, patrols, f.sent.length], [0, 0, 0]);
+  assert.deepEqual([deliveries, patrols, f.sent.filter(send => !send.id.endsWith(":ack")).length], [0, 0, 0]);
   const [task] = f.ledger.tasks();
   assert.equal(task?.review?.sessionId, "provider-review");
   assert.equal(task?.delivery, undefined);
@@ -378,14 +378,15 @@ test("review failure preserves the task and notifies the original Lead without d
   assert.match(task?.interruption?.detail ?? "", /Temporary review.*peer-not-received/);
   assert.ok(f.app.snapshot().events?.some(e => e.kind === "review.error" && e.role === "review"));
   assert.ok(!f.app.snapshot().events?.some(e => e.kind === "work.error"));
-  assert.deepEqual(f.sent, []);
+  assert.equal(f.sent.length, 1);
+  assert.ok(f.sent[0]?.id.endsWith(":ack"));
 
   const notice = await f.app.patrol();
   assert.equal(notice?.kind, "interruption");
   assert.equal(notice?.taskId, task?.id);
   assert.equal(notices.length, 1);
   assert.equal(await f.app.poll(), 0);
-  assert.equal(await f.app.patrol(), undefined);
+  assert.equal(f.ledger.nextDue()?.id, notice?.id, "Ignoring a missing review must not consume the breakpoint");
   assert.deepEqual(workRuns, [undefined]);
   assert.equal(reviewRuns, 1);
 });
@@ -585,9 +586,10 @@ test("progress reports observed Work permission denials without repeating the de
   await f.app.waitForWork();
   assert.equal(workRuns, 1);
   assert.equal(reviewRuns, 1);
-  assert.equal(f.sent.length, 1);
-  assert.equal(f.sent[0]?.replyTo, "status-inspect");
-  assert.equal(f.sent[0]?.text, "The repository read is complete. The UAT check is blocked; no approval is pending.");
+  assert.equal(f.sent.length, 2);
+  assert.ok(f.sent[0]?.id.endsWith(":ack"));
+  assert.equal(f.sent[1]?.replyTo, "status-inspect");
+  assert.equal(f.sent[1]?.text, "The repository read is complete. The UAT check is blocked; no approval is pending.");
   assert.equal(f.ledger.task(task!.id)?.delivery, undefined);
 });
 
@@ -695,7 +697,8 @@ test("an internal partial review cannot settle with ignore and the recorded gap 
   assert.equal(routerDecisions, 3);
   assert.equal(workRuns, 1);
   assert.equal(reviewRuns, 1);
-  assert.equal(f.sent.length, 0);
+  assert.equal(f.sent.length, 1);
+  assert.ok(f.sent[0]?.id.endsWith(":ack"));
   assert.equal(f.ledger.task(id)?.interruption, undefined);
   assert.equal(f.ledger.task(id)?.followUp?.plan.nextStep, "Check the signed acceptance evidence");
   assert.equal(f.ledger.nextDue(), undefined);
@@ -1069,4 +1072,71 @@ test("an interim verdict goes back to Lead decision and reuses this task's Contr
   assert.equal(leadDecisions, 2);
   assert.equal(control, 1);
   assert.equal(router, 1);
+});
+
+test("new task sends one acceptance even without model text, with a separate truthful estimate", async t => {
+  const expectedAt = new Date(Date.now() + 3_600_000).toISOString();
+  let existingTask: string | undefined;
+  const f = await fixture(t, async ({role}, turn) => {
+    if (role === "router") return result("router", "", {
+      action:"work", taskId:existingTask, title:"A fixture task", instruction:turn.message,
+      ...(turn.message === "With estimate" ? {expectedAt} : {})
+    });
+    if (role === "work") return result("work", "fixture note");
+    return result("review", "", {accepted:true,finalApproved:true,reason:"Verified"});
+  });
+  f.channels.receive(message("with-time", "With estimate"));
+  await f.app.poll();
+  await f.app.waitForWork();
+  const acks = () => f.sent.filter(send => send.id.endsWith(":ack"));
+  assert.equal(acks().length, 1);
+  assert.match(acks()[0]!.text, /预计完成：/u);
+  assert.equal(acks()[0]!.replyTo, "with-time");
+  const [task] = f.ledger.tasks();
+  assert.equal(task!.expectedAt, expectedAt);
+  existingTask = task!.id;
+  f.channels.receive(message("supplement", "Update existing", "with-time"));
+  await f.app.poll();
+  await f.app.waitForWork();
+  assert.equal(acks().length, 1);
+  existingTask = undefined;
+  f.channels.receive(message("no-time", "Without estimate"));
+  await f.app.poll();
+  await f.app.waitForWork();
+  assert.equal(acks().length, 2);
+  assert.match(acks()[1]!.text, /不能确认完成时间/u);
+  assert.equal(f.ledger.tasks().find(task => task.source?.messageId === "no-time")?.expectedAt, undefined);
+});
+
+
+
+test("patrol checks only a delivered promise, asks original Lead once and does not close the task", async t => {
+  const f = await fixture(t, async ({role,resume,readOnlyProgress}) => {
+    assert.equal(role, "work");
+    assert.equal(resume, "same-lead");
+    assert.equal(readOnlyProgress, true);
+    return result("same-lead","",{text:"The result is not ready yet; the final comparison is still pending."});
+  });
+  const source = {channel:"fixture",conversationId:"test-room",messageId:"started"};
+  f.channels.receive(message("started", "Original request"));
+  f.channels.acknowledge(f.channels.nextBatch(1).map(entry => entry.sequence));
+  const expectedAt = new Date(Date.now() - 60000).toISOString();
+  const task = f.ledger.createTask({id:"estimated",title:"Promised task",source});
+  f.ledger.record(task.id,{kind:"link-session",role:"work",sessionId:"same-lead"});
+  f.ledger.record(task.id,{kind:"estimate",expectedAt});
+  const promise = {id:"promised:ack",taskId:task.id,source,promisedAt:expectedAt};
+  f.ledger.recordReceipt({...promise,outcome:"unknown"});
+  await f.app.patrol();
+  await f.app.waitForWork();
+  assert.equal(f.sent.length,0);
+  f.ledger.recordReceipt({...promise,outcome:"sent",messageId:"received-promise"});
+  await f.app.patrol();
+  await f.app.waitForWork();
+  await f.app.patrol();
+  await f.app.waitForWork();
+  assert.equal(f.sent.length,1);
+  assert.equal(f.sent[0]!.replyTo,"started");
+  assert.match(f.sent[0]!.text,/final comparison is still pending/);
+  assert.equal(f.ledger.task(task.id)?.phase,"queued");
+  assert.equal(f.ledger.nextEstimateDue(),undefined);
 });

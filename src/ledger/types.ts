@@ -84,6 +84,7 @@ export interface Receipt {
   };
   assistanceIntentSeq?: number;
   workEventId?: string;
+  promisedAt?: string;
   final?: boolean;
   fileAttached?: boolean;
   messageId?: string;
