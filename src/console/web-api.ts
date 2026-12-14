@@ -259,6 +259,50 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         items: rows.map(x => ({ type: x.type, name: x.name, configurable: false, fields: null })),
         channels: rows.map(x => ({ type: x.type, channelId: x.channelId, enabled: x.enabled, editable: false, config: null })) });
     }
+    // The legacy edit form is also the UI for managed subscriptions. Only their
+    // display name is writable in this deployment; provider bindings are unchanged.
+    const dingtalkDetail = /^\/channels\/dingtalk\/([^/]+)$/.exec(path);
+    if (dingtalkDetail && (get || method === "PATCH")) {
+      const id = decodeURIComponent(dingtalkDetail[1]!);
+      const route = decodeRoom(id);
+      const raw: unknown = JSON.parse(options.env?.CC_DINGTALK_SUBSCRIPTIONS ?? "[]");
+      const room = route?.[0] === "dingtalk" && knownChannels.includes("dingtalk") && Array.isArray(raw)
+        ? raw.find(row => row?.conversationId === route[1]) : undefined;
+      if (!room || !route) return webError(404, "CHANNEL_NOT_FOUND");
+      const conversationType = room.kind === "direct" ? "chat" : "chat-room";
+      const target = typeof room.peerId === "string" && conversationType === "chat" ? room.peerId : route[1];
+      const writesAuthorized = typeof adapters.find(adapter => adapter.id === "dingtalk")?.send === "function";
+      const describe = (aliases: Record<string, string>) => ({
+        channelId: id, name: aliases[id] ?? roomName("dingtalk", route[1]), conversationType,
+        targetKind: "id", target, writesAuthorized,
+        version: revisionOf(JSON.stringify([id, target, conversationType, writesAuthorized, aliases[id] ?? null]))
+      });
+      if (get) return ok(describe(await names()));
+      const next = await body();
+      const action = renamePending.then(async () => {
+        const aliases = await names();
+        const before = describe(aliases);
+        if (next.expectedVersion !== before.version) return webError(409, "DINGTALK_CHANNEL_VERSION_CONFLICT");
+        if (next.conversationType !== conversationType || next.targetKind !== "id" || next.target !== target ||
+            next.writesAuthorized !== writesAuthorized) return webError(400, "CHANNEL_CONFIGURATION_UNAVAILABLE");
+        if (typeof next.name !== "string" || next.name.length > 80 || next.name.includes("\0"))
+          return webError(400, "SETTINGS_INPUT_INVALID");
+        const label = next.name.trim();
+        const changed = label !== before.name;
+        if (changed) {
+          if (label) aliases[id] = label;
+          else delete aliases[id];
+          await writeFile(namesFile, JSON.stringify(aliases), { mode: 0o600 });
+        }
+        const detail = describe(aliases);
+        const parent = (await listChannels()).find(row => row.channelId === "dingtalk")!;
+        return ok({ ok: true, changed, restartRequired: false, liveApplied: true, detail: {...detail, name: changed && !label ? "" : detail.name},
+          channel: {...parent, channelId: id, name: detail.name, conversationType, savedVersion: detail.version,
+            runningVersion: detail.version, restartRequired: false, liveApplied: true} });
+      });
+      renamePending = action.catch(() => {});
+      return action;
+    }
     const ingress = /^\/channels\/([^/]+)\/ingress$/.exec(path);
     if (method === "POST" && (ingress || path === "/channels/ingress")) {
       const channel = decodeURIComponent(ingress?.[1] ?? query.get("channelId") ?? "");

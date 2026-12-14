@@ -36,7 +36,7 @@ const detailDraft = (value: DingtalkChannelDetail): DingtalkChannelInput => ({ c
 const sameFields = (value: DingtalkChannelDetail, fields: DingtalkChannelEdit) => value.name === fields.name &&
   value.conversationType === fields.conversationType && value.targetKind === fields.targetKind && value.target === fields.target && value.writesAuthorized === fields.writesAuthorized;
 
-function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingressPending, channelStatus, addTriggerRef }: { onSaved: () => void; channelId?: string; onDelete?: (trigger: HTMLButtonElement | null) => void; onIngress?: (trigger: HTMLButtonElement | null) => void; ingressPending?: boolean; channelStatus?: Channel; addTriggerRef?: Ref<HTMLButtonElement> }) {
+function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingressPending, channelStatus, addTriggerRef, managed }: { onSaved: () => void; channelId?: string; onDelete?: (trigger: HTMLButtonElement | null) => void; onIngress?: (trigger: HTMLButtonElement | null) => void; ingressPending?: boolean; channelStatus?: Channel; addTriggerRef?: Ref<HTMLButtonElement>; managed?: boolean }) {
   const editing = channelId !== undefined;
   const statusNote = channelStatus ? channelCardState(channelStatus).note : '';
   const [open, setOpen] = useState(false);
@@ -141,7 +141,7 @@ function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingress
     const body: DingtalkChannelInput = { ...draft, channelId: draft.channelId.trim(), target: draft.target.trim(),
       name: draft.name?.trim() || undefined };
     const invalid: FieldErrors = {};
-    if (!body.channelId || body.channelId.length > 128 || body.channelId.includes(String.fromCharCode(0))) invalid.channelId = '请输入不超过 128 个字符的渠道标识，不含空字符。';
+    if (!body.channelId || (!managed && body.channelId.length > 128) || body.channelId.includes(String.fromCharCode(0))) invalid.channelId = '请输入不超过 128 个字符的渠道标识，不含空字符。';
     if (!body.target || body.target.includes(String.fromCharCode(0))) invalid.target = `请输入${targetLabel}，不含空字符。`;
     if (body.name?.includes(String.fromCharCode(0))) invalid.name = '显示名称不能包含空字符。';
     setErrors(invalid); setError(null); setFeedback('');
@@ -189,9 +189,9 @@ function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingress
   };
   const reset = () => { setDraft(emptyChannel()); setErrors({}); setError(null); setFeedback(''); setSaved(false); setUnknownSave(null); };
   return <>
-    {editing ? <ActionMenu label={`渠道操作：${channelId}`} actions={[{ label: '编辑配置', onSelect: openDialog, disabled: channelStatus?.configurationSource === 'runtime', description: channelStatus?.configurationSource === 'runtime' ? '此渠道由运行配置管理。' : undefined },
+    {editing ? <ActionMenu label={`渠道操作：${channelId}`} actions={[{ label: '编辑配置', onSelect: openDialog, disabled: !managed && channelStatus?.configurationSource === 'runtime', description: !managed && channelStatus?.configurationSource === 'runtime' ? '此渠道由运行配置管理。' : undefined },
       ...(onIngress && channelStatus ? [{ label: ingressPending ? '核对接收状态' : ingressAction(channelStatus), onSelect: onIngress, disabled: !ingressPending && !!ingressUnavailable(channelStatus), description: ingressPending ? '上次操作结果未确认，只读核对后才能继续。' : ingressUnavailable(channelStatus) }] : []),
-      ...(onDelete ? [{ label: '删除渠道', onSelect: onDelete, danger: true, disabled: channelStatus?.configurationSource === 'runtime', description: channelStatus?.configurationSource === 'runtime' ? '此渠道由运行配置管理。' : undefined }] : [])]} />
+      ...(onDelete || managed ? [{ label: '删除渠道', onSelect: onDelete ?? (() => {}), danger: true, disabled: managed || channelStatus?.configurationSource === 'runtime', description: managed || channelStatus?.configurationSource === 'runtime' ? '此渠道由运行配置管理。' : undefined }] : [])]} />
       : <button ref={addTriggerRef} type="button" className="channel-card channel-card--add" aria-haspopup="dialog" onClick={event => openDialog(event.currentTarget)}>
           <span className="channel-symbol" aria-hidden="true"><RiAddLine size={21} /></span><span>添加渠道</span>
         </button>}
@@ -232,11 +232,11 @@ function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingress
 
               {errors.channelId && <p id={`${prefix}-channelId-error`} className="field-error" role="alert">{errors.channelId}</p>}</div>
             <div className="channel-create-field"><label htmlFor={`${prefix}-conversationType`}>会话类型</label>
-              <BoardSelect id={`${prefix}-conversationType`} value={draft.conversationType} onChange={event => { setDraft(previous => ({ ...previous, conversationType: event.target.value as DingtalkChannelInput['conversationType'], target: '', writesAuthorized: false })); setErrors(previous => ({ ...previous, target: undefined })); }}><option value="chat-room">群聊</option><option value="chat">私聊</option></BoardSelect></div>
+              <BoardSelect id={`${prefix}-conversationType`} value={draft.conversationType} disabled={managed} onChange={event => { setDraft(previous => ({ ...previous, conversationType: event.target.value as DingtalkChannelInput['conversationType'], target: '', writesAuthorized: false })); setErrors(previous => ({ ...previous, target: undefined })); }}><option value="chat-room">群聊</option><option value="chat">私聊</option></BoardSelect></div>
             <div className="channel-create-field"><label htmlFor={`${prefix}-targetKind`}>目标填写方式</label>
-              <BoardSelect id={`${prefix}-targetKind`} value={draft.targetKind} onChange={event => { setDraft(previous => ({ ...previous, targetKind: event.target.value as DingtalkChannelInput['targetKind'], target: '', writesAuthorized: false })); setErrors(previous => ({ ...previous, target: undefined })); }}><option value="id">按 ID</option><option value="name">按名称</option></BoardSelect></div>
+              <BoardSelect id={`${prefix}-targetKind`} value={draft.targetKind} disabled={managed} onChange={event => { setDraft(previous => ({ ...previous, targetKind: event.target.value as DingtalkChannelInput['targetKind'], target: '', writesAuthorized: false })); setErrors(previous => ({ ...previous, target: undefined })); }}><option value="id">按 ID</option><option value="name">按名称</option></BoardSelect></div>
             <div className="channel-create-field"><label htmlFor={`${prefix}-target`}>{targetLabel}</label>
-              <input {...field('target')} autoComplete="off" value={draft.target} onChange={event => edit('target', event.target.value)} />
+              <input {...field('target')} readOnly={managed} autoComplete="off" value={draft.target} onChange={event => edit('target', event.target.value)} />
 
               {errors.target && <p id={`${prefix}-target-error`} className="field-error" role="alert">{errors.target}</p>}</div>
             <div className="channel-create-field channel-create-wide"><label htmlFor={`${prefix}-name`}>显示名称（可选）</label>
@@ -244,11 +244,11 @@ function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingress
 
               {errors.name && <p id={`${prefix}-name-error`} className="field-error" role="alert">{errors.name}</p>}</div>
             <div className="channel-create-field channel-create-wide"><label htmlFor={`${prefix}-writesAuthorized`}>外发授权</label>
-              <BoardSelect {...field('writesAuthorized')} value={draft.writesAuthorized === true ? 'true' : 'false'} disabled={locked || targetEdited}
+              <BoardSelect {...field('writesAuthorized')} value={draft.writesAuthorized === true ? 'true' : 'false'} disabled={locked || targetEdited || managed}
                 onChange={event => setDraft(previous => ({ ...previous, writesAuthorized: event.target.value === 'true' }))}>
                 <option value="false">关闭：仅接收消息</option><option value="true">开启：允许回复和通知</option>
               </BoardSelect>
-              <p id={`${prefix}-writesAuthorized-help`} className="field-help">{targetEdited
+              <p id={`${prefix}-writesAuthorized-help`} className="field-help">{managed ? '订阅目标和外发配置由部署管理。' : targetEdited
                 ? '目标已修改，外发授权已关闭；请先保存目标，再重新编辑授权。'
                 : '允许 Bot 向此会话发送回复、通知和附件，包括已排队未发送的通知。支持在线应用，是否生效以保存结果为准；关闭不会撤回已发送的消息。'}</p></div>
           </fieldset>
@@ -336,8 +336,11 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
   const query = useChannelMessages(id);
   const subscriptions = (conversations.data?.items ?? []).filter(item => item.channelId === 'dingtalk' && item.subscriptionState);
   const sharedDingTalk = subscriptions.length ? channels.data?.items.find(item => item.channelId === 'dingtalk' && item.type === 'dingtalk-dws' && !item.conversationType) : undefined;
-  const subscribedIds = new Set(sharedDingTalk ? subscriptions.map(item => item.id) : []);
-  const items = (conversations.data?.items || []).filter(item => !subscribedIds.has(item.id) && (!channel || channel === item.channelId) && `${item.name} ${item.channelId}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
+  const selectedSubscription = subscriptions.find(room => room.id === channel);
+  const channelCards = [...(channels.data?.items ?? [])];
+  // The legacy saved channel list placed Web before the nine subscriptions.
+  if (sharedDingTalk) channelCards.sort((a, b) => Number(b.type === 'web-console') - Number(a.type === 'web-console'));
+  const items = (conversations.data?.items || []).filter(item => (!channel || (selectedSubscription ? channel === item.id : channel === item.channelId)) && `${item.name} ${item.channelId}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
   if (id) return <ConversationFrame channel label={`${selected?.name || '渠道会话'} · ${conversationType(selected?.type)}`}>
     {query.error && <Notice error={query.error} onRetry={query.refresh} stale={!!query.data} />}
     {query.loading && !query.data ? <Loading /> : !query.data && query.error ? null : <ConversationMessages endpoint={endpoint} accessError={query.error} accessUpdatedAt={query.updatedAt} onRefresh={query.refresh} key={id} older={query.older} messages={query.data?.items || []} userLabel="渠道成员" empty={<EmptyState title="暂无消息" />} />}
@@ -352,23 +355,28 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
       onPending={(channelId, pending) => setPendingIngress(previous => { const next = new Set(previous); if (pending) next.add(channelId); else next.delete(channelId); return next; })} />
     {channels.error && <Notice error={channels.error} onRetry={channels.refresh} stale={!!channels.data} />}
     {!channels.data && channels.loading ? <Loading /> : !channels.data && channels.error ? null : null}
-    <div className="channel-cards">{channels.data?.items.map(item => {
-      if (item === sharedDingTalk) return subscriptions.map(room =>
-        <div key={room.id} className="channel-card" data-channel-subscription="dingtalk">
-          <a href={'#/channels/' + encodeURIComponent(room.id)} className="channel-card-select">
+    <div className="channel-cards">{channelCards.map(item => {
+      if (item === sharedDingTalk) return subscriptions.map(room => {
+        const state = room.subscriptionState;
+        const row: Channel = {...item, channelId: room.id, name: room.name, conversationType: room.type === 'chat-room' ? 'chat-room' : 'chat',
+          connected: state === 'unknown' ? undefined : state === 'ready', runningConnected: undefined, runningConnectionState: undefined, errorCode: null, connectionState: state === 'ready' ? 'ready' : state === 'paused' ? 'paused' : state === 'reconnecting' ? 'recovering' : 'unknown',
+          ingress: item.ingress && {...item.ingress, available: false} };
+        const active = channel === room.id;
+        return <div key={room.id} className={'channel-card' + (active ? ' selected' : '')} data-channel-subscription="dingtalk">
+          <button type="button" className="channel-card-select" aria-pressed={active} onClick={() => setChannel(active ? '' : room.id)}>
+            <span className="sr-only">查看渠道会话：</span>
             <span className="channel-card-heading">
-              <span className="channel-symbol dingtalk" aria-hidden="true">{room.type === 'chat-room' ? <RiGroupLine size={21} /> : <RiChat3Line size={21} />}</span>
-              <span className="channel-card-identity"><strong>{room.name || '未命名会话'}</strong><span>钉钉 · {conversationType(room.type)}</span></span>
-              <Badge tone={room.subscriptionState === 'ready' ? 'success' : room.subscriptionState === 'paused' ? 'warning' : 'neutral'}>{room.subscriptionState === 'ready' ? '已连接' : room.subscriptionState === 'paused' ? '已暂停接收' : room.subscriptionState === 'reconnecting' ? '正在重连' : '已订阅'}</Badge>
+              <span aria-hidden="true" className="channel-symbol dingtalk"><RiGlobalLine size={21} /></span>
+              <span className="channel-card-identity"><strong>{room.name || '未命名会话'}</strong><span>{channelTypeLabel(row)}</span></span>
+              <ChannelCardTag item={row} />
             </span>
-            <span className="channel-card-bottom"><span className="channel-card-health">查看会话</span></span>
-          </a>
+            <span className="channel-card-bottom"><ChannelCardHealth item={row} /></span>
+          </button>
           <div className="channel-card-actions">
-            <ActionMenu label={'渠道操作：' + room.name} actions={[{
-              label: '编辑会话名称', onSelect: trigger => { if (trigger) setRename({ item: room, trigger }); }
-            }]} />
+            <ChannelConfiguration channelId={row.channelId} channelStatus={row} managed onSaved={conversations.refresh} onIngress={() => {}} />
           </div>
-        </div>);
+        </div>;
+      });
       const isWeb = item.type === 'web-console', current = currentWeb.data;
       const webTarget = isWeb && current?.channelId === item.channelId ? current : undefined;
       const name = webTarget?.customName || item.name || item.channelId;
@@ -396,23 +404,14 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
           { label: '编辑会话名称', disabled: !own.length, description: !conversations.data ? '会话列表暂不可用。' : !own.length ? '该渠道暂无会话。' : undefined, onSelect: trigger => { if (trigger && own.length) setRename({ item: own[0], choices: own.length > 1 ? own : undefined, trigger }); } },
           { label: '删除渠道', danger: true, disabled: item.configurationSource === 'runtime', description: item.configurationSource === 'runtime' ? '此渠道由运行配置管理。' : undefined, onSelect: trigger => setRemovalRequest({ item, trigger }) }]} />}</div>}
     </div>;})}<ChannelConfiguration addTriggerRef={addChannelTrigger} onSaved={channels.refresh} /></div>
-    {sharedDingTalk && <div className="section-heading"><div><h2>钉钉共享设置</h2></div>
-      <ChannelConfiguration channelId={sharedDingTalk.channelId} channelStatus={sharedDingTalk} onSaved={channels.refresh}
-        onDelete={trigger => setRemovalRequest({ item: sharedDingTalk, trigger })}
-        onIngress={trigger => setIngressRequest({ item: sharedDingTalk, trigger })} ingressPending={pendingIngress.has(sharedDingTalk.channelId)} />
-    </div>}
-    <div className="section-heading"><div><h2>渠道会话 <span>{!conversations.data ? '—' : items.length}</span></h2>{channel && <Badge>{channel}</Badge>}</div><Search value={search} onChange={setSearch} label="搜索会话" /></div>
+    <div className="section-heading"><div><h2>渠道会话 <span>{!conversations.data ? '—' : items.length}</span></h2>{channel && <Badge>{selectedSubscription?.name || channel}</Badge>}</div><Search value={search} onChange={setSearch} label="搜索会话" /></div>
     {conversations.error && <Notice error={conversations.error} onRetry={conversations.refresh} stale={!!conversations.data} />}
-    {!conversations.data && conversations.loading ? <Loading /> : !conversations.data && conversations.error ? null : !items.length ? <EmptyState title={search || channel ? '没有匹配的会话' : sharedDingTalk ? '暂无其他会话' : '等待第一条消息'} action={(search || channel) ? <Button variant="secondary" onClick={() => { setSearch(''); setChannel(''); }}>清除筛选</Button> : undefined} /> :
-    <div className="channel-cards conversation-cards">{items.map(item =>
-      <a key={item.id} href={`#/channels/${encodeURIComponent(item.id)}`} className="channel-card conversation-card">
-        <span className="channel-card-select">
-          <span className="channel-card-heading"><span className="channel-symbol" aria-hidden="true">{item.type === 'chat-room' ? <RiGroupLine size={21} /> : <RiChat3Line size={21} />}</span>
-            <span className="channel-card-identity"><strong>{item.name || '未命名会话'}</strong><span>{item.channelId === 'dingtalk' ? '钉钉' : item.channelId} · {conversationType(item.type)}</span></span>
-            {item.subscriptionState && <Badge tone={item.subscriptionState === 'ready' ? 'success' : 'neutral'}>{item.subscriptionState === 'ready' ? '已连接' : item.subscriptionState === 'paused' ? '已暂停接收' : item.subscriptionState === 'reconnecting' ? '正在重连' : '已订阅'}</Badge>}
-            <RiArrowRightLine size={18} />
-          </span>
-        </span>
+    {!conversations.data && conversations.loading ? <Loading /> : !conversations.data && conversations.error ? null : !items.length ? <EmptyState title={search || channel ? '没有匹配的会话' : '等待第一条消息'} action={(search || channel) ? <Button variant="secondary" onClick={() => { setSearch(''); setChannel(''); }}>清除筛选</Button> : undefined} /> :
+    <div className="conversation-list">{items.map(item =>
+      <a key={item.id} href={`#/channels/${encodeURIComponent(item.id)}`} className="conversation-row">
+        <span className="conversation-symbol">{item.type === 'chat-room' ? <RiGroupLine size={21} /> : <RiChat3Line size={21} />}</span>
+        <div><strong>{item.name || '未命名会话'}</strong><span>{item.channelId === 'dingtalk' ? '钉钉' : item.channelId} · {conversationType(item.type)}</span></div>
+        <RiArrowRightLine size={18} />
       </a>)}</div>}
   </div>;
 }
