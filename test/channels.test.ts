@@ -363,3 +363,30 @@ test("historical final delivery only reads the exact native structured reply cal
     assert.equal(await nativeReplyText(dir, sessionId, "call_missing", Date.parse(timestamp)), undefined);
   } finally { if (dirname(resolve(dir)) === root) await rm(dir, {recursive: true, force: true}); }
 });
+
+test("old receipts recover from the exact native delivery envelope when console history is absent", async () => {
+  const { historicalFinalReply } = await import("../src/console/web-sessions.ts");
+  const root = resolve(tmpdir()), dir = await mkdtemp(join(root, "cc-receipt-aged-"));
+  try {
+    const project = join(dir, "claude", "projects", "fixture");
+    await mkdir(project, { recursive: true });
+    const sessionId = "5d2f86bf-5a6d-4bfb-9272-9c7b90da36c7";
+    const source = { channel: "dingtalk", conversationId: "room", messageId: "question" };
+    const operation = "work-event:delivery", recordedAt = Date.parse("2026-12-14T06:28:28.000Z");
+    const line = (offset: number, type: string, content: unknown) => JSON.stringify({
+      type, sessionId, timestamp: new Date(recordedAt + offset).toISOString(), message: {content}
+    });
+    const long = "x".repeat(8192);
+    const input = "<turn>\n<role>router</role>\n<objective>The attached work passed temporary review.</objective>\n"
+      + "<reference>Original delivery binding (reply to this message): " + JSON.stringify(source) + "</reference>\n"
+      + "<reference>Recorded final delivery operation: " + JSON.stringify({id: operation, state: "not-started"}) + "</reference>\n</turn>";
+    await writeFile(join(project, sessionId + ".jsonl"), [
+      ...Array.from({length: 700}, (_, i) => line(-700000 + i * 100, "user", long)),
+      line(-10_000, "user", input),
+      line(-600, "assistant", [{type:"tool_use",id:"call_final",name:"StructuredOutput",input:{action:"reply",text:"The actual final text."}}]),
+      ...Array.from({length: 700}, (_, i) => line(10_000 + i*100, "user", long)), ""
+    ].join("\n"));
+    assert.deepEqual(await historicalFinalReply(dir, sessionId, operation, source, recordedAt), {at: recordedAt-600,text:"The actual final text."});
+    assert.equal(await historicalFinalReply(dir, sessionId, operation, {...source,conversationId:"different"}, recordedAt), undefined);
+  } finally { if (dirname(resolve(dir)) === root) await rm(dir, {recursive:true,force:true}); }
+});

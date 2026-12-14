@@ -102,6 +102,84 @@ export async function nativeReplyText(dataDir: string, sessionId: string, callId
   } finally { await file.close(); }
 }
 
+/** Use the original delivery envelope when the short console event history has rotated. */
+export async function historicalFinalReply(dataDir: string, sessionId: string, operation: string,
+  source: { channel: string; conversationId: string; messageId: string }, recordedAt: number): Promise<{text: string; at: number} | undefined> {
+  if (!uuid.test(sessionId) || !Number.isFinite(recordedAt)) return;
+  const path = await transcript(dataDir, sessionId);
+  if (!path) return;
+  const file = await open(path, "r");
+  try {
+    const { size } = await file.stat();
+    const read = async (where: number, length: number) => {
+      const buffer = Buffer.alloc(Math.min(length, size - where));
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, where);
+      const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
+      return lines.slice(where === 0 ? 0 : 1, -1);
+    };
+    const parsed = (line: string): NativeRow | undefined => { try { return JSON.parse(line) as NativeRow; } catch { return; } };
+    // Locate the exact operation by bytes, then parse only its immediate envelope window.
+    // Native JSONL can contain very large lines and out-of-order telemetry timestamps.
+    const marker = Buffer.from(operation);
+    const chunk = 512 * 1024, limit = Math.max(0, size - 24 * 1024 * 1024);
+    let lines: string[] = [];
+    for (let end = size; end > limit && !lines.length; end -= chunk) {
+      const begin = Math.max(limit, end - chunk);
+      const probe = Buffer.alloc(Math.min(size - begin, end - begin + marker.length - 1));
+      const { bytesRead } = await file.read(probe, 0, probe.length, begin);
+      const bytes = probe.subarray(0, bytesRead);
+      for (let offset = bytes.indexOf(marker); offset >= 0; offset = bytes.indexOf(marker, offset + marker.length)) {
+        const start = Math.max(0, begin + offset - chunk);
+        const window = await read(start, Math.min(2 * chunk, size - start));
+        const anchored = window.some(line => {
+          if (!line.includes(operation)) return false;
+          const row = parsed(line), stamp = row?.timestamp ? Date.parse(row.timestamp) : NaN;
+          return row?.type === "user" && row.sessionId === sessionId && !row.isSidechain &&
+            stamp >= recordedAt - 120_000 && stamp <= recordedAt &&
+            typeof row.message?.content === "string" && row.message.content.startsWith("<turn>\n<role>router</role>\n<objective>The attached work passed temporary review");
+        });
+        if (anchored) { lines = window; break; }
+      }
+    }
+    let matchingTurn = false;
+    const matches = new Map<string, { text: string; at: number }>();
+    for (const line of lines) {
+      const row = parsed(line);
+      if (!row || row.sessionId !== sessionId || row.isSidechain || !row.timestamp) continue;
+      const at = Date.parse(row.timestamp);
+      if (!(at >= recordedAt - 120_000 && at <= recordedAt)) continue;
+      const blocks = row.message?.content;
+      if (row.type === "user" && typeof blocks === "string") {
+        matchingTurn = false;
+        if (!blocks.startsWith("<turn>\n<role>router</role>\n<objective>The attached work passed temporary review")) continue;
+        let bound = false, recorded = false;
+        for (const field of blocks.matchAll(/<reference>([^<]*)<\/reference>/g)) {
+          const value = entity(field[1]!);
+          const binding = "Original delivery binding (reply to this message): ";
+          const attempt = "Recorded final delivery operation: ";
+          try {
+            if (value.startsWith(binding)) {
+              const v = JSON.parse(value.slice(binding.length));
+              bound ||= v?.channel === source.channel && v?.conversationId === source.conversationId && v?.messageId === source.messageId;
+            } else if (value.startsWith(attempt)) {
+              const v = JSON.parse(value.slice(attempt.length));
+              recorded ||= v?.id === operation && v?.state === "not-started";
+            }
+          } catch {}
+        }
+        matchingTurn = bound && recorded;
+      } else if (matchingTurn && row.type === "assistant" && Array.isArray(blocks) && at >= recordedAt - 15_000) {
+        for (const block of blocks) {
+          if (block?.type !== "tool_use" || block.name !== "StructuredOutput" || !block.id) continue;
+          const input = block.input as { action?: string; text?: string } | undefined;
+          if (input?.action === "reply" && typeof input.text === "string" && input.text.trim()) matches.set(block.id, { text: input.text, at });
+        }
+      }
+    }
+    return matches.size === 1 ? [...matches.values()][0] : undefined;
+  } finally { await file.close(); }
+}
+
 function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls: Map<string, {name: string; protected: boolean}>, secrets: readonly string[], resolveOrigin?: (value: RouterOrigin) => string): Detail[] {
   const createdAt = row.timestamp;
   const originLabel = (value?: RouterOrigin) => role === "router" && resolveOrigin
