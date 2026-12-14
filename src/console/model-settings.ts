@@ -153,7 +153,8 @@ export function openModelSettings(dataDir: string, env: NodeJS.ProcessEnv = proc
       }
       if(b.reasoningEfforts!==undefined) {
         const e=b.reasoningEfforts;
-        if(e!==false&&e!==null&&(typeof e!=="object"||Array.isArray(e)||!Object.entries(e as object).every(([k,v])=>effortSet.has(k)&&(v===null||v===k)))) return invalid();
+        if(e!==false&&e!==null&&(typeof e!=="object"||Array.isArray(e)||!Object.entries(e as object).every(([k,v])=>
+          k==="off" ? v===null : effortSet.has(k)&&(v===null||v===k)))) return invalid();
         m.efforts=e as Model["efforts"];
       }
       if(!prior)p.models.push(m);

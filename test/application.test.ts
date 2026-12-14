@@ -452,3 +452,33 @@ test("approved interim evidence can advance the same Work without waiting for an
   assert.equal(f.ledger.tasks().length,1);
   assert.equal(f.ledger.tasks()[0]?.phase,"closed");
 });
+
+test("Router closes the requested import tasks instead of confirming a future check", async t => {
+  const request = "导入导出那几项任务先放一放，之后确定了再说";
+  const ids = ["fixture-basic-flow", "fixture-intermediate-flow"];
+  const f = await fixture(t, async (options, turn) => {
+    assert.equal(options.role, "router");
+    assert.equal(turn.message, request);
+    for (const id of ids) assert.ok(turn.evidence?.some(line => line.includes(id)));
+    return result("router", "", { action: "close", closeTaskIds: ids,
+      text: "好，这两项先关闭，确定了再接着做。" });
+  });
+  const source = { channel: "fixture", conversationId: "test-room", messageId: "original" };
+  for (const [id, title] of [[ids[0]!, "基础流导入导出"], [ids[1]!, "中间流导入导出"], ["unrelated", "其他任务"]]) {
+    f.ledger.createTask({id, title, source});
+    f.ledger.record(id, {kind:"follow-up",plan:{kind:"time",nextStep:"复查",assignee:"Bot",checkAt:"2030-01-01T06:00:00Z"}});
+  }
+  f.channels.receive(message("set-aside", request));
+  assert.equal(await f.app.poll(), 1);
+  for (const id of ids) {
+    const task=f.ledger.task(id)!;
+    assert.equal(task.phase, "closed");
+    assert.equal(task.closure?.reason, request);
+    assert.equal(task.followUp, undefined);
+    assert.equal(f.app.snapshot().tasks.find(x=>x.id===id)?.waiting, undefined);
+  }
+  assert.equal(f.ledger.task("unrelated")?.followUp?.plan.kind, "time");
+  assert.equal(f.ledger.nextDue("2030-01-01T06:00:01Z")?.taskId, "unrelated");
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0]?.replyTo, "set-aside");
+});

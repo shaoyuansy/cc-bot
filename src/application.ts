@@ -42,6 +42,7 @@ type Decision = {
   action: "reply" | "work" | "control" | "close" | "follow_up" | "assist" | "correct" | "ignore";
   text?: string;
   taskId?: string;
+  closeTaskIds?: string[];
   title?: string;
   instruction?: string;
   expectedAt?: string;
@@ -69,6 +70,8 @@ const decisionSchema = {
   properties: {
     action: { enum: ["reply", "work", "control", "close", "follow_up", "assist", "correct", "ignore"] },
     text: { type: "string" }, taskId: { type: "string" }, title: { type: "string" },
+    closeTaskIds: { type: "array", items: { type: "string" },
+      description: "For close only: exact ledger IDs of all confirmed tasks the requester wants closed." },
     instruction: { type: "string" }, expectedAt: { type: "string" }, outboundQuery: { type: "string" },
     channelHistory: {
       type: "object", required: ["from", "to"], additionalProperties: false,
@@ -156,6 +159,7 @@ const dispatchGuide = [
   "For a progress question, combine the active request and its conversation or quote with matching task status, Work findings, review, and delivery receipts. Answer what's done and what's still needed. Ask Control to find missing facts across the available refs and keywords, not the requester to find task IDs. Distinguish live Work notes from checked results. If a fact is still missing, say which one. A question alone does not reopen Work.",
   "Own the next task decision. If any authorized implementation, verification or evidence lookup can be done now, start it with Work or Control, including read-only steps that do not depend on the remaining blocker. Do not ask the user to tell you to start again. Only record follow_up for an observed prerequisite, a real time condition, or assistance already requested; state what specifically remains.",
   "For a continuation after a status check, treat the completed check as evidence, not as completion of the underlying work. Use available quoted history and the task ledger to identify what remains before asking for details.",
+  "When the requester tells you to stop or set aside existing work and says they will decide or tell you when to pick it up (for example: 导入导出那几项任务先放一放，之后确定了再说), close the identified tasks now. Do not just reply, keep a follow-up timer, or schedule a check. This ends the current assignment without claiming the business work was delivered. Select taskId for one task or closeTaskIds for all matching tasks explicitly covered by the request. If the target is not clear from the evidence, ask Control to identify it before confirming closure. A request to wait for a stated time or prerequisite is follow_up instead. Later explicit continuation may reopen the original task.",
   "If the request directs an operation on an existing task but the target needs research, choose control and specify controlAction. Use close with a reason, follow_up with the full plan, work with the approved continuation or supplement in instruction, and delivered only to register an already confirmed final delivery. Control can resolve and apply the decision without asking you to repeat it. No controlAction for a status question.",
   "Use a prerequisite only for a different task with a real ledger ID. For an external Issue or a situation that lacks a separate ledger task, use a timed check with the owner and what to verify.",
   "When asked what someone said or posted, or to find or summarize messages from a time range, use existing conversation evidence if sufficient; otherwise choose control and set channelHistory to the requested time window in the current conversation. Tell Control who or what to look for in instruction. Use the contact index to resolve a known name or nickname, and anchor relative dates to the original request time (Beijing UTC+08:00 unless the user specifies otherwise). No task lookup is required for a plain message-history question. Do not ask for pasted history before trying the available channel history. An empty result, an unsupported channel, and a failed read are different facts.",
@@ -883,12 +887,25 @@ export class CCApplication {
       if (!task.source) task = this.ledger.record(task.id, {kind:"add-source",source});
       task = await this.#acknowledgeWork(task, source, operation, decision, traceId);
       await this.#assist(task, task.source ?? source, decision.assistance, operation + ":assistance", traceId);
-    } else if (decision.action === "close" && task) {
-      this.ledger.record(task.id, {kind:"close",reason:decision.instruction ?? decision.text ?? "No work remains"});
-      const pending = workBatch?.get(task.id);
-      if (pending && workBatch?.delete(task.id)) {
-        this.channels.acknowledge(pending.requests.map(({ entry }) => entry.sequence));
+    } else if (decision.action === "close") {
+      const selected = !explicit && decision.closeTaskIds?.length
+        ? [...new Set(decision.closeTaskIds)].map(id => candidates.find(candidate => candidate.id === id))
+        : [task];
+      if (selected.some(item => !item)) return false;
+      const closed = [];
+      for (const item of selected) {
+        if (!item) continue;
+        const current = this.ledger.task(item.id) ?? item;
+        closed.push(current.phase === "closed" || current.phase === "delivered" ? current :
+          this.ledger.record(item.id, { id: operation + ":close:" + item.id, kind: "close",
+            reason: decision.instruction ?? text }));
+        const pending = workBatch?.get(item.id);
+        if (pending && workBatch?.delete(item.id)) {
+          this.channels.acknowledge(pending.requests.map(({ entry }) => entry.sequence));
+        }
       }
+      if (decision.text?.trim()) await this.#reply(source, decision.text, operation + ":reply",
+        closed.length === 1 ? closed[0] : undefined, false, undefined, traceId);
     } else if (decision.action === "reply" && decision.text) {
       if (task) {
         const resultDelivery = this.#requestedDelivery(task, entry, decision.resultDelivery);

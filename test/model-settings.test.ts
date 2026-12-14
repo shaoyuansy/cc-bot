@@ -41,3 +41,22 @@ test("model settings persist route credentials and four role assignments; activa
   await restarted.saveProvider({provider:"fixture-2",baseURL:"https://different.example.test",expectedVersion:restarted.project().modelVersion});
   assert.equal(openModelSettings(dataDir,env).forRole("control").env?.ANTHROPIC_API_KEY,undefined);
 });
+
+test("adds a text and image model with custom effort from both catalog forms", async t => {
+  const dataDir=await mkdtemp(join(tmpdir(),"cc-model-add-"));
+  t.after(()=>rm(dataDir,{recursive:true,force:true}));
+  const env={CC_BOT_MODEL:"cortex-cowork"};
+  const store=openModelSettings(dataDir,env);
+  for (const [id,legacy] of [["cortex-cowork-pearl",false],["legacy-pearl",true]] as const) {
+    const reasoningEfforts={...(legacy?{off:null}:{}),low:"low",medium:"medium",high:"high"};
+    const receipt=await store.saveCatalog({action:"add",provider:"claude",model:id,name:"GPT-6.1 Terra",
+      input:["text","image"],reasoningEfforts,expectedVersion:store.catalog().version});
+    assert.equal(receipt.changed,true);
+    const model=openModelSettings(dataDir,env).catalog().providers[0]?.models.find(m=>m.id===id);
+    assert.equal(model?.configuredName,"GPT-6.1 Terra");
+    assert.deepEqual(model?.input,["text","image"]);
+    assert.deepEqual(model?.reasoningEfforts,["low","medium","high"]);
+    assert.deepEqual(model?.configuredReasoningEfforts,reasoningEfforts);
+  }
+  assert.equal(store.forRole("router").model,"cortex-cowork");
+});
