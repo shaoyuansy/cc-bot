@@ -533,3 +533,50 @@ test("Router sends the screenshot acknowledgment before closing the selected tas
   assert.equal(f.sent.length,1);
   assert.deepEqual(ids.map(id=>f.ledger.task(id)?.closure?.eventId),closureIds);
 });
+
+test("progress reports observed Work permission denials without repeating the denied action or treating them as approval requests", async t => {
+  let workRuns = 0;
+  let reviewRuns = 0;
+  const permissionDenials = [{ tool: "Bash", count: 1 }];
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "work") {
+      workRuns++;
+      assert.match(options.guidance ?? "", /continue safe independent read-only checks/i);
+      assert.match(options.guidance ?? "", /do not repeat a denied action/i);
+      return { ...result("original-work", "One independent repository read succeeded. A UAT check is blocked."), permissionDenials };
+    }
+    if (options.role === "review") {
+      reviewRuns++;
+      assert.ok(turn.evidence?.some(line => line.startsWith("Observed Work SDK permission denials (not approval requests): ")
+        && line.includes(JSON.stringify(permissionDenials))));
+      return result("review", "", { accepted: true, reason: "Partial evidence only; the underlying check is not complete." });
+    }
+    if (turn.objective.includes("passed temporary review")) {
+      assert.ok(turn.currentFacts?.some(line => line.startsWith("Confirmed Work SDK permission denials (not approval requests): ")));
+      return result("router", "", { action: "follow_up", followUp: {
+        kind: "time", checkAt: "2027-01-01T12:00:00.000Z", assignee: "Bot", nextStep: "Check whether authorized evidence became available."
+      } });
+    }
+    if (turn.message === "Start fixture inspection") return result("router", "", { action: "work", title: "Fixture inspection" });
+    assert.match(options.guidance ?? "", /never ask the requester to look for an approval screen or record/i);
+    const packet = turn.evidence?.filter(line => line.startsWith("{")).map(line => JSON.parse(line));
+    assert.deepEqual(packet?.find(row => row.title === "Fixture inspection")?.runtimePermissionDenials, permissionDenials);
+    return result("router", "", { action: "reply", text: "The repository read is complete. The UAT check is blocked; no approval is pending." });
+  });
+  f.channels.receive(message("start-inspect", "Start fixture inspection"));
+  await f.app.poll();
+  await f.app.waitForWork();
+  const [task] = f.ledger.tasks();
+  assert.deepEqual(task?.work?.permissionDenials, permissionDenials);
+  assert.equal(task?.phase, "completed");
+  f.channels.receive(message("status-inspect", "Fixture inspection progress?", "start-inspect"));
+  await f.app.poll();
+  await f.app.waitForControl();
+  await f.app.waitForWork();
+  assert.equal(workRuns, 1);
+  assert.equal(reviewRuns, 1);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0]?.replyTo, "status-inspect");
+  assert.equal(f.sent[0]?.text, "The repository read is complete. The UAT check is blocked; no approval is pending.");
+  assert.equal(f.ledger.task(task!.id)?.delivery, undefined);
+});

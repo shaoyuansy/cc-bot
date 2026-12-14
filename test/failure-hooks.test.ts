@@ -8,6 +8,7 @@ import { createSdkFailureDiagnostics, nativeToolResultId } from "../src/console/
 import { observeSdkEvents, projectEvent, type ConsoleEvent } from "../src/console/index.ts";
 import { openConversation } from "../src/conversation.ts";
 import { fixture } from "./sdk-fixture.ts";
+import { openRoleRunner } from "../src/role-runner.ts";
 
 test("hook diagnostics join the original result by session and call, with redacted detail", async () => {
   const d = createSdkFailureDiagnostics({ API_KEY: "fixture-opaque-secret" });
@@ -88,4 +89,16 @@ test("native SDK attaches an API failure to its one terminal result", { timeout:
   assert.equal(results.length, 1);
   assert.equal(results[0]?.state, "failed");
   assert.ok(results[0]?.failure?.code, "SDK StopFailure attached its real API error category");
+});
+
+test("Work retains one SDK denial for a blocked headless call without keeping its arguments", { timeout: 25000 }, async t => {
+  const f = await fixture(t, (_, n) => n === 1
+    ? { type: "tool_use", name: "Bash", id: "toolu_permission_fixture", input: { command: "node -e \"process.stdout.write('harmless_fixture')\"" } }
+    : { type: "text", text: "Exit fixture." });
+  const work = openRoleRunner({ ...f, role: "work" });
+  try {
+    const result = await work.run({ objective: "Try the harmless fixture command.", message: "Permission fixture" });
+    assert.deepEqual(result.permissionDenials, [{ tool: "Bash", count: 1 }]);
+    assert.doesNotMatch(JSON.stringify(result.permissionDenials), /harmless_fixture|toolu_permission_fixture/);
+  } finally { await work.close(); }
 });

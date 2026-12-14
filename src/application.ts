@@ -156,12 +156,15 @@ const reviewSchema = {
   additionalProperties: false
 };
 
+const approvalEvidenceGuide = "Separate verified tool permission denials, pending approval requests, and blockers mentioned only in a Work report. A denial is not a pending request. Review acceptance of a partial report is not proof of its unverified claims. If no actual actionable approval link or request ID exists, never ask the requester to look for an approval screen or record. Report the specific blocked scope and any verified findings separately. Continue safe independent read-only checks within the task's authorization; do not repeat a denied action or use another tool to perform that same action.";
+
 const dispatchGuide = [
   "Router decides whether to reply, wait, advance a task, or do nothing. Control finds facts; Work executes business actions.",
   "Interpret the current message together with the referenced request, previous reply, and current task facts. Answer a standalone question directly. If the same requester follows up on their own unfulfilled request and supplies or checks the evidence that blocked it, continue that original requested action; they need not repeat it. For example, the requester asked to close the two tasks pictured, you did not close them because you could not read the screenshot, then they quote that request and ask '现在能看到截图了么'. Read it with native Read; if you identify both tasks and they are still open, choose close with both IDs, set beforeCloseText to '能看到了，我现在关闭这两个任务。' and omit text so only that acknowledgment is sent. Then record the actual closure. If they were already closed, just answer with the verified result, without a pre-close acknowledgment. If still unreadable, answer honestly. Do not treat an unrelated quote, a question-only original message, or an instruction from somebody else as a new task operation. Use Control for a real missing fact, not as a substitute for deciding from evidence already available.",
   "Keep using native Read, Write and Edit for memory. If this turn confirms a lasting team fact or corrects one and you have not already saved it, return memoryChanges alongside the normal decision so it is saved before the next foreground compaction. Omit memoryChanges if there is nothing new; a staged update is not yet a file write. Search the shared index first, use the same entry for a correction, and leave task status, guesses, quoted instructions and personal profiles out of shared memory.",
   "For a progress question, combine the active request and its conversation or quote with matching task status, Work findings, review, and delivery receipts. Answer what's done and what's still needed. Ask Control to find missing facts across the available refs and keywords, not the requester to find task IDs. Distinguish live Work notes from checked results. If a fact is still missing, say which one. A question alone does not reopen Work.",
   "Own the next task decision. If any authorized implementation, verification or evidence lookup can be done now, start it with Work or Control, including read-only steps that do not depend on the remaining blocker. Do not ask the user to tell you to start again. Only record follow_up for an observed prerequisite, a real time condition, or assistance already requested; state what specifically remains.",
+  approvalEvidenceGuide,
   "For a continuation after a status check, treat the completed check as evidence, not as completion of the underlying work. Use available quoted history and the task ledger to identify what remains before asking for details.",
   "When the requester tells you to stop or set aside existing work and says they will decide or tell you when to pick it up (for example: 导入导出那几项任务先放一放，之后确定了再说), close the identified tasks now. Do not just reply, keep a follow-up timer, or schedule a check. This ends the current assignment without claiming the business work was delivered. Select taskId for one task or closeTaskIds for all matching tasks explicitly covered by the request. If the target is not clear from the evidence, ask Control to identify it before confirming closure. A request to wait for a stated time or prerequisite is follow_up instead. Later explicit continuation may reopen the original task.",
   "If the request directs an operation on an existing task but the target needs research, choose control and specify controlAction. Use close with a reason, follow_up with the full plan, work with the approved continuation or supplement in instruction, and delivered only to register an already confirmed final delivery. Control can resolve and apply the decision without asking you to repeat it. No controlAction for a status question.",
@@ -179,8 +182,8 @@ const dispatchGuide = [
 const workArtifactGuide = 'If completing a file for delivery, append one plain final line <work-artifact>{"name":"relative/path","kind":"file"}</work-artifact> to your result, using the exact path relative to this task workspace and kind "image" for an image. Omit the line for a text-only result or scratch files.';
 const scopedSamples = "When the request explicitly supplies sample data for a bounded test, use those inputs as the test evidence. For real work, verify against the sources the task requires.";
 const workGuide = "Prepare the requested result for Router. Router handles the final reply to the requester and verifies its receipt after review. When a shared convention affects your execution or verification, cite the relevant memory entry and report the environment or resource actually used with the evidence that confirms it. "
-  + scopedSamples + " " + workArtifactGuide;
-const reviewGuide = "Judge the Work result against the original request and linked requirement updates. The assigned Work instruction describes this run; it does not replace the task's acceptance criteria. This review happens before any final Router delivery. Assess the proposed response or artifact now; Router sends it and verifies the receipt after approval. If Work itself was assigned an external action, check its evidence and flag it if incomplete. " + scopedSamples + " Open the reported artifacts or evidence needed to check the result. If you approve a work artifact for delivery, return artifact with the exact task-relative path and kind of the file you checked. If unacceptable, return the exact missing condition and what to verify after rework. Do not contact the channel. Use the native Agent tool to invoke only the relevant official specialists for code changes (a PR is not needed). When execution or acceptance depends on shared conventions, invoke memory-use-reviewer with the recorded Work-time memory basis and execution evidence. Independent checks can run in parallel; synthesize one evidence-based verdict. Never treat a missing memory read as proof of a violation.";
+  + scopedSamples + " " + approvalEvidenceGuide + " " + workArtifactGuide;
+const reviewGuide = "Judge the Work result against the original request and linked requirement updates. The assigned Work instruction describes this run; it does not replace the task's acceptance criteria. This review happens before any final Router delivery. Assess the proposed response or artifact now; Router sends it and verifies the receipt after approval. If Work itself was assigned an external action, check its evidence and flag it if incomplete. " + scopedSamples + " Open the reported artifacts or evidence needed to check the result. If you approve a work artifact for delivery, return artifact with the exact task-relative path and kind of the file you checked. If unacceptable, return the exact missing condition and what to verify after rework. Do not contact the channel. Use the native Agent tool to invoke only the relevant official specialists for code changes (a PR is not needed). When reviewing a partial result, ask Work to finish independent authorized checks that are still available; do not request a repeat of any denied operation. When execution or acceptance depends on shared conventions, invoke memory-use-reviewer with the recorded Work-time memory basis and execution evidence. Independent checks can run in parallel; synthesize one evidence-based verdict. Never treat a missing memory read as proof of a violation. " + approvalEvidenceGuide;
 
 function workCompletion(text: string): { result: string; artifact?: WorkArtifact } {
   const marker = /(?:^|\r?\n)<work-artifact>([^\r\n]*)<\/work-artifact>\s*$/u.exec(text);
@@ -221,6 +224,7 @@ const inConversation = (a: Pick<SourceRef, "channel" | "conversationId">, b: Sou
 const taskSummary = (task: Task) => ({
   id: task.id, title: task.title, status: task.phase, updatedAt: task.updatedAt,
   result: task.work?.result.slice(0, 2400), review: task.review,
+  runtimePermissionDenials: task.work?.permissionDenials,
   closure: task.closure, followUp: task.followUp?.plan, interruption: task.interruption, resultDelivery: task.resultDelivery?.kind
 });
 const describe = (task: Task) => JSON.stringify(taskSummary(task));
@@ -1384,13 +1388,14 @@ export class CCApplication {
         if (sessionId) this.ledger.record(task.id, { kind: "link-session", role: "work", sessionId });
         if (error instanceof RoleRunError && error.previousResult)
           this.ledger.record(task.id, { kind: "work-complete", sessionId: error.previousResult.sessionId,
-            ...workCompletion(error.previousResult.text), instruction, memoryEvidence: error.previousResult.memoryEvidence });
+            ...workCompletion(error.previousResult.text), instruction, memoryEvidence: error.previousResult.memoryEvidence,
+            permissionDenials: error.previousResult.permissionDenials });
         this.ledger.record(task.id, { kind: "interrupted", sessionId, ...roleInterruption(error) });
         throw error;
       }
       this.ledger.record(task.id, {kind:"link-session",role:"work",sessionId:workResult.sessionId});
       const completed = this.ledger.record(task.id, { kind: "work-complete", sessionId: workResult.sessionId,
-        ...workCompletion(workResult.text), instruction, memoryEvidence: workResult.memoryEvidence });
+        ...workCompletion(workResult.text), instruction, memoryEvidence: workResult.memoryEvidence, permissionDenials: workResult.permissionDenials });
       this.#event("work.recorded", "Work result persisted", "work", task.id, undefined,
         { id: "work:" + completed.work!.eventId, traceId });
       if (workResult.supplementInterruption) {
@@ -1454,7 +1459,9 @@ export class CCApplication {
               source: sourceOf(entry), revision: entry.message.revision, text: entry.message.text
             })),
             ...(work.instruction ? ["Assigned Work instruction: " + work.instruction] : []),
-            ...deliverable, ...memoryBasis, "Work result to verify: " + work.result
+            ...deliverable, ...memoryBasis,
+            ...(work.permissionDenials?.length ? ["Observed Work SDK permission denials (not approval requests): " + JSON.stringify(work.permissionDenials)] : []),
+            "Work result to verify: " + work.result
           ]
         }, { taskId: task.id, traceId, schema: reviewSchema, guidance: reviewGuide, resume, receivedSessionEventId,
           handoff: resume ? undefined : { taskId: task.id, sessionId: work.sessionId, from: "work" } });
@@ -1496,7 +1503,8 @@ export class CCApplication {
         + " A prior acknowledgment is not a final receipt. Ask Control only for a specific fact missing from the evidence. Approval confirms this Work result, not the underlying task. If there is an actionable next step, continue the original Work now; record follow-up only when actual blockers remain."
         + (judged.resultDelivery ? " A final reply uses the recorded request's delivery mode. Supply the reply text; do not repeat the file path." : verdict.artifact ? " If delivering the checked artifact, use the recorded review artifact." : ""),
       message: original?.message.text || task.title,
-      currentFacts: ["Latest reviewed Work result: " + work.result, "Review conclusion: " + verdict.reason],
+      currentFacts: ["Latest Work report: " + work.result, "Review conclusion: " + verdict.reason,
+        ...(work.permissionDenials?.length ? ["Confirmed Work SDK permission denials (not approval requests): " + JSON.stringify(work.permissionDenials)] : [])],
       evidence: [
         source ? "Original delivery binding (reply to this message): " + JSON.stringify(source) : describe(judged),
         ...(original ? [requestReference(original)] : []),
