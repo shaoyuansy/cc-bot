@@ -7,6 +7,8 @@ export class ConsoleHistory {
   readonly #db: DatabaseSync;
   readonly #insert: StatementSync;
   readonly #trim: StatementSync;
+  readonly #insertLeadDuration: StatementSync;
+  readonly #leadDuration: StatementSync;
   readonly #recent: StatementSync;
   readonly #cursor: StatementSync;
   readonly #older: StatementSync;
@@ -35,6 +37,47 @@ export class ConsoleHistory {
       CREATE INDEX IF NOT EXISTS console_events_role ON console_events (json_extract(event, '$.role'), seq);
       CREATE INDEX IF NOT EXISTS console_events_task ON console_events (json_extract(event, '$.taskId'), json_extract(event, '$.role'), seq);
     `);
+    this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS lead_execution_turns (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        milliseconds INTEGER NOT NULL CHECK (milliseconds >= 0)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS lead_execution_turns_task ON lead_execution_turns (task_id);
+    `);
+    // Before execution turns were tagged, only a persisted Work result identifies
+    // the preceding Lead run. Leave ambiguous or already trimmed history alone.
+    if (this.#db.prepare("PRAGMA user_version").get()?.user_version === 0) {
+      this.#db.exec(`
+        BEGIN IMMEDIATE;
+        WITH scoped AS (
+          SELECT seq, id, event, json_extract(event, '$.taskId') AS task_id,
+            json_extract(event, '$.kind') AS kind
+          FROM console_events WHERE json_extract(event, '$.role') = 'work'
+        ), turns AS (
+          SELECT *, max(CASE WHEN kind IN ('role.start', 'peer.relay') THEN seq END)
+            OVER (PARTITION BY task_id ORDER BY seq) AS start_seq
+          FROM scoped
+          WHERE task_id IS NOT NULL AND kind IN ('role.start', 'peer.relay', 'session.result', 'work.recorded')
+        )
+        INSERT OR IGNORE INTO lead_execution_turns (id, task_id, milliseconds)
+        SELECT result.id, result.task_id, json_extract(result.event, '$.timingMs')
+        FROM turns AS result
+        JOIN scoped AS start ON start.seq = result.start_seq AND start.kind = 'role.start'
+        WHERE result.kind = 'session.result'
+          AND json_extract(result.event, '$.leadExecution') IS NULL
+          AND json_extract(result.event, '$.timingSource') = 'sdk'
+          AND json_type(result.event, '$.timingMs') = 'integer'
+          AND json_extract(result.event, '$.timingMs') >= 0
+          AND EXISTS (SELECT 1 FROM turns AS recorded WHERE recorded.start_seq = result.start_seq
+            AND recorded.kind = 'work.recorded' AND recorded.seq > result.seq);
+        PRAGMA user_version = 1;
+        COMMIT;
+      `);
+    }
+    this.#insertLeadDuration = this.#db.prepare(
+      "INSERT INTO lead_execution_turns (id, task_id, milliseconds) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING");
+    this.#leadDuration = this.#db.prepare("SELECT sum(milliseconds) AS total FROM lead_execution_turns WHERE task_id = ?");
     this.#insert = this.#db.prepare("INSERT INTO console_events(id, event) VALUES (?, ?) ON CONFLICT(id) DO NOTHING");
     this.#trim = this.#db.prepare("DELETE FROM console_events WHERE seq <= ?");
     this.#recent = this.#db.prepare("SELECT event FROM console_events ORDER BY seq DESC LIMIT ?");
@@ -65,6 +108,9 @@ export class ConsoleHistory {
       for (const event of events) {
         const row = this.#insert.run(event.id, JSON.stringify(projectEvent(event)));
         if (row.changes) newest = Number(row.lastInsertRowid);
+        if (event.kind === "session.result" && event.role === "work" && event.leadExecution
+          && event.taskId && event.timingSource === "sdk" && Number.isSafeInteger(event.timingMs) && event.timingMs! >= 0)
+          this.#insertLeadDuration.run(event.id, event.taskId, event.timingMs!);
       }
       if (newest > consoleHistoryLimit) this.#trim.run(newest - consoleHistoryLimit);
       this.#db.exec("COMMIT");
@@ -74,6 +120,10 @@ export class ConsoleHistory {
       if (!this.#writeFailed) console.error("Console event history write failed");
       this.#writeFailed = true;
     }
+  }
+
+  leadExecutionMilliseconds(taskId: string): number | null {
+    return this.#leadDuration.get(taskId)?.total as number | null;
   }
 
   event(id: string): ConsoleEvent | undefined {

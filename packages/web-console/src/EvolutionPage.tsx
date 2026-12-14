@@ -42,9 +42,9 @@ export default function EvolutionPage({ route }: { route: URL }) {
   const restoreFocus = useRef(false);
   const closeContent = () => { restoreFocus.current = true; setSelection(null); };
   useLayoutEffect(() => { if (!selection && restoreFocus.current) { restoreFocus.current = false; opener.current?.focus(); } }, [selection]);
-  // Old unfiltered links open the memory tab; the API remains backwards compatible.
+  // The UI defaults to Contacts; explicit Memory and Skills links keep their tab.
   const requestedKind = route.searchParams.get('kind');
-  const kind = requestedKind === 'contact' || requestedKind === 'skill' ? requestedKind : 'memory';
+  const kind = requestedKind === 'memory' || requestedKind === 'skill' ? requestedKind : 'contact';
   const requestedOffset = Number(route.searchParams.get('offset'));
   const offset = Number.isSafeInteger(requestedOffset) && requestedOffset >= 0 ? requestedOffset : 0;
   const rawSort = route.searchParams.get('sort');

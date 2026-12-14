@@ -90,6 +90,8 @@ test("Router asks before Work, records only confirmed assistance and associates 
   assert.equal(sends[0].conversationId, source.conversationId);
   assert.deepEqual(sends[0].mentions, ["helper"]);
   assert.match(sends[0].text,/麻烦在 2027.+18:30（北京时间） 前回复/);
+  assert.doesNotMatch(sends[0].text,/\r?\n/,"the deadline stays on the same line as a short support request");
+  assert.match(sends[0].text,/。麻烦在 /);
   assert.equal(sends[0].replyTo, undefined);
   assert.equal(sends[1].conversationId, crossRef.conversationId);
   assert.deepEqual(sends[1].mentions, ["helper"]);

@@ -1241,3 +1241,44 @@ for (const suppliedPublicText of [true, false]) test("final contact update keeps
   assert.equal(final[0]?.replyTo,"contact-request");
   assert.ok(f.sent.every(x=>!x.text.includes("/opt/")&&!x.text.includes("msgFixtureMint")));
 });
+
+
+test("Lead selects verification scope and keeps its direct check out of the outward result", async t => {
+  const calls: string[] = [];
+  const final = "已更新并回读确认。";
+  const f = await fixture(t, async (options, turn) => {
+    calls.push(options.role);
+    if (options.role === "router") return result("router","",{action:"work",title:"更新测试条目",instruction:"Update the requested item."});
+    assert.equal(options.role,"work");
+    assert.match(options.guidance ?? "",/Decide yourself what verification this task needs/);
+    return result("lead",final + "\n<lead-verified>Fixture value was saved and returned on readback.</lead-verified>");
+  });
+  f.channels.receive(message("request","更新测试条目"));
+  await f.app.poll(); await f.app.waitForWork();
+  const task=f.ledger.tasks()[0]!;
+  assert.deepEqual(calls,["router","work"]);
+  assert.equal(task.phase,"delivered");
+  assert.equal(task.work?.result,final);
+  assert.equal(task.review?.verifiedBy,"lead");
+  assert.equal(task.sessions.review,undefined);
+  assert.equal(task.review?.reason,"Fixture value was saved and returned on readback.");
+  assert.ok(f.ledger.events(task.id).some(x=>x.kind==="lead-verified"));
+  assert.equal(f.sent.filter(x=>x.text===final).length,1);
+  assert.ok(f.sent.every(x=>!x.text.includes("Fixture value")&&!x.text.includes("lead-verified")));
+});
+
+test("ledger patrol reuses a recorded Lead verification without restarting work or independent review", async t => {
+  const f=await fixture(t,async()=>{assert.fail("Stored verification does not need another model turn");});
+  const source=message("historical","Record a fixture update");
+  const task=f.ledger.createTask({id:"saved-verified",title:"已核验的条目更新",source});
+  const at="2020-01-01T00:00:00.000Z";
+  f.ledger.record(task.id,{kind:"link-session",role:"work",sessionId:"lead",at});
+  f.ledger.record(task.id,{kind:"start",at});
+  f.ledger.record(task.id,{kind:"work-complete",id:"existing-final",sessionId:"lead",result:"已更新。",leadVerification:"Readback returned the expected value.",at});
+  assert.equal(f.app.auditUntrackedTasks("2020-01-01T00:05:00.000Z"),1);
+  assert.ok(await f.app.patrol("2020-01-01T00:05:01.000Z"));
+  assert.equal(f.ledger.task(task.id)?.phase,"delivered");
+  assert.equal(f.ledger.task(task.id)?.review?.verifiedBy,"lead");
+  assert.equal(await f.app.patrol("2020-01-01T00:05:02.000Z"),undefined);
+  assert.deepEqual(f.sent.map(x=>x.text),["已更新。"]);
+});

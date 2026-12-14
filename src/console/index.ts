@@ -29,6 +29,7 @@ export interface ConsoleEvent {
   timingMs?: number;
   timingSource?: "provider" | "sdk" | "host" | "estimated";
   role?: ConsoleRole;
+  leadExecution?: boolean;
   taskId?: string;
   requestId?: string;
   upstreamRequestId?: string;
@@ -83,10 +84,11 @@ export interface ConsoleOptions {
 }
 
 export function projectEvent({
-  id, kind, label, at, timingMs, timingSource, role, taskId, requestId, traceId, callId, sdkTaskId, sdkRunId, state, code, failure, usage, compact, contextWindow, channelOrigin, sharedRouterTraceId, upstreamRequestId, responseModel
+  id, kind, label, at, timingMs, timingSource, role, taskId, requestId, traceId, callId, sdkTaskId, sdkRunId, state, code, failure, usage, compact, contextWindow, channelOrigin, sharedRouterTraceId, upstreamRequestId, responseModel, leadExecution
 }: ConsoleEvent): ConsoleEvent {
   return {
     id, kind, label, at, timingMs, timingSource, role, taskId, requestId, traceId, callId, sdkTaskId, sdkRunId, state, code,
+    ...(kind === "session.result" && leadExecution !== undefined && { leadExecution }),
     ...(failure && { failure: { reason: failure.reason, code: failure.code, toolName: failure.toolName } }),
     ...(kind === "model.end" && upstreamRequestId && { upstreamRequestId }),
     ...(kind === "model.end" && responseModel && { responseModel }),

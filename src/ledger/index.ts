@@ -389,7 +389,7 @@ export class TaskLedger {
     });
   }
 
-  recordDueReview(notice: Extract<TaskDue, {kind:"interruption"}>, review: Extract<TaskEvent, {kind:"review"}>): Task | undefined {
+  recordDueReview(notice: Extract<TaskDue, {kind:"interruption"}>, review: Extract<TaskEvent, {kind:"review" | "lead-verified"}>): Task | undefined {
     return this.#transaction(() => {
       const current = this.currentDueTask(notice);
       if (current?.interruption?.reason !== "unreviewed-result" || current.phase !== "completed" ||
@@ -724,11 +724,20 @@ export class TaskLedger {
         this.#sameSession(task, "work", event.sessionId);
         task.phase = "completed";
         task.work = { eventId: event.id, sessionId: event.sessionId, result: event.result, instruction: event.instruction,
-          ...(event.artifact && { artifact: event.artifact }), ...(event.memoryEvidence && { memoryEvidence: event.memoryEvidence }),
+          ...(event.artifact && { artifact: event.artifact }), ...(event.leadVerification && { leadVerification: event.leadVerification }),
+          ...(event.memoryEvidence && { memoryEvidence: event.memoryEvidence }),
           ...(event.permissionDenials?.length && { permissionDenials: event.permissionDenials }),
           ...(event.progressRequest && { progressRequest: event.progressRequest }), at };
         task.review = undefined;
         task.interruption = undefined;
+        return;
+      case "lead-verified":
+        if (task.phase !== "completed" || !task.work?.leadVerification || task.work.eventId !== event.workEventId)
+          throw new Error("Lead verification has no matching work result");
+        this.#sameSession(task, "work", event.sessionId);
+        task.review = { sessionId: event.sessionId, accepted: true, finalApproved: true,
+          verifiedBy: "lead", reason: task.work.leadVerification, artifact: task.work.artifact, at };
+        if (task.interruption?.reason === "unreviewed-result") task.interruption = undefined;
         return;
       case "review":
         if (task.phase !== "completed" || !task.work ||
