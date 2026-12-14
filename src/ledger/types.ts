@@ -79,6 +79,8 @@ export interface Receipt {
     conversationId: string;
     nextStep: string;
     checkAt: string;
+    requestedAt?: string;
+    ownerRef?: SourceRef;
   };
   assistanceIntentSeq?: number;
   workEventId?: string;

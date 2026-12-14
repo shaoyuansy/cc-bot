@@ -35,7 +35,7 @@ test("Router asks before Work, records only confirmed assistance and associates 
     async send(intent) {
       sends.push(intent);
       const { id, channel, conversationId } = intent;
-      return intent.text === "Known failure" ? { id, channel, conversationId, state: "failed" }
+      return intent.text.startsWith("Known failure") ? { id, channel, conversationId, state: "failed" }
         : { id, channel, conversationId, state: "pending", providerId: "pending-1" };
     },
     async status(receipt) {
@@ -89,6 +89,7 @@ test("Router asks before Work, records only confirmed assistance and associates 
   assert.equal(sends.length, 5);
   assert.equal(sends[0].conversationId, source.conversationId);
   assert.deepEqual(sends[0].mentions, ["helper"]);
+  assert.match(sends[0].text,/预计协助截止：2027.+18:30（北京时间）/);
   assert.equal(sends[0].replyTo, undefined);
   assert.equal(sends[1].conversationId, crossRef.conversationId);
   assert.deepEqual(sends[1].mentions, ["helper"]);
@@ -162,6 +163,83 @@ test("a reviewed blocker without a named contact reports to the original request
   assert.equal(task?.delivery,undefined);
   assert.equal(ledger.receipt(sends[0]!.id)?.outcome,"sent");
   assert.equal(await app.patrol(date(35)),undefined);
+});
+
+for (const timely of [false, true]) test("assistance deadline " + (timely ? "continues original Work with an exact response" : "closes once and notifies the named owner"), async t => {
+  const dir=await mkdtemp(join(tmpdir(),"cc-assist-deadline-"));
+  const ledger=new TaskLedger(join(dir,"tasks.sqlite"));
+  const store=new ChannelStore(join(dir,"channels.sqlite"));
+  const ownerRef={channel:"fixture",conversationId:"owner-room",messageId:"owner-message"};
+  const requestAt=Date.parse(date(3)), deadline=date(30);
+  const sends: SendIntent[]=[];
+  const channels=new ChannelGateway({store,adapters:[{
+    id:"fixture",
+    async send(intent) {
+      sends.push(intent);
+      return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"notice-receipt"};
+    },
+    async history(room, from, to) {
+      assert.equal(room,crossRef.conversationId);
+      assert.equal(from,requestAt);
+      assert.equal(to,Date.parse(deadline)+1);
+      const incomingAt=(messageId:string,senderId:string,at:number,text:string)=>({
+        ...incoming(messageId,text,crossRef.conversationId,"assistance-message"),senderId,occurredAt:at
+      });
+      return [
+        incomingAt("wrong-person","unrelated",Date.parse(date(12)),"unrelated contact text"),
+        incomingAt("late","helper",Date.parse(date(31)),"late reply"),
+        ...(timely?[incomingAt("correct","helper",Date.parse(date(22)),"Verified fixture evidence")]:[])
+      ];
+    }
+  }]});
+  t.after(async()=>{store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
+  for(const ref of [source,ownerRef])
+    channels.receive({...incoming(ref.messageId,"Stored reference",ref.conversationId),senderId:ref===ownerRef?"owner":"requester"});
+  const task=ledger.createTask({id:"deadline-fixture",title:"Verify controlled fixture",source});
+  ledger.record(task.id,{kind:"add-source",source:ownerRef});
+  ledger.record(task.id,{kind:"link-session",role:"work",sessionId:"original-work"});
+  ledger.recordReceipt({id:"assist-old",taskId:task.id,source,outcome:"sent",purpose:"assistance",messageId:"assistance-message",recipientId:"helper",at:date(4),
+    assistance:{channel:"fixture",conversationId:crossRef.conversationId,nextStep:"Confirm fixture result",checkAt:deadline,requestedAt:date(3),ownerRef}});
+  let checked=0;
+  let ran=0;
+  const app=new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:async ({role,resume},turn)=>{
+    if(role==="work"){
+      assert.equal(resume,"original-work");
+      assert.ok(turn.currentFacts?.some(text=>text.includes("Verified fixture evidence")));
+      ran++;
+      return {...decision(undefined),sessionId:"original-work",text:"Finished verification"};
+    }
+    if(role==="review")return {...decision({accepted:true,reason:"Verified"}),sessionId:"review"};
+    if(turn.objective.includes("passed temporary review"))return decision({action:"close",instruction:"Work verified"});
+    checked++;
+    assert.match(turn.objective,/one assistance deadline has arrived/);
+    const evidence=JSON.stringify(turn.currentFacts);
+    assert.doesNotMatch(evidence,/unrelated contact text|late reply/);
+    if(timely){
+      assert.match(evidence,/Verified fixture evidence/);
+      return decision({action:"work",instruction:"Use the verified response"});
+    }
+    // Even if Router offers another reminder, this is a single deadline.
+    return decision({action:"follow_up",followUp:{kind:"time",assignee:"Bot",checkAt:date(40),nextStep:"Wait longer"}});
+  }});
+  assert.equal(await app.patrol(date(29)),undefined);
+  assert.equal((await app.patrol(deadline))?.taskId,task.id);
+  await app.waitForWork();
+  assert.equal(checked,1);
+  assert.equal(ledger.task(task.id)?.phase,"closed");
+  assert.equal(ledger.task(task.id)?.followUp,undefined);
+  assert.equal(await app.patrol(date(45)),undefined);
+  if(timely){
+    assert.equal(ran,1);
+    assert.equal(sends.length,0);
+  } else {
+    assert.equal(ran,0);
+    assert.equal(sends.length,1);
+    assert.equal(sends[0]?.conversationId,ownerRef.conversationId);
+    assert.equal(sends[0]?.replyTo,ownerRef.messageId);
+    assert.deepEqual(sends[0]?.mentions,["owner"]);
+    assert.match(sends[0]?.text??"",/截止时间.+已到/);
+  }
 });
 
 test("patrol hands Router the due predecessor facts and resumes the original Work", async t => {
