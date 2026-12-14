@@ -344,7 +344,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       assert.match(current, /The requested fixture was verified/);
       assert.doesNotMatch(current, /Untrusted sender copy/);
       return { type: "tool_use", id: "toolu_review_001", name: "StructuredOutput",
-        input: { accepted: true, reason: "The original fixture is verified." } };
+        input: { accepted: true, finalApproved: true, reason: "The original fixture is verified." } };
     }
     if (current.includes(otherQuestion)) return {
       type: "tool_use", id: "toolu_b_" + Number(current.includes(otherAnswer)), name: "StructuredOutput",
@@ -358,7 +358,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       name: "StructuredOutput",
       input: progress ? current.includes(controlAnswer) ? { action: "reply", text: "The fixture was verified and delivered." } :
         { action: "control", instruction: "Look at original Work and the confirmed channel receipt." } :
-        afterReview ? { action: "reply", text: "Verified fixture" } :
+        afterReview ? { action: "reply", text: "The requested fixture was verified." } :
         { action: "work", title: "Fixture", instruction: "Verify the fixture" }
     };
   });
@@ -393,7 +393,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     });
     assert.equal(await app.poll(), 1);
     await app.waitForWork();
-    assert.deepEqual(delivered, ["Verified fixture"]);
+    assert.deepEqual(delivered, ["The requested fixture was verified."]);
     const [task] = ledger.tasks();
     assert.equal(task!.phase, "delivered");
     assert.ok(task!.sessions.router && task!.sessions.work && task!.sessions.review);
@@ -414,11 +414,11 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     assert.deepEqual(deliveryTrace.stages.slice(0, 4).map(event => event.kind),
       ["channel.received", "channel.inbox", "router.handoff", "router.queue"]);
     assert.ok(deliveryTrace.stages.some(event => event.kind === "review.input.received" && event.role === "review"));
-    assert.ok(deliveryTrace.stages.some(event => event.kind === "review.return.received" && event.role === "router"));
+    assert.ok(!deliveryTrace.stages.some(event => event.kind === "review.return.received" && event.role === "router"));
     assert.ok(!deliveryTrace.stages.some(event => event.kind === "peer.received" && event.role === "router"));
     assert.ok(observed.every(event => event.traceId === deliveredStage.traceId));
     const starts = observed.filter(event => event.kind === "model.response");
-    assert.ok(starts.filter(event => event.role === "router").length >= 2);
+    assert.equal(starts.filter(event => event.role === "router").length, 1);
     assert.ok(starts.some(event => event.role === "work"));
     assert.equal(new Set(starts.map(event => event.requestId)).size, starts.length);
     for (const start of starts) {
@@ -454,11 +454,11 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       });
       assert.equal(await app.poll(), 1);
       for (let i = 0; i < 150 && !delivered.includes("B verified first."); i++) await delay(100);
-      assert.deepEqual(delivered, ["Verified fixture", "B verified first."]);
+      assert.deepEqual(delivered, ["The requested fixture was verified.", "B verified first."]);
       assert.equal(store.pendingControl(2, [])[0]?.entry.message.messageId, "fixture-progress");
     } finally { release.resolve(); }
     await app.waitForControl();
-    assert.deepEqual(delivered, ["Verified fixture", "B verified first.", "The fixture was verified and delivered."]);
+    assert.deepEqual(delivered, ["The requested fixture was verified.", "B verified first.", "The fixture was verified and delivered."]);
     assert.deepEqual(replyTargets, ["fixture-original", "fixture-b", "fixture-progress"]);
     const progressTrace = history.page().events.find(event => event.kind === "control.result.ready" && event.role === "control")?.traceId;
     assert.ok(progressTrace && progressTrace !== deliveredStage.traceId);
@@ -649,7 +649,7 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
     const current = JSON.stringify(request.messages.at(-1));
     if (system.includes("You are Work")) {
       assert.doesNotMatch(current, /Relay the already recorded Work result/);
-      if (current.includes("Address this review in the original Work")) {
+      if (current.includes("Address this review in the original task Lead")) {
         assert.match(all, /Initial result preserved/);
         assert.match(current, /Prior Work report[^<]+Initial result preserved/);
         assert.match(current, /Complete the original task/);
