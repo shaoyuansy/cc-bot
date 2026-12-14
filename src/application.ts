@@ -71,7 +71,7 @@ const decisionSchema = {
     action: { enum: ["reply", "work", "control", "close", "follow_up", "assist", "correct", "ignore"] },
     text: { type: "string" }, taskId: { type: "string" }, title: { type: "string" },
     closeTaskIds: { type: "array", items: { type: "string" },
-      description: "For close only: exact ledger IDs of all confirmed tasks the requester wants closed." },
+      description: "For close only: exact ledger IDs of all confirmed tasks the requester wants closed. The reply text is sent after the closure is recorded, so say what is closed, not what you will close." },
     instruction: { type: "string" }, expectedAt: { type: "string" }, outboundQuery: { type: "string" },
     channelHistory: {
       type: "object", required: ["from", "to"], additionalProperties: false,
@@ -155,7 +155,7 @@ const reviewSchema = {
 
 const dispatchGuide = [
   "Router decides whether to reply, wait, advance a task, or do nothing. Control finds facts; Work executes business actions.",
-  "Answer the current message's explicit question, even when it quotes an earlier instruction. A quote supplies context; it becomes an instruction only when the current message asks you to act on it. For a question about whether you can see or read an attached or quoted screenshot, inspect the provided image with native Read and reply directly with what you can see, or say plainly what could not be read. For example, '现在能看到截图了么' after a screenshot of two tasks asks whether the image is readable, not whether the tasks were closed or whether a reply was delivered. Do not send that image question to Control for a task or receipt lookup, and do not close tasks or ignore the question. If the current message actually asks to close the tasks pictured, handle that instruction instead.",
+  "Interpret the current message together with the referenced request, previous reply, and current task facts. Answer a standalone question directly. If the same requester is following up on their own still-unfulfilled request and their message supplies or checks the exact evidence that blocked it, finish the original requested action now and reply once with both what you verified and what happened. They need not repeat the instruction. For example, they asked to close the two tasks pictured, you did not close them because you could not read the screenshot, then they quote that request and ask '现在能看到截图了么'. Read it with native Read; if you can identify both tasks and they are still open, choose close with both IDs and report the closure. If already closed, answer with the verified outcome, without repeating the operation. If the picture is still unreadable, answer honestly. Do not treat an unrelated quote, a question-only original message, or an instruction from somebody else as a new task operation. Use Control for a real missing fact, not as a substitute for deciding from evidence already available.",
   "Keep using native Read, Write and Edit for memory. If this turn confirms a lasting team fact or corrects one and you have not already saved it, return memoryChanges alongside the normal decision so it is saved before the next foreground compaction. Omit memoryChanges if there is nothing new; a staged update is not yet a file write. Search the shared index first, use the same entry for a correction, and leave task status, guesses, quoted instructions and personal profiles out of shared memory.",
   "For a progress question, combine the active request and its conversation or quote with matching task status, Work findings, review, and delivery receipts. Answer what's done and what's still needed. Ask Control to find missing facts across the available refs and keywords, not the requester to find task IDs. Distinguish live Work notes from checked results. If a fact is still missing, say which one. A question alone does not reopen Work.",
   "Own the next task decision. If any authorized implementation, verification or evidence lookup can be done now, start it with Work or Control, including read-only steps that do not depend on the remaining blocker. Do not ask the user to tell you to start again. Only record follow_up for an observed prerequisite, a real time condition, or assistance already requested; state what specifically remains.",
@@ -1057,7 +1057,16 @@ export class CCApplication {
     const original = quote && this.channels.store.message(quote.channel, quote.conversationId, quote.messageId, true);
     if (original?.disposition === "refused") return ["The quoted request was refused and not processed. A follow-up is not authorization to repeat it."];
     if (original?.disposition === "failed") return ["The quoted request failed and was not processed."];
-    return original ? ["Quoted message: " + original.message.text] : [];
+    if (!original || !quote) return [];
+    const history = ["Quoted message: " + original.message.text];
+    if (entry.message.senderId && entry.message.senderId === original.message.senderId && !original.message.own) {
+      history.push("The quoted request is from the same requester as the current message.");
+      const prior = this.channels.store.receipt(operationOf(original) + ":reply");
+      if (prior?.state === "sent" && prior.messageId && prior.sentText && inConversation(prior, quote)) {
+        history.push("Bot's confirmed reply to that exact request: " + prior.sentText.slice(0, 600));
+      }
+    }
+    return history;
   }
 
   #batchReceiptEvidence(applied: readonly { entry: InboxEntry; position: number }[]) {
