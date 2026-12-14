@@ -1814,8 +1814,10 @@ export class CCApplication {
     if (pending.outcome !== "unknown") return;
     this.#event("channel.send", "Channel assistance send requested", "router", task.id, undefined,
       { id: "send:" + operation, traceId });
+    const body = text.trim();
+    const separator = /[。！？.!?]$/u.test(body) ? "" : "。";
     const receipt = await this.channels.send({ id: operation, channel, conversationId,
-      text: text.trim() + "\n\n麻烦在 " + this.#assistanceDeadlineLabel(deadline) + " 前回复。",
+      text: body + separator + "麻烦在 " + this.#assistanceDeadlineLabel(deadline) + " 前回复。",
       replyTo: replyTo && task.sources.some(scope => scope.channel === channel && scope.conversationId === conversationId) &&
         this.channels.store.message(channel, conversationId, replyTo, true) ? replyTo : undefined,
       mentions: [recipientId] });
