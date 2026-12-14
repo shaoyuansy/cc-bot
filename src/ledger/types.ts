@@ -16,6 +16,7 @@ export type FollowUp = FollowUpDetails & (
 );
 export type InterruptionReason = "disconnected" | "model-unavailable" | "model-quota" | "refused" | "unknown-effect" | "assistance-failed" | "delivery-failed" | "review-decision-missing";
 
+export type WorkProgressRequest = { source: SourceRef; sequence: number };
 export type WorkArtifact = { name: string; kind: "image" | "file" };
 export type ResultDelivery = { kind: "artifact" | "text"; source: SourceRef; revision: string };
 
@@ -31,7 +32,7 @@ export interface Task {
   createdAt: string;
   updatedAt: string;
   expectedAt?: string;
-  work?: { eventId: string; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[]; at: string };
+  work?: { eventId: string; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; at: string };
   review?: { sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; at: string };
   delivery?: { eventId: string; receiptId: string; at: string };
   closure?: { eventId: string; reason: string; cancelled: boolean; at: string };
@@ -53,7 +54,7 @@ export type TaskEvent = (
   | { kind: "link-session"; role: SessionRole; sessionId: string }
   | { kind: "start" }
   | { kind: "estimate"; expectedAt: string }
-  | { kind: "work-complete"; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[] }
+  | { kind: "work-complete"; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest }
   | { kind: "review"; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; workEventId?: string }
   | { kind: "interrupted"; sessionId?: string; reason: InterruptionReason; detail?: string }
   | { kind: "resume" }

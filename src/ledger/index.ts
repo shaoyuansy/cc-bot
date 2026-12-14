@@ -508,7 +508,8 @@ export class TaskLedger {
         task.phase = "completed";
         task.work = { eventId: event.id, sessionId: event.sessionId, result: event.result, instruction: event.instruction,
           ...(event.artifact && { artifact: event.artifact }), ...(event.memoryEvidence && { memoryEvidence: event.memoryEvidence }),
-          ...(event.permissionDenials?.length && { permissionDenials: event.permissionDenials }), at };
+          ...(event.permissionDenials?.length && { permissionDenials: event.permissionDenials }),
+          ...(event.progressRequest && { progressRequest: event.progressRequest }), at };
         task.review = undefined;
         task.interruption = undefined;
         return;

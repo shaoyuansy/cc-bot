@@ -58,6 +58,7 @@ const nativePeerWaitMs = 30_000;
 
 type ActiveSupplement = {
   reference: string;
+  onReceived?: () => void;
   received: boolean;
   attempted?: true;
   refused?: true;
@@ -155,6 +156,7 @@ export function openRoleRunner(options: RoleRunOptions) {
           event.origin.body?.includes(supplement.reference)) {
           supplement.received = true;
           clearTimeout(supplement.timer);
+          supplement.onReceived?.();
         }
         if (event.type === "stream_event" && event.event.type === "content_block_delta" && turn.first === undefined) {
           turn.first = performance.now() - turn.start;
@@ -251,10 +253,10 @@ export function openRoleRunner(options: RoleRunOptions) {
         handle.send(formatTurn(turn), false, inputId);
       });
     },
-    reserveSupplement(reference: string) {
+    reserveSupplement(reference: string, onReceived?: () => void) {
       const turn = pending;
       if (!turn || turn.supplement || (turn.peer && !turn.peer.received)) return undefined;
-      const supplement: ActiveSupplement = turn.supplement = { reference, received: false };
+      const supplement: ActiveSupplement = turn.supplement = { reference, onReceived, received: false };
       const waiting = () => pending === turn && turn.supplement === supplement && !supplement.received;
       return {
         beginSend() {
