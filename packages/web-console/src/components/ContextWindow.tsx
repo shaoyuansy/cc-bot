@@ -15,8 +15,9 @@ export function ContextWindow({snapshot, loading, task = false}: {snapshot?: Con
   const sdk = snapshot?.basis === "last-provider-input" || snapshot?.basis === 'sdk-session-estimate';
   const sdkWindow = snapshot?.configuredSdkWindow ?? snapshot?.sdkWindow;
   const committed = task && snapshot?.basis === 'pi-committed-context-estimate';
-  const hasWindow = !sdk && Number.isSafeInteger(window) && window! > 0;
-  const displayWindow = hasWindow ? window : sdk && Number.isSafeInteger(sdkWindow) && sdkWindow! > 0 ? sdkWindow : undefined;
+  const hasReportedWindow = !sdk && Number.isSafeInteger(window) && window! > 0;
+  const displayWindow = hasReportedWindow ? window : sdk && Number.isSafeInteger(sdkWindow) && sdkWindow! > 0 ? sdkWindow : undefined;
+  const hasWindow = displayWindow !== undefined;
   const ready = snapshot?.status === 'ready' && Number.isSafeInteger(total) && total! > 0 && (hasWindow || committed || sdk);
   const categories = ready ? snapshot.categories ?? [] : [];
   const sum = categories.reduce((n,row) => n + row.tokens, 0);
@@ -29,18 +30,18 @@ export function ContextWindow({snapshot, loading, task = false}: {snapshot?: Con
   }
   // Never fabricate free space when usage is unknown, or let an overflow grow
   // the chart beyond its frame. Text retains the actual over-window estimate.
-  const available = valid && hasWindow ? Math.max(0, window! - total!) : 0;
+  const available = valid && hasWindow ? Math.max(0, displayWindow! - total!) : 0;
   const exact = valid ? [
     `已用 ${total!.toLocaleString('zh-CN')} tokens`,
-    displayWindow && `${hasWindow ? '上下文窗口' : 'SDK 窗口容量（不是供应商上限）'} ${displayWindow.toLocaleString('zh-CN')} tokens`,
+    displayWindow && `${hasReportedWindow ? '上下文窗口' : 'SDK 窗口容量（不是供应商上限）'} ${displayWindow.toLocaleString('zh-CN')} tokens`,
   ].filter(Boolean).join('，') : undefined;
-  const percent = (n: number) => `${(n / window! * 100).toFixed(1)}%`;
+  const percent = (n: number) => `${(n / displayWindow! * 100).toFixed(1)}%`;
   return <section className={task ? "detail-section context-window task-context-window" : "rail-section context-window"} aria-label="上下文窗口">
     <div className="context-window-heading">
       <h3>上下文窗口</h3><span className="context-window-summary" title={exact}>{valid ? `${compact(total!)}${displayWindow ? ` / ${compact(displayWindow)}` : ' tokens'}` : '—'}</span>
     </div>
     {valid && (hasWindow || sdk && rows.length > 0) && <div className="context-window-bar" role="img" aria-label={hasWindow ? `上下文占用 ${percent(total!)}，可用 ${percent(available)}` : "已用上下文构成"}>
-          {rows.map((row,index) => <i key={`${row.key}-${index}`} className={`context-color-${row.key}`} style={{width:`${row.tokens / Math.max(hasWindow ? window! : total!, total!) * 100}%`}}/>)}
+          {rows.map((row,index) => <i key={`${row.key}-${index}`} className={`context-color-${row.key}`} style={{width:`${row.tokens / Math.max(displayWindow ?? total!, total!) * 100}%`}}/>)}
         </div>}
     <div>
       {valid ? <div className="context-window-legend">
