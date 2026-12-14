@@ -15,8 +15,16 @@ Start from empty directories. No files or data from another bot are required. Th
 
 > A brief description for the index.
 
-The record begins here.
+Summary: The complete lasting conclusion or preference.
+
+**Why:** The source-supported reason, or note that no reason was given.
+
+**How to apply:** When to use the conclusion, what to do and what limits apply.
+
+**Clues:** Optional links or identifiers for checking the source.
 ```
+
+For memory, the blockquote is a separately written one- or two-sentence index description, not a copy or truncation of Summary. The console lists the title and description from the actual index entry and shows the complete body only when opened. Internal category indexes support retrieval but are not displayed as filters. Contact profiles keep their own format.
 
 When sender identity, forms of address or responsibility matter, Router uses the private index and reads the relevant profile. Use verified actor IDs and source evidence to distinguish people with the same display name. Correct the same file when a known person's details change rather than adding a second file. Keep verified identity, roles and preferences in a profile; team-wide conventions belong in memory, and temporary assignments in the task ledger. The Router can use the matching facts in a response; the private profile body is not a message attachment.
 

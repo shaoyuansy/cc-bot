@@ -48,9 +48,7 @@ export default function EvolutionPage({ route }: { route: URL }) {
   const sort = (['usage', 'lastUsed', 'updated'].includes(rawSort || '') ? rawSort : 'updated') as EvolutionSort;
   const direction: EvolutionDirection = route.searchParams.get('direction') === 'asc' ? 'asc' : 'desc';
   const sortQuery = `&sort=${sort}&direction=${direction}`;
-  const category = kind === 'memory' ? route.searchParams.get('category') ?? '' : '';
-  const categoryQuery = category ? `&category=${encodeURIComponent(category)}` : '';
-  const path = `/evolution?kind=${kind}&offset=${offset}&limit=10${sortQuery}${categoryQuery}`;
+  const path = `/evolution?kind=${kind}&offset=${offset}&limit=10${sortQuery}`;
   const query = useResource<Evolution>(path, 300000, {pauseWhenHidden: true, refreshPath: path + '&refresh=1', timeoutMs: EVOLUTION_SNAPSHOT_TIMEOUT_MS});
   const forbidden = query.error instanceof ApiError && [401, 403].includes(query.error.status);
   const busy = query.error instanceof ApiError && query.error.code === 'EVOLUTION_BUSY';
@@ -67,15 +65,15 @@ export default function EvolutionPage({ route }: { route: URL }) {
     if (forbidden || revoked || query.data?.status === 'unavailable') setLastSummary(null);
     else if (ready) setLastSummary({ memory: ready.memory, skills: ready.skills, cache: ready.cache, usageCoverage: ready.usageCoverage });
   }, [forbidden, revoked, query.data?.status, ready]);
-  // Summaries are Bot-wide, so category/page reads must not remove their cards.
+  // Summaries are Bot-wide, so page reads must not remove their cards.
   // Permission loss and explicit unavailability still hide the cached values.
   const summary = forbidden || revoked || query.data?.status === 'unavailable' ? null : ready ?? lastSummary;
-  const changePage = (next: number) => navigate(`/evolution?kind=${kind}&offset=${next}${sortQuery}${categoryQuery}`);
+  const changePage = (next: number) => navigate(`/evolution?kind=${kind}&offset=${next}${sortQuery}`);
   useEffect(() => {
     if (ready && !query.loading && !query.error && offset > 0 && offset >= ready.total) {
-      navigate(`/evolution?kind=${kind}&offset=${Math.max(0, Math.floor((ready.total - 1) / 10) * 10)}${sortQuery}${categoryQuery}`);
+      navigate(`/evolution?kind=${kind}&offset=${Math.max(0, Math.floor((ready.total - 1) / 10) * 10)}${sortQuery}`);
     }
-  }, [ready, query.loading, query.error, offset, kind, sortQuery, categoryQuery]);
+  }, [ready, query.loading, query.error, offset, kind, sortQuery]);
   const selected = selection?.route === route.search && ready?.items.find(item => item.id === selection.item.id && item.kind === selection.item.kind);
   const refreshList = () => { closeContent(); query.refresh(); };
   const body = useRef<HTMLDivElement>(null);
@@ -89,15 +87,6 @@ export default function EvolutionPage({ route }: { route: URL }) {
     <section className="evolution-library" aria-label="记忆与技能条目" hidden={!!selected}>
       <div className="evolution-list-toolbar">
         <nav className="filter-tabs" aria-label="自进化记录类型">{[['memory', '记忆'], ['skill', 'Skills']].map(([value, label]) => <a key={value} href={`#/evolution?kind=${value}${sortQuery}`} aria-current={kind === value ? 'page' : undefined} aria-controls="evolution-list-body">{label}</a>)}</nav>
-        {kind === 'memory' && !!summary?.memory.categories?.length && <label className="evolution-category" htmlFor="evolution-memory-category">
-          分类 <select id="evolution-memory-category" value={category} onChange={event => {
-            const next = event.target.value;
-            navigate(`/evolution?kind=memory${sortQuery}${next ? `&category=${encodeURIComponent(next)}` : ''}`);
-          }}>
-            <option value="">全部分类</option>
-            {summary.memory.categories.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select>
-        </label>}
         <EvolutionListActions cache={summary?.cache} sessionsRead={summary?.usageCoverage?.sessionsRead} loading={query.loading} onRefresh={refreshList} />
       </div>
       <div ref={body} id="evolution-list-body" className="evolution-list-body" aria-busy={query.loading} style={!ready && query.loading ? {minHeight: bodyHeight.current} : undefined}>
@@ -107,7 +96,7 @@ export default function EvolutionPage({ route }: { route: URL }) {
           : <>
             {kind === 'skill' && ready.skills.inventoryComplete === false && <p className="evolution-list-notice" role="status">技能盘点不完整：{ready.skills.inventoryIssues?.join('；') || '部分资源不可读'}</p>}
             {!ready.items.length ? <EmptyState title={offset ? '这一页已没有记录' : '暂无自进化记录'} action={offset ? <Button variant="secondary" onClick={() => changePage(0)}>返回第一页</Button> : undefined} />
-              : <EvolutionEntryList sort={sort} direction={direction} onSort={next => navigate(`/evolution?kind=${kind}&sort=${next}&direction=${next === sort && direction === 'desc' ? 'asc' : 'desc'}${categoryQuery}`)} items={ready.items} onView={(item, button) => { opener.current = button; setSelection({item, route: route.search}); }} />}
+              : <EvolutionEntryList sort={sort} direction={direction} onSort={next => navigate(`/evolution?kind=${kind}&sort=${next}&direction=${next === sort && direction === 'desc' ? 'asc' : 'desc'}`)} items={ready.items} onView={(item, button) => { opener.current = button; setSelection({item, route: route.search}); }} />}
             <Pagination pageSize={10} offset={offset} total={ready.total} nextOffset={ready.nextOffset} onPage={changePage} loading={query.loading} />
           </>}
       </div>

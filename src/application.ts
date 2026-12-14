@@ -136,7 +136,7 @@ const routerSchema = {
         type: "object", required: ["entry", "text"], additionalProperties: false,
         properties: {
           entry: { type: "string", description: "Shared memory entry filename, such as team-terminology.md." },
-          text: { type: "string", description: "Markdown for a new entry (# title, then > lookup description), or replacement text for an existing entry." },
+          text: { type: "string", description: "Markdown for a new entry: # title, then > independent one- or two-sentence lookup description (not copied or truncated from the body), then Summary:, **Why:**, **How to apply:** and optional **Clues:**. For corrections, provide replacement text preserving this structure." },
           replace: { type: "string", description: "For corrections only, exact original text copied from the existing entry." }
         }
       }

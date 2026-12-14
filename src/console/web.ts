@@ -129,9 +129,10 @@ export async function openLegacyConsole(directory: URL, { token, api, appearance
 
 
 const indexLinks = (text: string) => text.split(/\r?\n/).flatMap(line => {
-  const match = /^- \[((?:\\.|[^\]\\])+)\]\(<([^<>]+)>\)/.exec(line);
+  const match = /^- \[((?:\\.|[^\]\\])+)\]\(<([^<>]+)>\)(?:\s+[—–-]\s+(.+))?\s*$/.exec(line);
   if (!match) return [];
-  try { return [{ label: match[1]!.replace(/\\([\\\[\]])/g, "$1"), path: decodeURIComponent(match[2]!) }]; }
+  const unescape = (value: string) => value.replace(/\\([\\\[\]])/g, "$1");
+  try { return [{ label: unescape(match[1]!), path: decodeURIComponent(match[2]!), description: match[3] && unescape(match[3].trim()) }]; }
   catch { return []; }
 });
 
@@ -155,12 +156,12 @@ export async function inventory(memoryIndex: string, skillsDir: string) {
     // Do not use a Markdown link to follow a symlink out of the indexed library.
     return actual === expected ? read(actual) : undefined;
   };
-  const row = (kind: "memory" | "skill", key: string, fallback: string, content: NonNullable<Awaited<ReturnType<typeof read>>>, categories: string[] = []) => {
+  const row = (kind: "memory" | "skill", key: string, fallback: string, content: NonNullable<Awaited<ReturnType<typeof read>>>, categories: string[] = [], index?: {label: string; description?: string}) => {
     const {text, updatedAt} = content;
     const lines = text.split(/\r?\n/);
     return { text, data: {
-      id: revisionOf(JSON.stringify([kind, key])), kind, name: lines.find(s => s.startsWith("# "))?.slice(2) ?? fallback,
-      summary: lines.find(s => s.startsWith("> "))?.slice(2), scope: "bot", status: "applied", revision: revisionOf(text), updatedAt,
+      id: revisionOf(JSON.stringify([kind, key])), kind, name: index?.label ?? lines.find(s => s.startsWith("# "))?.slice(2) ?? fallback,
+      summary: index ? index.description : lines.find(s => s.startsWith("> "))?.slice(2), scope: "bot", status: "applied", revision: revisionOf(text), updatedAt,
       categories, ...(kind === "skill" && { origin: "installed" })
     } };
   };
@@ -180,7 +181,7 @@ export async function inventory(memoryIndex: string, skillsDir: string) {
     });
     const key = basename(entry.file, ".md");
     if (!children.length) {
-      flat.set(entry.file, row("memory", key, entry.label, entry.content));
+      flat.set(entry.file, row("memory", key, entry.label, entry.content, [], entry));
       continue;
     }
     const id = revisionOf(relativeMemory(entry.file));
@@ -191,7 +192,7 @@ export async function inventory(memoryIndex: string, skillsDir: string) {
       if (current) {
         if (!current.data.categories.includes(id)) current.data.categories.push(id);
       } else if (child.content) {
-        flat.set(child.file, row("memory", relativeMemory(child.file), child.label, child.content, [id]));
+        flat.set(child.file, row("memory", relativeMemory(child.file), child.label, child.content, [id], child));
       }
     }
   }
