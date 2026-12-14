@@ -39,7 +39,7 @@ test("an empty or missing Secret disables the optional connector, not Control", 
   assert.equal(JSON.stringify(warning.mock.calls[0]?.arguments).includes(dir), false);
 });
 
-test("ordinary Control and Work get the fixed read-only GitHub connector", async t => {
+test("ordinary Control, Work and Review get the fixed read-only GitHub connector", async t => {
   const dir = await mkdtemp(join(tmpdir(), "cc-bot-github-read-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const credentialFile = join(dir, "credential");
@@ -55,7 +55,7 @@ test("ordinary Control and Work get the fixed read-only GitHub connector", async
       assert.equal(options.env?.CC_BOT_GITHUB_READ_TOKEN_FILE, undefined);
       assert.equal(options.env?.APP_SETTING, "preserved");
       const visible = options.allowedTools?.filter(name => name.startsWith("mcp__github-read__"));
-      if ((role !== "control" && role !== "work") || relayOnly) {
+      if (role === "router" || relayOnly) {
         assert.equal(options.mcpServers, undefined);
         assert.deepEqual(visible, []);
         continue;
@@ -72,7 +72,7 @@ test("ordinary Control and Work get the fixed read-only GitHub connector", async
   assert.equal(env.CC_BOT_GITHUB_READ_TOKEN_FILE, credentialFile);
 });
 
-for (const role of ["control", "work"] as const) test(role + " native SDK calls the authenticated MCP read without exposing the connector token",
+for (const role of ["control", "work", "review"] as const) test(role + " native SDK calls the authenticated MCP read without exposing the connector token",
   { timeout: 45000 }, async t => {
     const marker = "fixture GitHub record";
     const toolName = role === "work" ? "get_file_contents" : "issue_read";

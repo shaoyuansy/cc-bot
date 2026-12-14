@@ -92,7 +92,7 @@ export function buildSessionOptions({
     throw new TypeError("workspace and dataDir must be absolute paths");
   }
   const { CC_BOT_GITHUB_READ_TOKEN_FILE: githubReadTokenFile, ...sessionEnv } = env;
-  const githubCredential = (role === "control" || role === "work") && !relayOnly
+  const githubCredential = role !== "router" && !relayOnly
     ? loadGitHubReadCredential(githubReadTokenFile) : undefined;
   const profile = roles[role];
   const secretReadRules = githubReadTokenFile && isAbsolute(githubReadTokenFile)
