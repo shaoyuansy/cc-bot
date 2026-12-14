@@ -102,6 +102,70 @@ export async function nativeReplyText(dataDir: string, sessionId: string, callId
   } finally { await file.close(); }
 }
 
+/** Use the original delivery envelope when the short console event history has rotated. */
+export async function historicalFinalReply(dataDir: string, sessionId: string, operation: string,
+  source: { channel: string; conversationId: string; messageId: string }, recordedAt: number): Promise<{text: string; at: number} | undefined> {
+  if (!uuid.test(sessionId) || !Number.isFinite(recordedAt)) return;
+  const path = await transcript(dataDir, sessionId);
+  if (!path) return;
+  const file = await open(path, "r");
+  try {
+    const { size } = await file.stat();
+    const read = async (where: number, length: number) => {
+      const buffer = Buffer.alloc(Math.min(length, size - where));
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, where);
+      const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
+      return lines.slice(where === 0 ? 0 : 1, -1);
+    };
+    const parsed = (line: string): NativeRow | undefined => { try { return JSON.parse(line) as NativeRow; } catch { return; } };
+    let lo = 0, hi = size;
+    while (hi - lo > 1024 * 1024) {
+      const mid = Math.floor((hi + lo) / 2);
+      const point = (await read(mid, 256 * 1024)).map(parsed).find(row => row?.timestamp && Number.isFinite(Date.parse(row.timestamp)));
+      if (!point?.timestamp) return; // An unreadable bounded window is not proof.
+      if (Date.parse(point.timestamp) < recordedAt) lo = mid; else hi = mid;
+    }
+    const start = Math.max(0, lo - 512 * 1024);
+    const lines = await read(start, Math.min(size - start, hi - start + 1024 * 1024));
+    let matchingTurn = false;
+    const matches = new Map<string, { text: string; at: number }>();
+    for (const line of lines) {
+      const row = parsed(line);
+      if (!row || row.sessionId !== sessionId || row.isSidechain || !row.timestamp) continue;
+      const at = Date.parse(row.timestamp);
+      if (!(at >= recordedAt - 120_000 && at <= recordedAt)) continue;
+      const blocks = row.message?.content;
+      if (row.type === "user" && typeof blocks === "string") {
+        matchingTurn = false;
+        if (!blocks.startsWith("<turn>\n<role>router</role>\n<objective>The attached work passed temporary review")) continue;
+        let bound = false, recorded = false;
+        for (const field of blocks.matchAll(/<reference>([^<]*)<\/reference>/g)) {
+          const value = entity(field[1]!);
+          const binding = "Original delivery binding (reply to this message): ";
+          const attempt = "Recorded final delivery operation: ";
+          try {
+            if (value.startsWith(binding)) {
+              const v = JSON.parse(value.slice(binding.length));
+              bound ||= v?.channel === source.channel && v?.conversationId === source.conversationId && v?.messageId === source.messageId;
+            } else if (value.startsWith(attempt)) {
+              const v = JSON.parse(value.slice(attempt.length));
+              recorded ||= v?.id === operation && v?.state === "not-started";
+            }
+          } catch {}
+        }
+        matchingTurn = bound && recorded;
+      } else if (matchingTurn && row.type === "assistant" && Array.isArray(blocks) && at >= recordedAt - 15_000) {
+        for (const block of blocks) {
+          if (block?.type !== "tool_use" || block.name !== "StructuredOutput" || !block.id) continue;
+          const input = block.input as { action?: string; text?: string } | undefined;
+          if (input?.action === "reply" && typeof input.text === "string" && input.text.trim()) matches.set(block.id, { text: input.text, at });
+        }
+      }
+    }
+    return matches.size === 1 ? [...matches.values()][0] : undefined;
+  } finally { await file.close(); }
+}
+
 function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls: Map<string, {name: string; protected: boolean}>, secrets: readonly string[], resolveOrigin?: (value: RouterOrigin) => string): Detail[] {
   const createdAt = row.timestamp;
   const originLabel = (value?: RouterOrigin) => role === "router" && resolveOrigin

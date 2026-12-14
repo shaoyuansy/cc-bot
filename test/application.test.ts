@@ -743,3 +743,26 @@ test("the Bot reconciles a historical final quote without sending or reopening W
   assert.equal(ledger.task(taskId)?.phase, "delivered");
   assert.equal(ledger.events(taskId).filter(x => x.kind === "delivered").length, 1);
 });
+
+test("batch recovery accepts valid positions and reasks a blank reply without rerunning the batch", async t => {
+  let batches = 0, repairs = 0;
+  const f = await fixture(t, async (_options, turn) => {
+    const batch = readBatch(turn);
+    if (batch) {
+      batches++;
+      return result("router", "", { action: "reply", decisions: batch.map(({ position }) => ({
+        position, decision: { action: "reply", ...(position === 2 ? { text: "Second answer" } : {}) }
+      })) });
+    }
+    assert.match(turn.objective, /previous decision chose reply/);
+    repairs++;
+    return result("router", "", { action: "reply", text: "First answer" });
+  });
+  f.channels.receive(message("first", "First request"));
+  f.channels.receive(message("second", "Second request"));
+  await f.app.poll(10);
+  assert.equal(batches, 1);
+  assert.equal(repairs, 1);
+  assert.deepEqual(f.sent.map(v => [v.replyTo, v.text]), [["first","First answer"],["second","Second answer"]]);
+  assert.equal(f.channels.store.pendingCount(), 0);
+});

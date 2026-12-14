@@ -13,7 +13,7 @@ import { windowCategories } from "./console/context-window.ts";
 import { createSdkFailureDiagnostics } from "./console/failures.ts";
 import type { ConsoleEvent, ConsoleSnapshot } from "./console/index.ts";
 import type { ConsoleHistory } from "./console/history.ts";
-import { nativeReplyText } from "./console/web-sessions.ts";
+import { historicalFinalReply, nativeReplyText } from "./console/web-sessions.ts";
 import type { PeerPublisherProgress, RoleRunOptions, RoleResult } from "./role-runner.ts";
 import { workPermissionEvidence, type Role } from "./runtime.ts";
 import type { RouterMemoryChange } from "./knowledge/index.ts";
@@ -152,6 +152,9 @@ const routerSchema = {
     }
   }
 };
+
+const routerSingleSchema = { ...routerSchema, properties: { ...routerSchema.properties, action: decisionSchema.properties.action } };
+const routerBatchSchema = { ...routerSchema, required: ["action", "decisions"], properties: { ...routerSchema.properties, action: { enum: ["batch"] } } };
 
 const reviewDispositionSchema = {
   ...routerSchema,
@@ -704,20 +707,24 @@ export class CCApplication {
         task?.phase !== "completed" || task.review?.accepted !== true || task.work?.eventId !== receipt.workEventId ||
         !inConversation(pending, receipt.source) || pending.originalReplyTo !== receipt.source.messageId) return;
     const send = this.#recordedEvent("send:" + receipt.id);
-    const sentAt = send?.taskId === task.id ? Date.parse(send.at) : NaN;
-    if (!send || !Number.isFinite(sentAt)) return;
+    let sentAt = send?.taskId === task.id ? Date.parse(send.at) : NaN;
     let expected = pending.sentText;
     if (!expected) {
-      if (this.#legacyDeliveryChecks.has(receipt.id) || !send.traceId || !task.sessions.router) return;
-      // Old receipts dropped the sent body. Recover only the SDK call tied to this exact outbound event.
+      if (this.#legacyDeliveryChecks.has(receipt.id) || !task.sessions.router) return;
       this.#legacyDeliveryChecks.add(receipt.id);
-      const events = this.#options.eventHistory?.page(send.id, send.traceId).events ?? [];
-      const call = events.find(e => e.role === "router" && e.kind === "tool.call" && e.label === "StructuredOutput");
-      if (!call?.callId || !(sentAt - Date.parse(call.at) >= 0 && sentAt - Date.parse(call.at) <= 2000) ||
-          !events.some(e => e.role === "router" && e.kind === "tool.result" && e.callId === call.callId && e.state === "completed")) return;
-      expected = await nativeReplyText(this.#options.dataDir, task.sessions.router, call.callId, Date.parse(call.at)).catch(() => undefined);
+      if (send?.traceId && Number.isFinite(sentAt)) {
+        const events = this.#options.eventHistory?.page(send.id, send.traceId).events ?? [];
+        const call = events.find(e => e.role === "router" && e.kind === "tool.call" && e.label === "StructuredOutput");
+        if (call?.callId && sentAt - Date.parse(call.at) >= 0 && sentAt - Date.parse(call.at) <= 2000 &&
+            events.some(e => e.role === "router" && e.kind === "tool.result" && e.callId === call.callId && e.state === "completed"))
+          expected = await nativeReplyText(this.#options.dataDir, task.sessions.router, call.callId, Date.parse(call.at)).catch(() => undefined);
+      }
+      if (!expected) {
+        const historical = await historicalFinalReply(this.#options.dataDir, task.sessions.router, receipt.id, receipt.source, Date.parse(receipt.at)).catch(() => undefined);
+        if (historical) { expected = historical.text; sentAt = historical.at; }
+      }
     }
-    return expected ? this.channels.store.confirmObservedReply(receipt.id, expected, sentAt) : undefined;
+    return expected && Number.isFinite(sentAt) ? this.channels.store.confirmObservedReply(receipt.id, expected, sentAt) : undefined;
   }
 
   async reconcileDeliveries(onFollowUp?: () => void) {
@@ -868,10 +875,12 @@ export class CCApplication {
       evidence: [...new Set(context.flatMap(({ turn }) => turn.evidence ?? []))],
       attachments: context.flatMap(({ turn }, index) => (turn.attachments ?? []).map(attachment => "Position " + (index + 1) + ": " + attachment)),
       history: context.flatMap(({ turn }, index) => (turn.history ?? []).map(record => "Position " + (index + 1) + ": " + record))
-    }, undefined, { traceId: traceOf(first) }, first.admittedAt, batch.slice(1));
+    }, undefined, { traceId: traceOf(first), batchDecision: true }, first.admittedAt, batch.slice(1));
     const planned = new Map<number, Decision>();
-    if (response?.action === "batch" && Array.isArray(response.decisions)) {
-      for (const { position, decision } of response.decisions) if (batch[position - 1] && decision && !planned.has(position)) {
+    const decisions = (response as RouterBatch | undefined)?.decisions;
+    // Some backends historically mislabeled a valid per-position payload with the ordinary reply action.
+    if (Array.isArray(decisions)) {
+      for (const { position, decision } of decisions) if (Number.isInteger(position) && batch[position - 1] && decision && !planned.has(position)) {
         planned.set(position, decision);
       }
     }
@@ -882,7 +891,16 @@ export class CCApplication {
     context = this.#routeContext(entry), workBatch?: Map<string, QueuedBatchWork>) {
     const { candidates, exact, quote, turn } = context;
     const traceId = traceOf(entry);
-    const decision = planned ?? await this.#askRouter<Decision>(turn, undefined, { traceId }, entry.admittedAt);
+    let decision = planned ?? await this.#askRouter<Decision>(turn, undefined, { traceId }, entry.admittedAt);
+    if (decision?.action === "reply" && !decision.text?.trim()) {
+      decision = await this.#askRouter<Decision>({ ...turn, objective: "Decide what to do with this one original message. The previous decision chose reply but provided no text. For a reply include actual text; if work is needed select Work or Control; choose ignore only if no action is needed. Do not return batch decisions." },
+        undefined, { traceId });
+      if (decision?.action === "reply" && !decision.text?.trim()) {
+        this.channels.store.recordFailure([entry.sequence], "failed");
+        this.#event("router.output.incomplete", "Router did not provide text for the selected reply", "router", undefined, undefined, { traceId, state: "failed" });
+        return false;
+      }
+    }
     const target = planned?.taskId && started?.has(planned.taskId) ? this.ledger.task(planned.taskId) : undefined;
     if (target && !candidates.some(task => task.id === target.id)) candidates.unshift(target);
     if (decision.action === "control") {
@@ -1301,7 +1319,7 @@ export class CCApplication {
   }
 
   #askRouter<T extends Decision | RouterBatch = Decision>(turn: Turn, handoff?: PeerHandoff,
-    scope?: TraceScope & { relay?: ResidentRelay; reviewDisposition?: boolean }, admittedAt?: number, batchMembers: readonly InboxEntry[] = []): Promise<T> {
+    scope?: TraceScope & { relay?: ResidentRelay; reviewDisposition?: boolean; batchDecision?: boolean }, admittedAt?: number, batchMembers: readonly InboxEntry[] = []): Promise<T> {
     const next = this.#routerTurn.then(async () => {
       const startedAt = Date.now();
       const queueLabel = batchMembers.length ? "Router dequeued shared batch message" : "Router dequeued message";
@@ -1315,7 +1333,7 @@ export class CCApplication {
       try {
         const result = await this.#role("router", turn, {
           traceId: scope?.traceId, resume: this.#routerId,
-          schema: scope?.reviewDisposition ? reviewDispositionSchema : routerSchema, guidance: dispatchGuide, handoff
+          schema: scope?.reviewDisposition ? reviewDispositionSchema : scope?.batchDecision ? routerBatchSchema : routerSingleSchema, guidance: dispatchGuide, handoff
         });
         const changes = (result.output as RouterMemory | undefined)?.memoryChanges;
         if (Array.isArray(changes) && changes.length) {
