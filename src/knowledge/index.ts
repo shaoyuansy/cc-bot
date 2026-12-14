@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { link, mkdir, open, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, join, relative, resolve } from "node:path";
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
@@ -25,6 +25,7 @@ export interface Knowledge {
   operatorPrinciples: ReturnType<typeof openOperatorPrinciples>;
   readPrinciples(): Promise<readonly RolePrinciple[]>;
   readContactsIndex(): Promise<string>;
+  observeContactSenders(senders: readonly { channel: string; id: string; name: string }[]): Promise<void>;
   refreshIndexes(): Promise<void>;
   stageRouterMemory(changes: readonly RouterMemoryChange[]): Promise<void>;
   session(role: Role): SessionKnowledge;
@@ -78,7 +79,12 @@ async function refreshIndex(directory: string, entryFolder: string, title: strin
     const target = markdownPath(entryFolder + "/" + name);
     lines.push("- [" + escapeLabel(label) + "](<" + target + ">)" + (summary ? " — " + escapeLabel(summary) : ""));
   }
-  await replaceFile(join(directory, "index.md"), lines.join("\n") + "\n");
+  const target = join(directory, "index.md"), index = lines.join("\n") + "\n";
+  const previous = await readFile(target, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  if (previous !== index) await replaceFile(target, index);
 }
 
 function indexUpdates(directory: string, entryFolder: string, title: string) {
@@ -201,6 +207,35 @@ export async function openKnowledge(dataDir: string): Promise<Knowledge> {
     await savePendingMemory();
   }
 
+  async function observeContactSenders(senders: readonly { channel: string; id: string; name: string }[]) {
+    if (!senders.length) return;
+    const files = await readdir(contactsEntriesDir, { withFileTypes: true });
+    const known = new Set(files.filter(file => file.isFile() && file.name.endsWith(".md")).map(file => file.name));
+    // Preserve existing curated records. A display-name match is not an identity link.
+    const curatedNames = new Set(await Promise.all([...known].filter(name => !/^observed-[a-f0-9]{64}\.md$/.test(name))
+      .map(async name => (await entryHeader(join(contactsEntriesDir, name))).title.normalize("NFKC").trim())));
+    let changed = false;
+    for (const { channel, id, name } of senders) {
+      const label = name.normalize("NFKC").trim().replace(/[<>]/g, "");
+      if (!label || label.length > 100 || !id.trim() || !/^[a-z0-9_-]{1,40}$/i.test(channel) ||
+          /[\p{Cc}\p{Cf}]/u.test(label) || curatedNames.has(label)) continue;
+      const key = createHash("sha256").update(JSON.stringify([channel, id])).digest("hex");
+      const file = "observed-" + key + ".md";
+      if (known.has(file)) continue;
+      const identity = JSON.stringify({ channel, senderId: id });
+      const profile = "# " + escapeLabel(label) + "\n\n> Observed sender on " + channel +
+        "; responsibilities and preferences are not yet recorded.\n\nChannel identity (provider metadata):\n\n    " + identity + "\n";
+      try {
+        await replaceFile(join(contactsEntriesDir, file), profile, true);
+        changed = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      known.add(file);
+    }
+    if (changed) await refreshContacts();
+  }
+
   async function readContactsIndex() {
     const index = await readFile(contactsIndexPath, "utf8").catch(() => "");
     return index.split(/\r?\n/).filter(line => line.startsWith("- [")).join("\n");
@@ -209,7 +244,7 @@ export async function openKnowledge(dataDir: string): Promise<Knowledge> {
   await refreshIndexes();
   return {
     memoryDir, memoryEntriesDir, memoryIndexPath, contactsDir, contactsEntriesDir, contactsIndexPath,
-    skillsDir, refreshIndexes, stageRouterMemory, readContactsIndex, readPrinciples: () => readPrinciples(principlesPath),
+    skillsDir, refreshIndexes, stageRouterMemory, readContactsIndex, observeContactSenders, readPrinciples: () => readPrinciples(principlesPath),
     operatorPrinciples: openOperatorPrinciples(dataDir),
     session(role) {
       const router = role === "router";

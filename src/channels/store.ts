@@ -167,6 +167,16 @@ export class ChannelStore {
   }
 
 
+  // Read sender metadata only, without replaying or moving the inbox cursor.
+  observedContactSenders(after: number, limit = 200): { sequence: number; channel: string; id: string; name: string }[] {
+    return this.#db.prepare(`SELECT sequence, channel, json_extract(body, '$.senderId') id, json_extract(body, '$.senderName') name
+      FROM channel_inbox WHERE sequence > ? AND kind = 'message' AND channel <> 'web'
+        AND coalesce(json_extract(body, '$.own'), 0) = 0 AND coalesce(json_extract(body, '$.fromChannelAccount'), 0) = 0
+        AND json_type(body, '$.senderId') = 'text' AND json_type(body, '$.senderName') = 'text'
+      ORDER BY sequence LIMIT ?`).all(after, limit) as
+      { sequence: number; channel: string; id: string; name: string }[];
+  }
+
   conversationSummaries() {
     const rows = this.#db.prepare(`SELECT channel, conversation_id, max(received_at) updated_at
       FROM channel_inbox GROUP BY channel, conversation_id ORDER BY updated_at DESC`).all() as

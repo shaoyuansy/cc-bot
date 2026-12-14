@@ -212,7 +212,7 @@ const reviewSchema = {
 
 const approvalEvidenceGuide = "Separate verified tool permission denials, pending approval requests, and blockers mentioned only in a Work report. A denial is not a pending request. Review acceptance of a partial report is not proof of its unverified claims. If no actual actionable approval link or request ID exists, never ask the requester to look for an approval screen or record. Report the specific blocked scope and any verified findings separately. Continue safe independent read-only checks within the task's authorization; do not repeat a denied action or use another tool to perform that same action. If someone reports that access changed and asks you to check again, compare the current Bot runtime facts with what they changed. A past denial cannot prove present access; verify a distinct, harmless operation relevant to the task with an already authorized native read when available. Continue the same task with independent unblocked steps. If the requested scope still cannot be tested, state exactly which scope is unverified; do not claim it is either fixed or permanently blocked.";
 
-const blockedReplyGuide = "Write the blockedSummary for the person who will receive it, not as an internal execution report. Put the blocker first, then the exact help needed and, if useful, what the Bot will do next. Use no more than three short sentences in the requester's language. Do not paste Work or Control notes, commands, flags, installation paths, negative checks, or a chronology unless the recipient needs that exact detail to unblock the next step. When the missing step requires a named account owner or authorized operator, ask for that person and the operation; do not ask the requester to substitute their own identity, relay credentials, or repeat the Bot's investigation.";
+const blockedReplyGuide = "Write the blockedSummary for the person who will receive it, not as an internal execution report. Put the blocker first, then the exact help needed and, if useful, what the Bot will do next. Use no more than three short sentences in the requester's language. Use everyday words: say who needs to do what or what the recipient can provide so the Bot can continue, not internal labels such as 外部协助、协助请求、本轮收尾. If a recipient-provided detail is all that is missing, ask for that exact detail and say what it enables. Do not invent an ask when nobody can usefully act. Do not paste Work or Control notes, commands, flags, installation paths, negative checks, or a chronology unless the recipient needs that exact detail to unblock the next step. When the missing step requires a named account owner or authorized operator, ask for that person and the operation; do not ask the requester to substitute their own identity, relay credentials, or repeat the Bot's investigation.";
 
 function formatBlockedReply(decision: Decision | undefined): string | undefined {
   const oneLine = (value: unknown) => typeof value === "string" ? value.replace(/\s+/gu, " ").trim() : "";
@@ -1089,7 +1089,7 @@ export class CCApplication {
         undefined, undefined, [], notice, undefined, facts);
     } else {
       const when = this.#assistanceDeadlineLabel(notice.plan.checkAt);
-      const baseline = "协助截止时间（" + when + "）已到，现有记录没有核实到能继续处理的协助信息。本轮任务结案，问题本身尚未解决。";
+      const baseline = "约好的时间（" + when + "）到了，我还没看到能继续处理的信息。之后拿到所需信息，可以发给我，我再接着处理。";
       await this.#reportAssistanceBlocker(current, observed.length && formatBlockedReply(decision) || baseline,
         notice.id, notice.id, "外部协助到期，未确认收到所需信息。", request?.ownerRef, notice);
     }
@@ -1773,8 +1773,9 @@ export class CCApplication {
     const target = await this.#resolveAssistanceRecipient(task, source, request);
     if (!target) {
       await this.#reportAssistanceBlocker(task,
-        request.recipientName ? "我查了任务关联会话和可用的联系人入口，还没确认到这位对象的可发送渠道，协助请求没有发出。本轮先收尾。"
-          : "这项任务卡在外部协助：未能从任务关联会话核实该联系人，协助请求没有发出。本轮先收尾，问题本身还未解决。",
+        request.recipientName
+          ? "我还没确认怎么联系这位负责人。麻烦引用一条对方在相关会话里发过的消息，我核对后就能继续跟进。"
+          : "我还没确认该找谁处理这件事。麻烦告诉我负责人是谁，或引用一条对方在相关会话里发过的消息，我核对后就能继续跟进。",
         operation, traceId);
       return;
     }
@@ -1793,7 +1794,7 @@ export class CCApplication {
     this.#event("channel.send", "Channel assistance send requested", "router", task.id, undefined,
       { id: "send:" + operation, traceId });
     const receipt = await this.channels.send({ id: operation, channel, conversationId,
-      text: text.trim() + "\n\n预计协助截止：" + this.#assistanceDeadlineLabel(deadline) + "。",
+      text: text.trim() + "\n\n麻烦在 " + this.#assistanceDeadlineLabel(deadline) + " 前回复。",
       replyTo: replyTo && task.sources.some(scope => scope.channel === channel && scope.conversationId === conversationId) &&
         this.channels.store.message(channel, conversationId, replyTo, true) ? replyTo : undefined,
       mentions: [recipientId] });

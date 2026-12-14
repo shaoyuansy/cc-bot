@@ -101,7 +101,8 @@ test("named lookup never guesses between two actors with the same linked display
   f.channels.receive(incoming("request","Please ask Named Contact"));
   await f.app.poll();
   assert.equal(f.sends.length,1);
-  assert.match(f.sends[0]!.text,/协助请求没有发出/u);
+  assert.match(f.sends[0]!.text,/麻烦引用一条对方在相关会话里发过的消息.*核对后就能继续跟进/u);
+  assert.doesNotMatch(f.sends[0]!.text,/外部协助|协助请求|本轮先收尾/u);
   assert.equal(f.sends[0]!.replyTo,"request");
   assert.equal(f.ledger.tasks()[0]?.followUp,undefined);
 });

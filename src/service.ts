@@ -79,6 +79,9 @@ export async function startService(options: ServiceOptions) {
   let routerWake: NodeJS.Immediate | undefined;
   let patrolWake: NodeJS.Immediate | undefined;
   let nextIndexRefresh = 0;
+  let contactSequence = 0;
+  let nextContactScan = 0;
+  let contactScan: Promise<void> | undefined;
   let nextPatrol = 0;
   let nextProbe = 0;
   let lastProblem: string | undefined;
@@ -97,6 +100,17 @@ export async function startService(options: ServiceOptions) {
     if (stop.signal.aborted) return;
     if (!inboxOnly) {
       const now = Date.now();
+      if (!contactScan && now >= nextContactScan) {
+        contactScan = (async () => {
+          const senders = inbox.observedContactSenders(contactSequence);
+          await knowledge.observeContactSenders(senders);
+          contactSequence = senders.at(-1)?.sequence ?? contactSequence;
+          nextContactScan = Date.now() + (senders.length === 200 ? 0 : 10_000);
+        })().catch(() => {
+          nextContactScan = Date.now() + 60_000;
+          if (!stop.signal.aborted) console.error("Contact roster update failed");
+        }).finally(() => { contactScan = undefined; });
+      }
       if (now >= nextAssistanceLedgerCheck) {
         nextAssistanceLedgerCheck = now + 60000;
         try { if (ledger.auditAssistance(new Date(now).toISOString())) wakePatrol(); }
@@ -186,7 +200,7 @@ export async function startService(options: ServiceOptions) {
       if (routerWake) clearImmediate(routerWake);
       if (patrolWake) clearImmediate(patrolWake);
       await Promise.all([active, activeReplies, activeDeliveries, activeAssistance, activeCorrections,
-        app.waitForPatrol()]);
+        contactScan, app.waitForPatrol()]);
       await app.waitForWork();
       await app.close();
       await web?.close();
