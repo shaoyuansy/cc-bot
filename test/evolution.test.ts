@@ -133,7 +133,8 @@ test("current Router turn contains the verified display identity without reveali
   const knowledge = await openKnowledge(dataDir);
   assert.deepEqual(contactFactsForTurn(await knowledge.readContactsIndex(),"现在回答我，翠丝是谁"),[]);
   await knowledge.observeContactSenders([{channel:"dingtalk",id:"PRIVATE_WONT_LEAK",name:"翠丝"},
-    {channel:"dingtalk",id:"OTHER_PRIVATE_ACTOR",name:"Triss"}]);
+    {channel:"dingtalk",id:"OTHER_PRIVATE_ACTOR",name:"Triss"},
+    {channel:"dingtalk",id:"DOTTED_PRIVATE_ACTOR",name:"Triss.Q"}]);
   const index = await knowledge.readContactsIndex();
   const facts = contactFactsForTurn(index,"现在回答我，翠丝是谁");
   assert.equal(facts.length,1);
@@ -142,4 +143,6 @@ test("current Router turn contains the verified display identity without reveali
   assert.doesNotMatch(prompt, /PRIVATE_WONT_LEAK|OTHER_PRIVATE_ACTOR/);
   assert.deepEqual(contactFactsForTurn(index,"trissville is not a known name"),[]);
   assert.equal(contactFactsForTurn(index,"Who is Triss?").length,1);
+  assert.ok(contactFactsForTurn(index,"Who is Triss.Q?").some(fact => fact.includes("Triss.Q")));
+  assert.ok(!contactFactsForTurn(index,"Who is TrissXQ?").some(fact => fact.includes("Triss.Q")));
 });

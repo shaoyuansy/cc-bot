@@ -45,7 +45,7 @@ export function contactFactsForTurn(index: string, message: string): string[] {
     const name = label.normalize("NFKC").trim().toLowerCase();
     if (name.length < 2 || !query.includes(name)) continue;
     if (/^[a-z0-9_. -]+$/.test(name)) {
-      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\const escapeLabel = ");
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, part => "\\" + part);
       if (!new RegExp("(^|[^a-z0-9_])" + escaped + "($|[^a-z0-9_])").test(query)) continue;
     }
     const record = matches.get(name) ?? { label, observedChannels: new Set<string>(), entries: 0 };
