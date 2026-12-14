@@ -334,7 +334,10 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
   const [pendingIngress, setPendingIngress] = useState(() => new Set<string>());
   const selected = conversations.data?.items.find(item => item.id === id);
   const query = useChannelMessages(id);
-  const items = (conversations.data?.items || []).filter(item => (!channel || channel === item.channelId) && `${item.name} ${item.channelId}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
+  const subscriptions = (conversations.data?.items ?? []).filter(item => item.channelId === 'dingtalk' && item.subscriptionState);
+  const sharedDingTalk = subscriptions.length ? channels.data?.items.find(item => item.channelId === 'dingtalk' && item.type === 'dingtalk-dws' && !item.conversationType) : undefined;
+  const subscribedIds = new Set(sharedDingTalk ? subscriptions.map(item => item.id) : []);
+  const items = (conversations.data?.items || []).filter(item => !subscribedIds.has(item.id) && (!channel || channel === item.channelId) && `${item.name} ${item.channelId}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
   if (id) return <ConversationFrame channel label={`${selected?.name || '渠道会话'} · ${conversationType(selected?.type)}`}>
     {query.error && <Notice error={query.error} onRetry={query.refresh} stale={!!query.data} />}
     {query.loading && !query.data ? <Loading /> : !query.data && query.error ? null : <ConversationMessages endpoint={endpoint} accessError={query.error} accessUpdatedAt={query.updatedAt} onRefresh={query.refresh} key={id} older={query.older} messages={query.data?.items || []} userLabel="渠道成员" empty={<EmptyState title="暂无消息" />} />}
@@ -350,6 +353,17 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
     {channels.error && <Notice error={channels.error} onRetry={channels.refresh} stale={!!channels.data} />}
     {!channels.data && channels.loading ? <Loading /> : !channels.data && channels.error ? null : null}
     <div className="channel-cards">{channels.data?.items.map(item => {
+      if (item === sharedDingTalk) return subscriptions.map(room =>
+        <a key={room.id} href={`#/channels/${encodeURIComponent(room.id)}`} className="channel-card" data-channel-subscription="dingtalk">
+          <span className="channel-card-select">
+            <span className="channel-card-heading">
+              <span className="channel-symbol dingtalk" aria-hidden="true">{room.type === 'chat-room' ? <RiGroupLine size={21} /> : <RiChat3Line size={21} />}</span>
+              <span className="channel-card-identity"><strong>{room.name || '未命名会话'}</strong><span>钉钉 · {conversationType(room.type)}</span></span>
+              <Badge tone={room.subscriptionState === 'ready' ? 'success' : room.subscriptionState === 'paused' ? 'warning' : 'neutral'}>{room.subscriptionState === 'ready' ? '已连接' : room.subscriptionState === 'paused' ? '已暂停接收' : room.subscriptionState === 'reconnecting' ? '正在重连' : '已订阅'}</Badge>
+            </span>
+            <span className="channel-card-bottom"><span className="channel-card-health">查看会话</span><RiArrowRightLine size={16} aria-hidden="true" /></span>
+          </span>
+        </a>);
       const isWeb = item.type === 'web-console', current = currentWeb.data;
       const webTarget = isWeb && current?.channelId === item.channelId ? current : undefined;
       const name = webTarget?.customName || item.name || item.channelId;
@@ -377,9 +391,14 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
           { label: '编辑会话名称', disabled: !own.length, description: !conversations.data ? '会话列表暂不可用。' : !own.length ? '该渠道暂无会话。' : undefined, onSelect: trigger => { if (trigger && own.length) setRename({ item: own[0], choices: own.length > 1 ? own : undefined, trigger }); } },
           { label: '删除渠道', danger: true, disabled: item.configurationSource === 'runtime', description: item.configurationSource === 'runtime' ? '此渠道由运行配置管理。' : undefined, onSelect: trigger => setRemovalRequest({ item, trigger }) }]} />}</div>}
     </div>;})}<ChannelConfiguration addTriggerRef={addChannelTrigger} onSaved={channels.refresh} /></div>
+    {sharedDingTalk && <div className="section-heading"><div><h2>钉钉共享设置</h2></div>
+      <ChannelConfiguration channelId={sharedDingTalk.channelId} channelStatus={sharedDingTalk} onSaved={channels.refresh}
+        onDelete={trigger => setRemovalRequest({ item: sharedDingTalk, trigger })}
+        onIngress={trigger => setIngressRequest({ item: sharedDingTalk, trigger })} ingressPending={pendingIngress.has(sharedDingTalk.channelId)} />
+    </div>}
     <div className="section-heading"><div><h2>渠道会话 <span>{!conversations.data ? '—' : items.length}</span></h2>{channel && <Badge>{channel}</Badge>}</div><Search value={search} onChange={setSearch} label="搜索会话" /></div>
     {conversations.error && <Notice error={conversations.error} onRetry={conversations.refresh} stale={!!conversations.data} />}
-    {!conversations.data && conversations.loading ? <Loading /> : !conversations.data && conversations.error ? null : !items.length ? <EmptyState title={search || channel ? '没有匹配的会话' : '等待第一条消息'} action={(search || channel) ? <Button variant="secondary" onClick={() => { setSearch(''); setChannel(''); }}>清除筛选</Button> : undefined} /> :
+    {!conversations.data && conversations.loading ? <Loading /> : !conversations.data && conversations.error ? null : !items.length ? <EmptyState title={search || channel ? '没有匹配的会话' : sharedDingTalk ? '暂无其他会话' : '等待第一条消息'} action={(search || channel) ? <Button variant="secondary" onClick={() => { setSearch(''); setChannel(''); }}>清除筛选</Button> : undefined} /> :
     <div className="channel-cards conversation-cards">{items.map(item =>
       <a key={item.id} href={`#/channels/${encodeURIComponent(item.id)}`} className="channel-card conversation-card">
         <span className="channel-card-select">
