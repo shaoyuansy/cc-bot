@@ -693,3 +693,53 @@ test("an internal partial review cannot settle with ignore and the recorded gap 
   assert.equal(f.ledger.task(id)?.followUp?.plan.nextStep, "Check the signed acceptance evidence");
   assert.equal(f.ledger.nextDue(), undefined);
 });
+
+test("the Bot reconciles a historical final quote without sending or reopening Work", async t => {
+  const { mkdir, writeFile } = await import("node:fs/promises");
+  const { ConsoleHistory } = await import("../src/console/history.ts");
+  const dir = await mkdtemp(join(tmpdir(), "cc-history-final-application-"));
+  const ledger = new TaskLedger(join(dir, "tasks.sqlite"));
+  const store = new ChannelStore(join(dir, "channels.sqlite"));
+  const eventHistory = new ConsoleHistory(join(dir, "console.sqlite"));
+  const sessionId = "8b197953-a7c9-49aa-82a1-20bdfad1ed68";
+  const routerTrace = "fixture-delivery-trace", callId = "call_confirmed_reply";
+  const source = { channel: "dingtalk", conversationId: "source-room", messageId: "request" };
+  const channels = new ChannelGateway({ store, adapters: [{id: "dingtalk", async send() { assert.fail("must not send"); } }] });
+  const app = new CCApplication({ workspace: dir, dataDir: dir, ledger, channels, eventHistory,
+    run: async () => { assert.fail("must not run any model role"); } });
+  t.after(async () => {
+    await app.close(); eventHistory.close(); store.close(); ledger.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const taskId = "legacy-task";
+  ledger.createTask({ id: taskId, title: "Delivered but reply ID was lost", source });
+  ledger.record(taskId, { kind: "link-session", role: "router", sessionId });
+  ledger.record(taskId, { kind: "start" });
+  ledger.record(taskId, { id: "work-final", kind: "work-complete", sessionId: "work", result: "Result" });
+  ledger.record(taskId, { kind: "review", sessionId: "review", accepted: true, reason: "Verified" });
+  const sendAt = Date.now() - 32_000, at = (x: number) => new Date(x).toISOString();
+  const op = "work-final:delivery";
+  ledger.recordReceipt({ id: op, taskId, source, outcome: "unknown", final: true, fileAttached: false, workEventId: "work-final" });
+  store.reserve({ id: op, channel: source.channel, conversationId: source.conversationId,
+    originalReplyTo: source.messageId, state: "unknown" });
+  eventHistory.append([
+    { id: "tool-call", kind: "tool.call", label: "StructuredOutput", role: "router", callId, at: at(sendAt - 40), traceId: routerTrace },
+    { id: "tool-result", kind: "tool.result", label: "Result", role: "router", callId, state: "completed", at: at(sendAt - 20), traceId: routerTrace },
+    { id: "send:" + op, kind: "channel.send", label: "Channel send requested", taskId, role: "router", at: at(sendAt), traceId: routerTrace }
+  ]);
+  const transcript = join(dir, "claude", "projects", "fixture");
+  await mkdir(transcript, { recursive: true });
+  await writeFile(join(transcript, sessionId + ".jsonl"), JSON.stringify({
+    type: "assistant", sessionId, timestamp: at(sendAt - 41), message: {content: [
+      {type: "tool_use", name: "StructuredOutput", id: callId, input: {action: "reply", text: "Confirmed text"}}
+    ]}
+  })+"\n");
+  store.receive({ ...message("seen-reply", "Confirmed text", source.messageId), ...source, messageId: "seen-reply",
+    origin: "live", own: true }, sendAt + 1000);
+  await app.reconcileDeliveries();
+  await app.reconcileDeliveries();
+  assert.equal(store.receipt(op)?.messageId, "seen-reply");
+  assert.equal(ledger.receipt(op)?.outcome, "sent");
+  assert.equal(ledger.task(taskId)?.phase, "delivered");
+  assert.equal(ledger.events(taskId).filter(x => x.kind === "delivered").length, 1);
+});

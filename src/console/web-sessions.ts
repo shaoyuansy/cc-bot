@@ -74,6 +74,34 @@ async function transcript(dataDir: string, sessionId: string) {
   }
 }
 
+/** Read only the exact recorded Router decision linked to an outbound attempt. Never expose its raw body to the console. */
+export async function nativeReplyText(dataDir: string, sessionId: string, callId: string, callAt: number): Promise<string | undefined> {
+  if (!uuid.test(sessionId) || !/^[A-Za-z0-9_-]+$/.test(callId) || !Number.isFinite(callAt)) return;
+  const path = await transcript(dataDir, sessionId);
+  if (!path) return;
+  const file = await open(path, "r");
+  try {
+    const { size } = await file.stat();
+    const length = Math.min(size, 4 * 1024 * 1024);
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await file.read(buffer, 0, length, size - length);
+    const matches = new Set<string>();
+    for (const line of buffer.subarray(0, bytesRead).toString("utf8").split("\n")) {
+      if (!line.includes(callId)) continue;
+      let row: NativeRow;
+      try { row = JSON.parse(line) as NativeRow; } catch { continue; }
+      if (!row || row.type !== "assistant" || row.sessionId !== sessionId || row.isSidechain ||
+          !row.timestamp || !(Math.abs(Date.parse(row.timestamp) - callAt) <= 1000) || !Array.isArray(row.message?.content)) continue;
+      for (const block of row.message.content) {
+        if (block?.type !== "tool_use" || block.id !== callId || block.name !== "StructuredOutput") continue;
+        const input = block.input as { action?: string; text?: string } | undefined;
+        if (input?.action === "reply" && typeof input.text === "string" && input.text.trim()) matches.add(input.text);
+      }
+    }
+    return matches.size === 1 ? [...matches][0] : undefined;
+  } finally { await file.close(); }
+}
+
 function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls: Map<string, {name: string; protected: boolean}>, secrets: readonly string[], resolveOrigin?: (value: RouterOrigin) => string): Detail[] {
   const createdAt = row.timestamp;
   const originLabel = (value?: RouterOrigin) => role === "router" && resolveOrigin

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createCipheriv, createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -313,4 +313,53 @@ test("an identical human message on the shared account is not adopted as a Bot s
       assert.deepEqual(gateway.nextBatch(10).map(row => row.message.messageId), ["person"]);
     } finally { Date.now = now; }
   } finally { store.close(); }
+});
+
+test("historical delivery confirmation uses one verified same-room quote, never identical human text", () => {
+  const store = new ChannelStore(":memory:");
+  try {
+    const sentAt = Date.now() - 60_000;
+    const final = { id: "final", channel: "dingtalk", conversationId: "room", state: "unknown" as const, originalReplyTo: "request" };
+    assert.ok(store.reserve(final));
+    const echo = (messageId: string, fields = {}) => ({
+      ...msg(messageId, "room"), channel: "dingtalk", replyTo: "request", text: "Verified outcome", ...fields
+    });
+    store.receive(echo("human", {fromChannelAccount: true}), sentAt + 400);
+    store.receive(echo("different-room", {own: true, conversationId: "other"}), sentAt + 500);
+    store.receive(echo("different-quote", {own: true, replyTo: "another"}), sentAt + 550);
+    store.receive(echo("stale", {own: true}), sentAt - 10);
+    store.receive(echo("other-text", {own: true, text: "Other"}), sentAt + 800);
+    assert.equal(store.confirmObservedReply(final.id, "Verified outcome", sentAt), undefined);
+    store.receive(echo("bot", {own: true}), sentAt + 1200);
+    assert.equal(store.confirmObservedReply(final.id, "Verified outcome", sentAt)?.messageId, "bot");
+    assert.equal(store.receipt(final.id)?.state, "sent");
+    assert.ok(store.reserve({ ...final, id: "second" }));
+    assert.equal(store.confirmObservedReply("second", "Verified outcome", sentAt), undefined);
+    store.receive(echo("another-bot", {own: true}), sentAt + 1400);
+    assert.equal(store.confirmObservedReply("second", "Verified outcome", sentAt), undefined);
+  } finally { store.close(); }
+});
+
+test("historical final delivery only reads the exact native structured reply call", async () => {
+  const { nativeReplyText } = await import("../src/console/web-sessions.ts");
+  const root = resolve(tmpdir());
+  const dir = await mkdtemp(join(root, "cc-final-receipt-native-"));
+  try {
+    const project = join(dir, "claude", "projects", "fixture");
+    await mkdir(project, { recursive: true });
+    const sessionId = "a8484fb5-3b8d-41e2-9ab1-91cb668d2e54";
+    const timestamp = "2026-12-14T06:28:27.397Z";
+    const line = (id: string, text: string, extra = {}) => JSON.stringify({
+      type: "assistant", sessionId, timestamp, ...extra,
+      message: {content: [{type: "tool_use", name: "StructuredOutput", id, input: {action: "reply", text}}]}
+    });
+    await writeFile(join(project, sessionId + ".jsonl"), [
+      line("call_final", "A previous decision", {timestamp: "2026-12-14T06:20:00.000Z"}),
+      line("call_other", "An unrelated reply"),
+      line("call_final", "The observed result"),
+      line("call_final", "Side agent output", {isSidechain: true})
+    ].join("\n"));
+    assert.equal(await nativeReplyText(dir, sessionId, "call_final", Date.parse(timestamp)), "The observed result");
+    assert.equal(await nativeReplyText(dir, sessionId, "call_missing", Date.parse(timestamp)), undefined);
+  } finally { if (dirname(resolve(dir)) === root) await rm(dir, {recursive: true, force: true}); }
 });
