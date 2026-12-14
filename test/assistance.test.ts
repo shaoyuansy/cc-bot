@@ -147,7 +147,7 @@ test("a reviewed blocker without a named contact reports to the original request
     if(role==="review")return {...decision({accepted:true,reason:"Verified partial findings"}),sessionId:"review"};
     assert.match(guidance??"",/External help requires an identified, reachable person/);
     if (turn.objective.includes("passed temporary review")) {
-      assert.match(turn.objective,/choose close with blockedReport/);
+      assert.match(turn.objective,/choose close with blockedSummary/);
       return decision({action:"close",blockedReport:report,instruction:"No confirmed external contact"});
     }
     return decision({action:"work",title:"Blocked fixture",instruction:"Check available sources"});
