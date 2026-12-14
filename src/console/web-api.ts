@@ -221,7 +221,10 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     if (get && path === "/tasks") {
       const requested = query.get("state");
       const state = requested === "closed" || requested === "delivered" ? "finished" : requested;
-      return ok(page(ledger.tasks().filter(t => !state || (state === "not-running" ? t.phase === "queued" : taskFilter(t) === state)).map(projectTask), offset, limit));
+      const rows = ledger.tasks().filter(t => !state || (state === "not-running" ? t.phase === "queued" : taskFilter(t) === state));
+      const updated = (task: Task) => Date.parse(task.updatedAt || task.createdAt) || 0;
+      rows.sort((a, b) => updated(b) - updated(a) || a.id.localeCompare(b.id));
+      return ok(page(rows.map(projectTask), offset, limit));
     }
     const taskRow = /^\/tasks\/([^/]+)(?:\/(session|context-window|learning|dialogue|executions))?$/.exec(path);
     if (get && taskRow) {
