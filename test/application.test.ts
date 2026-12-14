@@ -823,7 +823,8 @@ test("a direct recheck reports the reviewed interim result to that request and k
       return result("review", "", { accepted: true, reason: "The repository check is verified; UAT is outstanding." });
     }
     if (turn.objective.includes("passed temporary review")) {
-      assert.match(turn.objective, /use follow_up with text answering what this review actually found/);
+      assert.match(turn.objective, /If a genuine dependency will change and a wait is appropriate, include the current findings/);
+      assert.match(turn.objective, /If waiting has no concrete condition, report the blocker via blockedReport and close/);
       assert.ok(turn.evidence?.some(line => line.startsWith("Direct request that triggered this Work: ") && line.includes('"messageId":"recheck-now"')));
       assert.ok(turn.currentFacts?.includes("Latest Work report: " + partial));
       return result("router", "", { action: "follow_up", text: partial, followUp: next });
