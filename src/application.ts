@@ -152,6 +152,11 @@ const routerSchema = {
   }
 };
 
+const reviewDispositionSchema = {
+  ...routerSchema,
+  properties: { ...routerSchema.properties, action: { enum: ["reply", "work", "control", "close", "follow_up", "assist"] } }
+};
+
 const reviewSchema = {
   type: "object", required: ["accepted", "reason"],
   properties: { accepted: { type: "boolean" }, reason: { type: "string" }, artifact: artifactSchema },
@@ -602,6 +607,13 @@ export class CCApplication {
     const notice = this.ledger.nextDue(at, taskId => this.#inFlight.has(taskId));
     if (!notice) return;
     let task = notice.taskId ? this.ledger.task(notice.taskId) : undefined;
+    if (notice.kind === "interruption" && notice.reason === "review-decision-missing" && task?.phase === "completed" && task.review?.accepted && task.work && !task.followUp) {
+      if (this.#inFlight.has(task.id)) return;
+      const pending = task;
+      await this.#trackWork(pending.id, () => this.#finishWork(pending, notice.id));
+      this.ledger.acknowledgeDue(notice);
+      return notice;
+    }
     if (notice.kind === "interruption" && task?.interruption?.detail === requestRejectedCode) {
       this.ledger.acknowledgeDue(notice);
       return notice;
@@ -1262,7 +1274,7 @@ export class CCApplication {
   }
 
   #askRouter<T extends Decision | RouterBatch = Decision>(turn: Turn, handoff?: PeerHandoff,
-    scope?: TraceScope & { relay?: ResidentRelay }, admittedAt?: number, batchMembers: readonly InboxEntry[] = []): Promise<T> {
+    scope?: TraceScope & { relay?: ResidentRelay; reviewDisposition?: boolean }, admittedAt?: number, batchMembers: readonly InboxEntry[] = []): Promise<T> {
     const next = this.#routerTurn.then(async () => {
       const startedAt = Date.now();
       const queueLabel = batchMembers.length ? "Router dequeued shared batch message" : "Router dequeued message";
@@ -1275,7 +1287,8 @@ export class CCApplication {
       this.#residentRelay = scope?.relay;
       try {
         const result = await this.#role("router", turn, {
-          traceId: scope?.traceId, resume: this.#routerId, schema: routerSchema, guidance: dispatchGuide, handoff
+          traceId: scope?.traceId, resume: this.#routerId,
+          schema: scope?.reviewDisposition ? reviewDispositionSchema : routerSchema, guidance: dispatchGuide, handoff
         });
         const changes = (result.output as RouterMemory | undefined)?.memoryChanges;
         if (Array.isArray(changes) && changes.length) {
@@ -1511,10 +1524,12 @@ export class CCApplication {
     const channelReceipt = this.channels.store.receipt(deliveryId);
     const finalReceipts = this.ledger.finalReceiptsForWork(work.eventId);
     const hasFinalRecord = !!this.ledger.receipt(deliveryId) || finalReceipts.length > 0;
+    const priorFollowUp = this.ledger.latestFollowUpPlan(task.id);
     const deliveryTurn: Turn = {
       objective: "The attached work passed temporary review. Decide how to deliver the reviewed result to the original requester or close the internal task."
         + " Use the recorded state of this exact delivery: not-started means no final send was initiated; unknown or pending channel state is not a reason to resend."
         + " A prior acknowledgment is not a final receipt. Ask Control only for a specific fact missing from the evidence. Approval confirms this Work result, not the underlying task. If there is an actionable next step, continue the original Work now; record follow-up only when actual blockers remain."
+        + " No external send does not mean no task decision. For an internal partial report that leaves work outstanding, use follow_up with the missing evidence, owner and check time, or choose a specific independently authorized next Work step. Review the last relevant follow-up as a clue, not as an instruction to replay old actions. Do not close unfinished work or repeat a refused operation. A reviewed result cannot be settled with ignore."
         + (judged.resultDelivery ? " A final reply uses the recorded request's delivery mode. Supply the reply text; do not repeat the file path." : verdict.artifact ? " If delivering the checked artifact, use the recorded review artifact." : ""),
       message: original?.message.text || task.title,
       currentFacts: ["Latest Work report: " + work.result, "Review conclusion: " + verdict.reason,
@@ -1522,6 +1537,7 @@ export class CCApplication {
       evidence: [
         source ? "Original delivery binding (reply to this message): " + JSON.stringify(source) : describe(judged),
         ...(original ? [requestReference(original)] : []),
+        ...(priorFollowUp ? ["Previous follow-up (historical; not active after Work resumed): " + JSON.stringify(priorFollowUp)] : []),
         ...updates.slice(-3).map(entry => "Requirement update: " + JSON.stringify({
           source: sourceOf(entry), revision: entry.message.revision, text: entry.message.text
         })),
@@ -1534,9 +1550,20 @@ export class CCApplication {
         ...this.#recipientEvidence(judged.sources)
       ]
     };
-    const scope = { taskId: task.id, traceId };
+    const scope = { taskId: task.id, traceId, reviewDisposition: true };
+    const actionable = (decision: Decision | undefined): boolean => {
+      if (!decision) return false;
+      if (decision.action === "reply") return !!source && (!!decision.text?.trim() || judged.resultDelivery?.kind === "artifact" || !!decision.artifact);
+      if (decision.action === "work") return !!decision.instruction?.trim();
+      if (decision.action === "follow_up") return !!decision.followUp;
+      if (decision.action === "assist") return !!source && !!decision.assistance;
+      return decision.action === "close";
+    };
     const delivery = await this.#askRouter(deliveryTurn, { ...handoff, from: "review" }, scope).then(async decision => {
-      if (decision?.action !== "control") return decision;
+      if (actionable(decision)) return decision;
+      if (decision?.action !== "control") return this.#askRouter({ ...deliveryTurn,
+        objective: deliveryTurn.objective + " The previous decision did not record a next action. Decide the disposition now, without another handoff or fact lookup."
+      }, undefined, scope);
       const checked = await this.#role("control", {
         task: task.id,
         objective: "Answer Router's specific fact question for this reviewed result. Report the recorded facts, not a delivery decision.",
@@ -1566,9 +1593,15 @@ export class CCApplication {
       }
       throw error;
     });
-    if (!delivery) return;
     const latest = this.ledger.task(task.id);
-    if (!latest || latest.phase !== "completed" || latest.work?.eventId !== work.eventId || latest.review?.accepted !== true) return;
+    if (!latest || latest.phase !== "completed" || latest.work?.eventId !== work.eventId || latest.review?.accepted !== true || latest.followUp) return;
+    if (!delivery || !actionable(delivery)) {
+      if (!this.#available() || this.#deferredReviews.get(task.id) === work.eventId) return;
+      const detail = "Router did not record a disposition for the reviewed result.";
+      this.ledger.record(task.id, { id: work.eventId + ":review-decision-missing", kind: "interrupted", reason: "review-decision-missing", detail });
+      this.#event("review.disposition.missing", detail, "router", task.id, undefined, { state: "failed", traceId });
+      return;
+    }
     const mode = latest.resultDelivery?.kind;
     const wantsFile = mode === "artifact" || (!mode && delivery.artifact !== undefined);
     if (delivery.action === "reply" && task.source && (delivery.text || wantsFile)) {

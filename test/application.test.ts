@@ -655,3 +655,41 @@ test("a quoted permission retry checks current access without resuming a denied 
   assert.equal(f.sent.at(-1)?.replyTo, "retry");
   assert.match(f.sent.at(-1)?.text ?? "", /Workspace metadata is readable/);
 });
+
+test("an internal partial review cannot settle with ignore and the recorded gap goes back to Router", async t => {
+  let routerDecisions = 0, workRuns = 0, reviewRuns = 0;
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "work") { workRuns++; return result("work", "Internal partial report; signed acceptance evidence was not found."); }
+    if (options.role === "review") {
+      reviewRuns++; return result("review", "", { accepted: true, reason: "Accurate partial report. Do not publish; this does not finish the task." });
+    }
+    if (turn.objective.includes("passed temporary review")) {
+      routerDecisions++;
+      const schema = (options.outputFormat as {schema?: {properties?: {action?: {enum?: string[]}}}})?.schema;
+      assert.ok(schema?.properties?.action?.enum?.includes("follow_up"));
+      assert.ok(!schema?.properties?.action?.enum?.includes("ignore"));
+      if (routerDecisions < 3) return result("router", "", { action: "ignore" });
+      assert.match(turn.objective, /No external send does not mean no task decision/);
+      return result("router", "", { action: "follow_up", followUp: {
+        kind: "time", nextStep: "Check the signed acceptance evidence", assignee: "Bot", checkAt: "2030-01-01T09:00:00Z"
+      }});
+    }
+    return result("router", "", { action: "work", title: "Unfinished review fixture" });
+  });
+
+  f.channels.receive(message("review-fixture", "Continue the internal comparison; do not send it."));
+  await f.app.poll();
+  await f.app.waitForWork();
+  const id = f.ledger.tasks()[0]!.id;
+  assert.equal(routerDecisions, 2);
+  assert.equal(f.ledger.task(id)?.interruption?.reason, "review-decision-missing");
+  assert.equal(f.ledger.nextDue()?.taskId, id);
+  await f.app.patrol();
+  assert.equal(routerDecisions, 3);
+  assert.equal(workRuns, 1);
+  assert.equal(reviewRuns, 1);
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.ledger.task(id)?.interruption, undefined);
+  assert.equal(f.ledger.task(id)?.followUp?.plan.nextStep, "Check the signed acceptance evidence");
+  assert.equal(f.ledger.nextDue(), undefined);
+});
