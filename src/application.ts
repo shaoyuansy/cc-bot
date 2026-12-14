@@ -214,7 +214,7 @@ const dispatchGuide = [
 const workArtifactGuide = 'If completing a file for delivery, append one plain final line <work-artifact>{"name":"relative/path","kind":"file"}</work-artifact> to your result, using the exact path relative to this task workspace and kind "image" for an image. Omit the line for a text-only result or scratch files.';
 const imagePlaceholder = /\[(?:图片消息|图片|image)\]/iu;
 const scopedSamples = "When the request explicitly supplies sample data for a bounded test, use those inputs as the test evidence. For real work, verify against the sources the task requires.";
-const workGuide = "Prepare the requested result for Router. Router handles the final reply to the requester and verifies its receipt after review. When a shared convention affects your execution or verification, cite the relevant memory entry and report the environment or resource actually used with the evidence that confirms it. "
+const workGuide = "Prepare the requested result for Router. Router handles the final reply to the requester and verifies its receipt after review. On continuation, combine the linked requirements, the prior Work report and the recorded tool results in the original session. Reuse existing evidence before querying again. For external-query claims preserve the source, scope or time window, and a minimal redacted excerpt or task-local evidence file so Review can check it without repeating the query. Say when a claim has no underlying record. When a shared convention affects your execution or verification, cite the relevant memory entry and report the environment or resource actually used with the evidence that confirms it. "
   + scopedSamples + " " + approvalEvidenceGuide + " " + workArtifactGuide;
 const reviewGuide = "Judge the Work result against the original request and linked requirement updates. The assigned Work instruction describes this run; it does not replace the task's acceptance criteria. This review happens before any final Router delivery. Assess the proposed response or artifact now; Router sends it and verifies the receipt after approval. If Work itself was assigned an external action, check its evidence and flag it if incomplete. " + scopedSamples + " Open the reported artifacts or evidence needed to check the result. If you approve a work artifact for delivery, return artifact with the exact task-relative path and kind of the file you checked. If unacceptable, return the exact missing condition and what to verify after rework. Do not contact the channel. Use the native Agent tool to invoke only the relevant official specialists for code changes (a PR is not needed). When reviewing a partial result, ask Work to finish independent authorized checks that are still available; do not request a repeat of any denied operation. When execution or acceptance depends on shared conventions, invoke memory-use-reviewer with the recorded Work-time memory basis and execution evidence. Independent checks can run in parallel; synthesize one evidence-based verdict. Never treat a missing memory read as proof of a violation. " + approvalEvidenceGuide;
 
@@ -1564,14 +1564,40 @@ export class CCApplication {
         inputs.forEach(noteProgressRequest);
         const linkedImages = await this.#linkedWorkImages(current, inputs);
         const workAttachments = linkedImages.length ? [...new Set([...attachments ?? [], ...linkedImages])] : attachments;
+        const linkedRequest = (source: SourceRef) => {
+          const entry = this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
+          return entry && !entry.disposition ? entry : undefined;
+        };
+        const original = current.source && linkedRequest(current.source);
+        const activeSequences = new Set(inputs.map(entry => entry.sequence));
+        const updates = new Map<number, InboxEntry>();
+        for (const source of current.requirementSources ?? []) {
+          const entry = linkedRequest(source);
+          if (entry && entry.sequence !== original?.sequence && !activeSequences.has(entry.sequence)) updates.set(entry.sequence, entry);
+        }
+        const priorUpdates = [...updates.values()].sort((a, b) => a.sequence - b.sequence);
+        const sources = [...new Map([...(original ? [original] : []), ...priorUpdates, ...inputs]
+          .map(entry => [entry.sequence, entry])).values()];
+        const previous = current.work;
+        const artifact = previous?.artifact && await this.#artifact(task.id, previous.artifact);
+        const carriedRequirements = [
+          ...(original && inputs.length > 0 && !activeSequences.has(original.sequence)
+            ? ["Original task request: " + original.message.text] : []),
+          ...priorUpdates.map(entry => "Recorded requirement update: " + entry.message.text)
+        ];
+        const priorFacts = previous ? [
+          "Prior Work report (compare with the underlying evidence; not a fresh verification): " + previous.result,
+          ...(artifact ? ["Prior Work evidence artifact: " + artifact.path] : [])
+        ] : [];
         const message = inputs.length > 1
           ? JSON.stringify(inputs.map(({ message }, i) => ({ position: i + 1, text: message.text })))
-          : inputs[0]?.message.text ?? task.title;
+          : inputs[0]?.message.text ?? original?.message.text ?? task.title;
         workResult = await this.#role("work", {
-          objective: instruction, message, task: task.id, attachments: workAttachments, citations: inputs.map(requestReference),
-          history: [...new Set(inputs.flatMap(entry => this.#sourceHistory(entry)))],
+          objective: instruction, message, task: task.id, attachments: workAttachments, citations: sources.map(requestReference),
+          history: [...carriedRequirements, ...new Set(sources.flatMap(entry => this.#sourceHistory(entry)))],
+          currentFacts: priorFacts,
           evidence: [
-            ...(current.work || current.interruption ? [describe(current)] : []),
+            ...(current.interruption ? ["Recorded work interruption: " + JSON.stringify(current.interruption)] : []),
             ...(current.interruption?.reason === "unknown-effect"
               ? ["The prior turn's effect is unknown. Check what already happened before continuing; do not repeat it blindly."] : [])
           ]
