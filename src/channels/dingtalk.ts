@@ -10,7 +10,7 @@ import { fields, record, text, timestamp } from "./values.ts";
 
 export interface DingTalkTransport {
   run(args: readonly string[], cwd?: string, signal?: AbortSignal): Promise<unknown>;
-  events(args: readonly string[], ready: () => void, signal?: AbortSignal): AsyncIterable<unknown>;
+  events(args: readonly string[], ready: () => void, signal?: AbortSignal, interrupted?: () => void): AsyncIterable<unknown>;
 }
 
 function missingQuotedSource(value: unknown): boolean {
@@ -38,7 +38,7 @@ function processTransport(binary: string, profile?: string): DingTalkTransport {
           });
       });
     },
-    async *events(args, ready, signal) {
+    async *events(args, ready, signal, interrupted) {
       if (signal?.aborted) return;
       const child = spawn(binary, [...args, ...options, "-f", "ndjson"], {
         windowsHide: true, stdio: ["pipe", "pipe", "pipe"]
@@ -71,6 +71,7 @@ function processTransport(binary: string, profile?: string): DingTalkTransport {
           awaitingConnection = false;
         } else if (["connecting", "reconnecting", "disconnected"].includes(String(status.state))) {
           awaitingConnection = true;
+          interrupted?.();
         }
       });
       const lines = createInterface({ input: child.stdout });
@@ -266,6 +267,7 @@ export class DingTalkChannel implements ChannelAdapter {
   async listen(subscription: DingTalkSubscription, receive: (message: InboundMessage) => void | Promise<void>, options: {
     recover?: () => Promise<unknown>;
     onDisconnect?: (error: unknown) => void;
+    onConnection?: (connected: boolean) => void;
     onRecoveryError?: (error: unknown) => void;
     signal?: AbortSignal;
   } = {}): Promise<void> {
@@ -285,10 +287,11 @@ export class DingTalkChannel implements ChannelAdapter {
       let recover: Promise<void> | undefined;
       try {
         for await (const row of this.#transport.events(args, () => {
+          options.onConnection?.(true);
           if (!options.recover) return;
           recover = (recover ?? Promise.resolve()).then(options.recover).then(() => undefined)
             .catch(error => { options.onRecoveryError?.(error); });
-        }, options.signal)) {
+        }, options.signal, () => options.onConnection?.(false))) {
           await recover;
           const frame = fields(row);
           const value = (frame.type === "event" ? projectScopedFallback(frame, subscription, this.#self) : undefined) ?? row;
@@ -303,10 +306,32 @@ export class DingTalkChannel implements ChannelAdapter {
         options.onDisconnect(error);
       }
       if (options.signal?.aborted) return;
+      options.onConnection?.(false);
       await pause(1000, undefined, { signal: options.signal }).catch(error => {
         if (!options.signal?.aborted) throw error;
       });
     }
+  }
+
+  async verifyOwnMessage(message: InboundMessage, signal?: AbortSignal): Promise<boolean> {
+    const timeout = AbortSignal.timeout(2500);
+    try {
+      const payload = fields(await this.#transport.run([
+        "chat", "+messages-mget", "--msg-ids", message.messageId, "--no-reactions", "--no-threads", "--timeout", "2"
+      ], undefined, signal ? AbortSignal.any([signal, timeout]) : timeout));
+      const { data } = outcome(payload);
+      const messages = data.messages ?? fields(data.result).messages;
+      return Array.isArray(messages) && messages.some(row => {
+        const canonical = this.message(row);
+        return canonical?.messageId === message.messageId && canonical.conversationId === message.conversationId && canonical.own === true;
+      });
+    } catch { return false; }
+  }
+
+  async conversationName(conversationId: string, signal?: AbortSignal): Promise<string | undefined> {
+    const result = outcome(await this.#transport.run(["chat", "+conversation-info", ...this.#recipient(conversationId), "--timeout", "8"], undefined, signal));
+    const info = fields(result.data.conversationInfo);
+    if (result.success && info.openConversationId === conversationId) return text(info.title);
   }
 
   #recipient(conversationId: string): string[] {

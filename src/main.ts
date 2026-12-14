@@ -13,12 +13,25 @@ if (ding) adapters.push(ding.adapter);
 const feishu = configuredFeishu(env)?.adapter;
 if (feishu) adapters.push(feishu);
 
+const connection = new Map<object, boolean>();
+const conversationNames = new Map<string, string>();
+const loadingNames = new Set<string>();
 const service = await startService({
   dataDir,
   workspace: resolve(env.CC_BOT_WORKSPACE ?? dataDir + "/workspace"),
   model: env.CC_BOT_MODEL,
   env,
   adapters,
+  channelStatus: channel => {
+    if (channel !== ding?.adapter.id || !ding.subscriptions.length) return;
+    const connected = [...connection.values()].filter(Boolean).length;
+    return { connected: connected === ding.subscriptions.length, degraded: [...connection.values()].includes(false) };
+  },
+  conversationName: (channel, id) => channel === ding?.adapter.id ? conversationNames.get(id) : undefined,
+  conversationConnected: (channel, id) => {
+    const subscription = channel === ding?.adapter.id && ding.subscriptions.find(s => "conversationId" in s && s.conversationId === id);
+    return subscription ? connection.get(subscription) : undefined;
+  },
   console: {
     host: env.CC_BOT_CONSOLE_HOST ?? "127.0.0.1",
     port: Number(env.CC_BOT_CONSOLE_PORT ?? 8040),
@@ -63,7 +76,18 @@ if (ding) for (const subscription of ding.subscriptions) {
   const recover = "conversationId" in subscription
     ? () => service.channels.catchUp(ding.adapter.id, subscription.conversationId, since) : undefined;
   void ding.adapter.listen(subscription, message => { service.channels.receive(message); }, {
-    recover, signal: service.signal, onDisconnect: () => console.error("DingTalk stream disconnected"),
+    recover, signal: service.signal,
+    onConnection: connected => {
+      connection.set(subscription, connected);
+      if (!connected || !("conversationId" in subscription)) return;
+      const id = subscription.conversationId;
+      if (conversationNames.has(id) || loadingNames.has(id)) return;
+      loadingNames.add(id);
+      void ding.adapter.conversationName(id, service.signal).then(name => {
+        if (name) conversationNames.set(id, name);
+      }).catch(() => {}).finally(() => loadingNames.delete(id));
+    },
+    onDisconnect: () => console.error("DingTalk stream disconnected"),
     onRecoveryError: () => console.error("DingTalk history recovery failed")
   }).catch(() => { if (!service.signal.aborted) console.error("DingTalk stream stopped"); });
 }

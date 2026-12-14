@@ -31,6 +31,14 @@ function currentMessageSequence(row: string): string {
     ORDER BY version.sequence DESC LIMIT 1`;
 }
 
+function uncheckedEcho(row: string): string {
+  return `${row}.acknowledged = 0 AND ${row}.handed_off_at IS NULL AND ${row}.kind = 'message'
+    AND json_extract(${row}.body, '$.origin') = 'live'
+    AND json_extract(${row}.body, '$.fromChannelAccount') = 1
+    AND json_extract(${row}.body, '$.echoChecked') IS NULL
+    AND NOT (${superseded(row)})`;
+}
+
 function entry(row: Row): InboxEntry {
   return {
     sequence: row.sequence,
@@ -197,7 +205,19 @@ export class ChannelStore {
       WHERE acknowledged = 0 AND NOT (${superseded("inbox")})`).get() as { count: number }).count;
   }
 
-  nextBatch(limit: number): InboxEntry[] {
+  pendingEchoChecks(channels: readonly string[], active: readonly number[], limit: number): InboxEntry[] {
+    return (this.#db.prepare(`SELECT sequence, body, received_at, stored_at, handed_off_at, acknowledged
+      FROM channel_inbox AS inbox WHERE ${uncheckedEcho("inbox")}
+        AND channel IN (SELECT value FROM json_each(?)) AND sequence NOT IN (SELECT value FROM json_each(?))
+      ORDER BY sequence LIMIT ?`).all(JSON.stringify(channels), JSON.stringify(active), limit) as Row[]).map(entry);
+  }
+
+  finishEchoCheck(sequence: number, own: boolean): void {
+    this.#db.prepare(`UPDATE channel_inbox SET body = ${own ? "json_set(body, '$.own', json('true'))" : "json_set(body, '$.echoChecked', json('true'))"},
+      acknowledged = ? WHERE sequence = ? AND acknowledged = 0 AND handed_off_at IS NULL`).run(Number(own), sequence);
+  }
+
+  nextBatch(limit: number, echoChannels: readonly string[] = []): InboxEntry[] {
     if (!Number.isSafeInteger(limit) || limit < 1) return [];
     return this.#transaction(() => {
       const rows = this.#db.prepare(`WITH echo_checks AS MATERIALIZED (
@@ -211,6 +231,9 @@ export class ChannelStore {
           AND json_extract(receipt.body, '$.echoCheckUntil') > ?
           AND waiting.received_at >= json_extract(receipt.body, '$.echoCheckUntil') - ${echoReceiptWindowMs}
           AND trim(json_extract(receipt.body, '$.sentText')) = trim(json_extract(waiting.body, '$.text'))
+        UNION ALL
+        SELECT waiting.sequence, waiting.channel, waiting.conversation_id FROM channel_inbox AS waiting
+        WHERE ${uncheckedEcho("waiting")} AND waiting.channel IN (SELECT value FROM json_each(?))
       ) SELECT sequence, body, received_at, stored_at, handed_off_at
         FROM channel_inbox AS inbox
         WHERE acknowledged = 0 AND NOT (${superseded("inbox")})
@@ -230,7 +253,7 @@ export class ChannelStore {
           WHERE pending.channel = inbox.channel AND pending.conversation_id = inbox.conversation_id
             AND pending.sequence <= inbox.sequence
         )
-        ORDER BY sequence LIMIT ?`).all(Date.now(), limit) as Row[];
+        ORDER BY sequence LIMIT ?`).all(Date.now(), JSON.stringify(echoChannels), limit) as Row[];
       if (!rows.length) return [];
       const head = entry(rows[0]!).message;
       const stamp = Date.now();

@@ -19,6 +19,9 @@ export interface ServiceOptions {
   adapters: readonly ChannelAdapter[];
   env?: NodeJS.ProcessEnv;
   model?: string;
+  channelStatus?: (channel: string) => { connected: boolean; degraded: boolean } | undefined;
+  conversationName?: (channel: string, conversationId: string) => string | undefined;
+  conversationConnected?: (channel: string, conversationId: string) => boolean | undefined;
   console?: { host?: string; port?: number; token?: string };
   run?: ApplicationOptions["run"];
 }
@@ -33,14 +36,14 @@ export async function startService(options: ServiceOptions) {
   const hasLegacyAssets = options.console && await access(new URL("index.html", consoleAssets)).then(() => true, () => false);
   const adapters = hasLegacyAssets && !options.adapters.some(adapter => adapter.id === "web")
     ? [...options.adapters, createWebChannel(inbox, dataDir)] : options.adapters;
-  const channels = new ChannelGateway({ store: inbox, adapters, onInboxAdded: wakeRouter });
+  const stop = new AbortController();
+  const channels = new ChannelGateway({ store: inbox, adapters, onInboxAdded: wakeRouter, signal: stop.signal });
   const ledger = new TaskLedger(join(dataDir, "tasks.sqlite"));
   const workLog = await createWorkLog(dataDir, ledger);
   for (const task of ledger.tasks()) if (task.phase === "running" && !task.interruption) {
     const sessionId = task.sessions.work;
     ledger.record(task.id, { kind: "interrupted", sessionId, reason: sessionId ? "unknown-effect" : "disconnected" });
   }
-  const stop = new AbortController();
   const eventHistory = options.console ? new ConsoleHistory(join(dataDir, "console.sqlite")) : undefined;
   const app = new CCApplication({
     dataDir, workspace, channels, ledger, abortController: stop, model: options.model, env: options.env, run: options.run, eventHistory,

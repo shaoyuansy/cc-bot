@@ -96,7 +96,9 @@ const page = <T>(items: readonly T[], offset: number, limit: number) =>
 
 export function createWebAPI({ app, channels, ledger, knowledge, history, options, adapters, dataDir, workspace, workLog }:
   { app: CCApplication; channels: ChannelGateway; ledger: TaskLedger; knowledge: Knowledge; history: ConsoleHistory;
-    options: { env?: NodeJS.ProcessEnv; model?: string }; adapters: readonly ChannelAdapter[]; dataDir: string; workspace: string;
+    options: { env?: NodeJS.ProcessEnv; model?: string; channelStatus?: (channel: string) => { connected: boolean; degraded: boolean } | undefined;
+      conversationName?: (channel: string, conversationId: string) => string | undefined;
+      conversationConnected?: (channel: string, conversationId: string) => boolean | undefined }; adapters: readonly ChannelAdapter[]; dataDir: string; workspace: string;
     workLog: Awaited<ReturnType<typeof createWorkLog>> }) {
   const appearance = createAppearance(join(dataDir, "console-appearance.json"));
   const operatorSettings = createWebSettings({ dataDir, workspace, env: options.env, model: options.model, skillsDir: knowledge.skillsDir, workLog });
@@ -108,7 +110,9 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     });
   let renamePending: Promise<unknown> = Promise.resolve();
   const roomType = (channel: string, id: string) => channel === webChannel ? "chat"
-    : id.startsWith("cid") ? "chat-room" : "chat";
+    : configuredRooms(channel).find(room => room.id === id)?.type ?? (id.startsWith("cid") ? "chat-room" : "chat");
+  const roomName = (channel: string, id: string) => options.conversationName?.(channel, id) ||
+    (roomType(channel, id) === "chat-room" ? "未命名群聊" : "未命名单聊");
   const decodeRoom = (value: string) => {
     try {
       const r: unknown = JSON.parse(value);
@@ -120,12 +124,20 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
   };
   const listRooms = async () => {
     const aliases = await names();
-    return channels.store.conversationSummaries().filter(r => r.channel !== webChannel)
-      .map(({ channel, conversationId, updatedAt }) => {
-        const id = roomKey(channel, conversationId);
-        return { id, channelId: channel, type: roomType(channel, conversationId), name: aliases[id] || conversationId,
-          customName: aliases[id] ?? null, updatedAt: new Date(updatedAt).toISOString() };
-      });
+    const rooms = new Map<string, { channel: string; conversationId: string; updatedAt?: number }>();
+    for (const room of channels.store.conversationSummaries()) if (room.channel !== webChannel && knownChannels.includes(room.channel))
+      rooms.set(roomKey(room.channel, room.conversationId), room);
+    for (const channel of knownChannels) for (const room of configuredRooms(channel)) {
+      const key = roomKey(channel, room.id);
+      if (!rooms.has(key)) rooms.set(key, { channel, conversationId: room.id });
+    }
+    return [...rooms].map(([id, { channel, conversationId, updatedAt }]) => {
+      const subscribed = configuredRooms(channel).some(room => room.id === conversationId);
+      const connection = options.conversationConnected?.(channel, conversationId);
+      return { id, channelId: channel, type: roomType(channel, conversationId), name: aliases[id] || roomName(channel, conversationId),
+        customName: aliases[id] ?? null, updatedAt: updatedAt === undefined ? undefined : new Date(updatedAt).toISOString(),
+        ...(subscribed && { subscriptionState: channels.store.intake(channel).paused ? "paused" : connection === true ? "ready" : connection === false ? "reconnecting" : "unknown" }) };
+    });
   };
   const knownChannels = adapters.map(adapter => adapter.id);
   const ingressErrors = new Set<string>();
@@ -139,11 +151,12 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     const now = Date.now();
     for (const [id, draft] of feedback) if (draft.expires <= now) feedback.delete(id);
   };
-  const configuredRooms = (id: string): string[] => {
-    if (id === "feishu") return (options.env?.CC_FEISHU_RECOVERY_ROOMS ?? "").split(",").map(r => r.trim()).filter(Boolean);
+  const configuredRooms = (id: string): { id: string; type?: "chat-room" | "chat" }[] => {
+    if (id === "feishu") return (options.env?.CC_FEISHU_RECOVERY_ROOMS ?? "").split(",").map(r => r.trim()).filter(Boolean).map(id => ({ id }));
     if (id !== "dingtalk") return [];
     const configured: unknown = JSON.parse(options.env?.CC_DINGTALK_SUBSCRIPTIONS ?? "[]");
-    return Array.isArray(configured) ? configured.flatMap(room => typeof room?.conversationId === "string" ? [room.conversationId] : []) : [];
+    return Array.isArray(configured) ? configured.flatMap(room => typeof room?.conversationId === "string"
+      ? [{ id: room.conversationId, type: room.kind === "direct" ? "chat" as const : "chat-room" as const }] : []) : [];
   };
   const listChannels = async () => {
     const custom = await names();
@@ -152,10 +165,12 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const adapter = adapters.find(x => x.id === channelId)!;
       const web = channelId === webChannel;
       const issue = ingressErrors.has(channelId);
+      const runtime = options.channelStatus?.(channelId);
       const savedVersion = revisionOf(JSON.stringify([channelId, intake.pausedAt ?? null]));
       return { channelId, savedVersion, configurationSource: "runtime", type: web ? "web-console" : channelId === "dingtalk" ? "dingtalk-dws" : channelId,
         name: web ? custom[webKey] || "Web" : channelId === "dingtalk" ? "DingTalk" : channelId === "feishu" ? "Feishu" : channelId,
-        enabled: true, connected: web || undefined, connectionState: intake.paused ? "paused" : web ? "ready" : "unknown",
+        enabled: true, connected: web || runtime?.connected || undefined,
+        connectionState: intake.paused ? "paused" : web || runtime?.connected ? "ready" : runtime?.degraded ? "error" : "unknown",
         ingress: { supported: !web, available: !web, backfill: adapter.history && configuredRooms(channelId).length ? "history" : "none",
           requestedPaused: intake.paused, state: issue ? "error" : intake.paused ? "paused" : web ? "unavailable" : "receiving",
           errorCode: issue ? "CHANNEL_HISTORY_RECOVERY_FAILED" : null } };
@@ -255,7 +270,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         channels.store.pauseIntake(channel);
         ingressErrors.delete(channel);
       } else if (changed || ingressErrors.has(channel)) {
-        try { await channels.resumeIntake(channel, configuredRooms(channel)); ingressErrors.delete(channel); }
+        try { await channels.resumeIntake(channel, configuredRooms(channel).map(room => room.id)); ingressErrors.delete(channel); }
         catch { ingressErrors.add(channel); }
       }
       return ok({ ok: true, changed, restartRequired: false, liveApplied: !ingressErrors.has(channel),
@@ -294,6 +309,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const id = decodeURIComponent(conversation[1]!);
       const room = decodeRoom(id);
       if (!room || !knownChannels.includes(room[0]) || !(room[0] === webChannel && room[1] === webRoom ||
+        configuredRooms(room[0]).some(x => x.id === room[1]) ||
         channels.store.conversationSummaries().some(x => x.channel === room[0] && x.conversationId === room[1])))
         return webError(404, "CONVERSATION_NOT_FOUND");
       const [channel, conversationId] = room;
@@ -323,7 +339,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
           if (next.name.trim()) prior[id] = next.name.trim();
           else delete prior[id];
           await writeFile(namesFile, JSON.stringify(prior), { mode: 0o600 });
-          return ok({ id, name: prior[id] || conversationId });
+          return ok({ id, name: prior[id] || (channel === webChannel ? "Web" : roomName(channel, conversationId)) });
         });
         renamePending = action.catch(() => {});
         return action;
@@ -331,9 +347,9 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     }
     if (get && path === "/chat-current") return ok({ conversationId: webRoom, groupId: webKey, channelId: webChannel, customName: (await names())[webKey] ?? null });
     if (get && (path === "/chat" || path === "/recent-conversations")) {
-      const rooms = path === "/recent-conversations" ? (await listRooms()).map(x => ({
+      const rooms = path === "/recent-conversations" ? (await listRooms()).flatMap(x => x.updatedAt ? [{
         id: x.id, title: x.name, updatedAt: x.updatedAt, kind: "channel"
-      })) : [];
+      }] : []) : [];
       const web = channels.store.conversationSummaries().find(x => x.channel === webChannel && x.conversationId === webRoom);
       if (web) rooms.push({ id: webRoom, title: (await names())[webKey] || "Web", updatedAt: new Date(web.updatedAt).toISOString(), kind: "web" });
       return ok(page(rooms.sort((a,b) => b.updatedAt.localeCompare(a.updatedAt)), offset, limit));
@@ -441,7 +457,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         : app.snapshot().roles?.some(x => x.role === scope && x.status === "running") ?? false;
       const sessionId = task ? task.sessions.work : await readFile(join(dataDir, "router-session"), "utf8").then(text => text.trim())
         .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return undefined; });
-      const native = await nativeSessionPage({ dataDir, sessionId, query, active });
+      const native = await nativeSessionPage({ dataDir, sessionId, query, active, role: scope });
       if (native) return native;
       const { events: rows, nextCursor, cursorUnavailable } = history.pageScope(scope, { taskId: task?.id, before: query.get("before") ?? undefined, limit });
       if (cursorUnavailable) return webError(409, "SESSION_PAGE_STALE");

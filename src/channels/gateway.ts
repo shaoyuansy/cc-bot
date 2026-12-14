@@ -11,14 +11,19 @@ export class ChannelGateway {
   readonly store: ChannelStore;
   readonly #adapters: Map<string, ChannelAdapter>;
   readonly #onInboxAdded?: () => void;
+  readonly #signal?: AbortSignal;
+  readonly #echoChannels: string[];
+  readonly #echoChecks = new Set<number>();
   readonly #downloads = new Map<string, Promise<AttachmentReceipt | undefined>>();
 
-  constructor({ store, adapters, onInboxAdded }: {
-    store: ChannelStore; adapters: readonly ChannelAdapter[]; onInboxAdded?: () => void;
+  constructor({ store, adapters, onInboxAdded, signal }: {
+    store: ChannelStore; adapters: readonly ChannelAdapter[]; onInboxAdded?: () => void; signal?: AbortSignal;
   }) {
     this.store = store;
     this.#adapters = new Map(adapters.map(a => [a.id, a]));
     this.#onInboxAdded = onInboxAdded;
+    this.#signal = signal;
+    this.#echoChannels = adapters.filter(adapter => adapter.verifyOwnMessage).map(adapter => adapter.id);
   }
 
   hasAdapter(id: string): boolean { return this.#adapters.has(id); }
@@ -31,10 +36,32 @@ export class ChannelGateway {
 
   receive(message: InboundMessage, receivedAt?: number): boolean {
     const added = this.store.receive(message, receivedAt);
-    if (added) this.#onInboxAdded?.();
+    if (added) {
+      if (message.origin === "live" && message.kind === "message" && message.fromChannelAccount) this.#verifyPendingEchoes();
+      this.#onInboxAdded?.();
+    }
     return added;
   }
-  nextBatch(limit: number): InboxEntry[] { return this.store.nextBatch(limit); }
+
+  #verifyPendingEchoes(): void {
+    const limit = 15 - this.#echoChecks.size;
+    if (!this.#echoChannels.length || this.#signal?.aborted || limit <= 0) return;
+    for (const { sequence, message } of this.store.pendingEchoChecks(this.#echoChannels, [...this.#echoChecks], limit)) {
+      const adapter = this.#adapters.get(message.channel)!;
+      this.#echoChecks.add(sequence);
+      void adapter.verifyOwnMessage!(message, this.#signal).catch(() => false).then(own => {
+        if (!this.#signal?.aborted) this.store.finishEchoCheck(sequence, own);
+      }).catch(() => { if (!this.#signal?.aborted) console.error("DingTalk echo evidence could not be stored"); }).finally(() => {
+        this.#echoChecks.delete(sequence);
+        if (!this.#signal?.aborted) this.#onInboxAdded?.();
+      });
+    }
+  }
+
+  nextBatch(limit: number): InboxEntry[] {
+    this.#verifyPendingEchoes();
+    return this.store.nextBatch(limit, this.#echoChannels);
+  }
   acknowledge(sequences: readonly number[]): void { this.store.acknowledge(sequences); }
 
   async send(intent: SendIntent): Promise<DeliveryReceipt> {

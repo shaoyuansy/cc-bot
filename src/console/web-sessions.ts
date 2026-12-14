@@ -42,15 +42,28 @@ async function transcript(dataDir: string, sessionId: string) {
   }
 }
 
-function project(row: NativeRow): Detail[] {
+function project(row: NativeRow, role?: "router" | "work"): Detail[] {
   const createdAt = row.timestamp;
   if (!row.uuid || row.isSidechain || !row.message) return [];
   const content = row.message.content;
   if (row.type === "user" && typeof content === "string") {
     const payload = /^<turn>\s*[\s\S]*?<message>([\s\S]*?)<\/message>/.exec(content)?.[1];
-    // Host facts, peer payloads and wrapped instructions are not public message bodies.
+    const objective = /^<turn>\s*(?:<role>[^<]+<\/role>\s*)?<objective>([^<]*)<\/objective>/.exec(content)?.[1] ?? "";
+    if (payload !== undefined && objective.startsWith("Process this numbered batch of messages from one conversation")) {
+      try {
+        const batch: unknown = JSON.parse(entity(payload));
+        if (Array.isArray(batch)) return batch.flatMap((entry, index) => {
+          if (entry?.position !== index + 1 || typeof entry.text !== "string" || typeof entry.source?.messageId !== "string") return [];
+          const text = safeText(entry.text);
+          const requestId = entry.source.channel === "web" && uuid.test(entry.source.messageId) ? entry.source.messageId : undefined;
+          return text ? [{ id: row.uuid + ":" + index, role: "user", text, createdAt, ...(requestId && { requestId }) }] : [];
+        });
+      } catch {}
+      return [];
+    }
+    if (role === "router" && /^(Communicate the recorded Control operation result|Use the completed Control lookup|The attached work passed temporary review|Deliver the already decided supplement)/.test(objective)) return [];
     const text = payload ? safeText(entity(payload)) : "";
-    const citation = /<citation>Original channel request: ([\s\S]*?)<\/citation>/.exec(content)?.[1];
+    const citation = /<(citation|reference)>Original channel request: ([\s\S]*?)<\/\1>/.exec(content)?.[2];
     const requestId = (() => {
       if (!citation) return;
       try { const { source } = JSON.parse(entity(citation)); return source?.channel === "web" && uuid.test(source.messageId) ? source.messageId as string : undefined; }
@@ -74,8 +87,8 @@ function project(row: NativeRow): Detail[] {
   });
 }
 
-export async function nativeSessionPage({ dataDir, sessionId, query, active }: {
-  dataDir: string; sessionId?: string; query: URLSearchParams; active: boolean;
+export async function nativeSessionPage({ dataDir, sessionId, query, active, role }: {
+  dataDir: string; sessionId?: string; query: URLSearchParams; active: boolean; role?: "router" | "work";
 }) {
   if (!sessionId || !uuid.test(sessionId)) return;
   const pathname = await transcript(dataDir, sessionId);
@@ -103,7 +116,7 @@ export async function nativeSessionPage({ dataDir, sessionId, query, active }: {
       try {
         const row = JSON.parse(line) as NativeRow;
         if (row.sessionId !== sessionId || (row.type !== "user" && row.type !== "assistant")) continue;
-        const values = project(row);
+        const values = project(row, role);
         if (values.length) rows.push({ at: start + rowAt, values });
       } catch {}
     }

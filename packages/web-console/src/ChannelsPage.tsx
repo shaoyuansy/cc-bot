@@ -380,11 +380,15 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
     <div className="section-heading"><div><h2>渠道会话 <span>{!conversations.data ? '—' : items.length}</span></h2>{channel && <Badge>{channel}</Badge>}</div><Search value={search} onChange={setSearch} label="搜索会话" /></div>
     {conversations.error && <Notice error={conversations.error} onRetry={conversations.refresh} stale={!!conversations.data} />}
     {!conversations.data && conversations.loading ? <Loading /> : !conversations.data && conversations.error ? null : !items.length ? <EmptyState title={search || channel ? '没有匹配的会话' : '等待第一条消息'} action={(search || channel) ? <Button variant="secondary" onClick={() => { setSearch(''); setChannel(''); }}>清除筛选</Button> : undefined} /> :
-    <div className="conversation-list">{items.map(item =>
-      <a key={item.id} href={`#/channels/${encodeURIComponent(item.id)}`} className="conversation-row">
-        <span className="conversation-symbol">{item.type === 'chat-room' ? <RiGroupLine size={21} /> : <RiChat3Line size={21} />}</span>
-        <div><strong>{item.name || '未命名会话'}</strong><span>{item.channelId} · {conversationType(item.type)}</span></div>
-        <RiArrowRightLine size={18} />
+    <div className="channel-cards conversation-cards">{items.map(item =>
+      <a key={item.id} href={`#/channels/${encodeURIComponent(item.id)}`} className="channel-card conversation-card">
+        <span className="channel-card-select">
+          <span className="channel-card-heading"><span className="channel-symbol" aria-hidden="true">{item.type === 'chat-room' ? <RiGroupLine size={21} /> : <RiChat3Line size={21} />}</span>
+            <span className="channel-card-identity"><strong>{item.name || '未命名会话'}</strong><span>{item.channelId === 'dingtalk' ? '钉钉' : item.channelId} · {conversationType(item.type)}</span></span>
+            {item.subscriptionState && <Badge tone={item.subscriptionState === 'ready' ? 'success' : 'neutral'}>{item.subscriptionState === 'ready' ? '已连接' : item.subscriptionState === 'paused' ? '已暂停接收' : item.subscriptionState === 'reconnecting' ? '正在重连' : '已订阅'}</Badge>}
+            <RiArrowRightLine size={18} />
+          </span>
+        </span>
       </a>)}</div>}
   </div>;
 }
