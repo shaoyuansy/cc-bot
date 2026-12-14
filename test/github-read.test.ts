@@ -39,7 +39,7 @@ test("an empty or missing Secret disables the optional connector, not Control", 
   assert.equal(JSON.stringify(warning.mock.calls[0]?.arguments).includes(dir), false);
 });
 
-test("only ordinary Control gets the fixed read-only GitHub connector", async t => {
+test("ordinary Control, Work and Review get the fixed read-only GitHub connector", async t => {
   const dir = await mkdtemp(join(tmpdir(), "cc-bot-github-read-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const credentialFile = join(dir, "credential");
@@ -55,7 +55,7 @@ test("only ordinary Control gets the fixed read-only GitHub connector", async t 
       assert.equal(options.env?.CC_BOT_GITHUB_READ_TOKEN_FILE, undefined);
       assert.equal(options.env?.APP_SETTING, "preserved");
       const visible = options.allowedTools?.filter(name => name.startsWith("mcp__github-read__"));
-      if (role !== "control" || relayOnly) {
+      if (role === "router" || relayOnly) {
         assert.equal(options.mcpServers, undefined);
         assert.deepEqual(visible, []);
         continue;
@@ -72,9 +72,10 @@ test("only ordinary Control gets the fixed read-only GitHub connector", async t 
   assert.equal(env.CC_BOT_GITHUB_READ_TOKEN_FILE, credentialFile);
 });
 
-test("official SDK calls the authenticated MCP read without exposing the token to the model or subprocess argv/env",
+for (const role of ["control", "work", "review"] as const) test(role + " native SDK calls the authenticated MCP read without exposing the connector token",
   { timeout: 45000 }, async t => {
-    const marker = "fixture issue record";
+    const marker = "fixture GitHub record";
+    const toolName = role === "work" ? "get_file_contents" : "issue_read";
     const called: string[] = [];
     const credentialsMatched: boolean[] = [];
     const server = createServer(async (req, res) => {
@@ -112,11 +113,11 @@ test("official SDK calls the authenticated MCP read without exposing the token t
       await new Promise<void>(close => server.close(() => close()));
     });
     const model = await fixture(t, (_request, index) => index === 1
-      ? { type: "tool_use", name: "mcp__github-read__issue_read", id: "toolu_read_fixture_issue", input: {} }
+      ? { type: "tool_use", name: "mcp__github-read__" + toolName, id: "toolu_read_fixture_issue", input: {} }
       : { type: "text", text: "Issue read by Control" });
     const credentialFile = join(model.dataDir, "credential");
     await writeFile(credentialFile, token);
-    const options = buildSessionOptions({ ...model, role: "control", env: {
+    const options = buildSessionOptions({ ...model, role, env: {
       ...model.env, CC_BOT_GITHUB_READ_TOKEN_FILE: credentialFile, ENABLE_TOOL_SEARCH: "false"
     } });
     const mcp = options.mcpServers?.["github-read"];
@@ -132,13 +133,13 @@ test("official SDK calls the authenticated MCP read without exposing the token t
       return spawn(command, args, { cwd, env, stdio: "pipe" });
     };
     let result: string | undefined;
-    for await (const event of query({ prompt: "Read the fixture issue with the MCP tool.", options })) {
+    for await (const event of query({ prompt: "Read the fixture GitHub evidence with the native MCP tool.", options })) {
       assert.equal(JSON.stringify(event).includes(token), false);
       if (event.type === "result" && event.subtype === "success") result = event.result;
     }
     assert.ok(spawnChecked);
     assert.ok(credentialsMatched.length >= 3 && credentialsMatched.every(Boolean));
-    assert.deepEqual(called, ["issue_read"]);
+    assert.deepEqual(called, [toolName]);
     assert.equal(result, "Issue read by Control");
     assert.match(JSON.stringify(model.requests), new RegExp(marker));
     assert.equal(JSON.stringify(model.requests).includes(token), false);

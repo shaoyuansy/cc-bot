@@ -92,7 +92,7 @@ export function buildSessionOptions({
     throw new TypeError("workspace and dataDir must be absolute paths");
   }
   const { CC_BOT_GITHUB_READ_TOKEN_FILE: githubReadTokenFile, ...sessionEnv } = env;
-  const githubCredential = role === "control" && !relayOnly
+  const githubCredential = role !== "router" && !relayOnly
     ? loadGitHubReadCredential(githubReadTokenFile) : undefined;
   const profile = roles[role];
   const secretReadRules = githubReadTokenFile && isAbsolute(githubReadTokenFile)
@@ -101,7 +101,7 @@ export function buildSessionOptions({
   const instructions = relayOnly
     ? "You are Control's internal publisher. The application selected the internal recipient. Call SendMessage with the supplied recipient and handoff reference, then stop after the native tool result."
     : [profile.instructions, githubCredential
-      ? "To verify evidence from an authorized GitHub repository, use the GitHub read-only tools for repository files, issues, pull requests, and Actions run or job records. Cite the record checked; a build alone is not a deployment."
+      ? "Use the native GitHub tools directly for file, Issue, PR and Actions evidence in the authorized repository. Use them if the local workspace has no checkout or a shell command cannot run. Distinguish an actual GitHub response from a local permission denial. Cite the record; a build alone is not deployment evidence."
       : undefined, guidance].filter(Boolean).join("\n");
   return {
     cwd: workspace,
