@@ -13,6 +13,7 @@ import { windowCategories } from "./console/context-window.ts";
 import { createSdkFailureDiagnostics } from "./console/failures.ts";
 import type { ConsoleEvent, ConsoleSnapshot } from "./console/index.ts";
 import type { ConsoleHistory } from "./console/history.ts";
+import { nativeReplyText } from "./console/web-sessions.ts";
 import type { PeerPublisherProgress, RoleRunOptions, RoleResult } from "./role-runner.ts";
 import { workPermissionEvidence, type Role } from "./runtime.ts";
 import type { RouterMemoryChange } from "./knowledge/index.ts";
@@ -695,10 +696,36 @@ export class CCApplication {
     while (this.#inFlight.size) await Promise.all(this.#inFlight.values());
   }
 
+  readonly #legacyDeliveryChecks = new Set<string>();
+
+  async #confirmRecordedDelivery(receipt: RecordedReceipt, pending: DeliveryReceipt): Promise<DeliveryReceipt | undefined> {
+    const task = this.ledger.task(receipt.taskId);
+    if (pending.channel !== "dingtalk" || pending.state !== "unknown" || pending.providerId || pending.messageId || receipt.fileAttached ||
+        task?.phase !== "completed" || task.review?.accepted !== true || task.work?.eventId !== receipt.workEventId ||
+        !inConversation(pending, receipt.source) || pending.originalReplyTo !== receipt.source.messageId) return;
+    const send = this.#recordedEvent("send:" + receipt.id);
+    const sentAt = send?.taskId === task.id ? Date.parse(send.at) : NaN;
+    if (!send || !Number.isFinite(sentAt)) return;
+    let expected = pending.sentText;
+    if (!expected) {
+      if (this.#legacyDeliveryChecks.has(receipt.id) || !send.traceId || !task.sessions.router) return;
+      // Old receipts dropped the sent body. Recover only the SDK call tied to this exact outbound event.
+      this.#legacyDeliveryChecks.add(receipt.id);
+      const events = this.#options.eventHistory?.page(send.id, send.traceId).events ?? [];
+      const call = events.find(e => e.role === "router" && e.kind === "tool.call" && e.label === "StructuredOutput");
+      if (!call?.callId || !(sentAt - Date.parse(call.at) >= 0 && sentAt - Date.parse(call.at) <= 2000) ||
+          !events.some(e => e.role === "router" && e.kind === "tool.result" && e.callId === call.callId && e.state === "completed")) return;
+      expected = await nativeReplyText(this.#options.dataDir, task.sessions.router, call.callId, Date.parse(call.at)).catch(() => undefined);
+    }
+    return expected ? this.channels.store.confirmObservedReply(receipt.id, expected, sentAt) : undefined;
+  }
+
   async reconcileDeliveries(onFollowUp?: () => void) {
     for (const receipt of this.ledger.pendingDeliveries()) {
       if (receipt.outcome !== "sent") {
-        const current = await this.channels.refresh(receipt.id, this.#options.abortController?.signal);
+        let current = await this.channels.refresh(receipt.id, this.#options.abortController?.signal);
+        if (current?.state === "unknown" && !this.#options.abortController?.signal.aborted)
+          current = await this.#confirmRecordedDelivery(receipt, current) ?? current;
         if (current?.state === "failed") {
           this.ledger.recordReceipt({ ...receipt, outcome: "failed", at: new Date().toISOString() }, true);
           this.#observedReceipt(receipt.id, "delivery", "failed", receipt.taskId);

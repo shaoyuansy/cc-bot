@@ -394,6 +394,26 @@ export class ChannelStore {
     return rows.map(row => JSON.parse(row.body) as DeliveryReceipt);
   }
 
+  confirmObservedReply(id: string, text: string, sentAt: number): DeliveryReceipt | undefined {
+    const prior = this.receipt(id);
+    if (!prior || prior.channel !== "dingtalk" || prior.state !== "unknown" || prior.messageId || prior.providerId ||
+        !prior.originalReplyTo || !text.trim() || !Number.isSafeInteger(sentAt)) return;
+    const candidates = this.#db.prepare(`SELECT inbox.message_id FROM channel_inbox AS inbox
+      WHERE channel = ? AND conversation_id = ? AND kind = 'message' AND NOT (${superseded("inbox")})
+        AND received_at >= ? AND received_at <= ? AND json_extract(body, '$.own') = 1
+        AND json_extract(body, '$.replyTo') = ?
+        AND coalesce(json_extract(body, '$.replyToConversationId'), conversation_id) = conversation_id
+        AND trim(json_extract(body, '$.text')) = ? LIMIT 2`).all(
+      prior.channel, prior.conversationId, sentAt, sentAt + echoReceiptWindowMs, prior.originalReplyTo, text.trim()
+    ) as { message_id: string }[];
+    const messageId = candidates.length === 1 ? candidates[0]?.message_id : undefined;
+    if (!messageId || this.#ownMessage({ channel: prior.channel, conversationId: prior.conversationId, messageId })) return;
+    const { echoCheckUntil: _expires, ...retained } = prior;
+    const confirmed: DeliveryReceipt = { ...retained, state: "sent", messageId, sentText: text };
+    this.record(confirmed);
+    return confirmed;
+  }
+
   pendingProviderReceipts(after: string, limit: number): string[] {
     const rows = this.#db.prepare(`SELECT id FROM channel_receipt
       WHERE id > ? AND json_extract(body, '$.state') IN ('pending', 'unknown')
