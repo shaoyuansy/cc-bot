@@ -155,6 +155,7 @@ const dispatchGuide = [
   "For a progress question, combine the active request and its conversation or quote with matching task status, Work findings, review, and delivery receipts. Answer what's done and what's still needed. Ask Control to find missing facts across the available refs and keywords, not the requester to find task IDs. Distinguish live Work notes from checked results. If a fact is still missing, say which one. A question alone does not reopen Work.",
   "For a continuation after a status check, treat the completed check as evidence, not as completion of the underlying work. Use available quoted history and the task ledger to identify what remains before asking for details.",
   "If the request directs an operation on an existing task but the target needs research, choose control and specify controlAction. Use close with a reason, follow_up with the full plan, work with the approved continuation or supplement in instruction, and delivered only to register an already confirmed final delivery. Control can resolve and apply the decision without asking you to repeat it. No controlAction for a status question.",
+  "Use a prerequisite only for a different task with a real ledger ID. For an external Issue or a situation that lacks a separate ledger task, use a timed check with the owner and what to verify.",
   "When asked what someone said or posted, or to find or summarize messages from a time range, use existing conversation evidence if sufficient; otherwise choose control and set channelHistory to the requested time window in the current conversation. Tell Control who or what to look for in instruction. Use the contact index to resolve a known name or nickname, and anchor relative dates to the original request time (Beijing UTC+08:00 unless the user specifies otherwise). No task lookup is required for a plain message-history question. Do not ask for pasted history before trying the available channel history. An empty result, an unsupported channel, and a failed read are different facts.",
   "Use one Control for normal progress, message history, and task or receipt lookups. It receives the relevant ledger, conversation, and receipt evidence together. Select multiple controlChecks only for a genuinely complex request needing separate independent analysis. Those Controls exchange evidence directly; Router makes the decision from their combined result.",
   "For new work, write a brief acknowledgment in the requester's language in text. When enough is known, include a natural estimated completion in that acknowledgment and return expectedAt as an ISO timestamp with timezone for the ledger. Use the requested deadline if feasible; clarify scope instead of making up an estimate.",
@@ -539,7 +540,7 @@ export class CCApplication {
       if (action.action === "close" || action.action === "follow_up") {
         const updated = this.ledger.record(task.id, action.action === "close"
           ? { id: eventId, kind: "close", reason: action.reason ?? entry.message.text }
-          : { id: eventId, kind: "follow-up", plan: action.plan });
+          : { id: eventId, kind: "follow-up", plan: this.ledger.resolveFollowUp(task.id, action.plan) });
         return { outcome: "applied", task: readback(updated) };
       }
       if (action.action === "delivered") {
@@ -641,7 +642,7 @@ export class CCApplication {
       if (notice.kind === "schedule") { this.ledger.applyScheduledTaskDecision(notice, event); return notice; }
       this.ledger.record(task.id, event);
     } else if (task && decision.action === "follow_up" && decision.followUp) {
-      const event = { kind: "follow-up", plan: decision.followUp } as const;
+      const event = { kind: "follow-up", plan: this.ledger.resolveFollowUp(task.id, decision.followUp) } as const;
       if (notice.kind === "schedule") { this.ledger.applyScheduledTaskDecision(notice, event); return notice; }
       this.ledger.record(task.id, event);
     }
@@ -872,7 +873,7 @@ export class CCApplication {
         attachments, citations: [requestReference(entry)], history: this.#sourceHistory(entry)
       }, traceId)) this.#startWork(task, instruction, undefined, attachments, traceId, undefined, undefined, [entry]);
     } else if (decision.action === "follow_up" && task && decision.followUp) {
-      this.ledger.record(task.id, {kind:"follow-up",plan:decision.followUp});
+      this.ledger.record(task.id, {kind:"follow-up",plan:this.ledger.resolveFollowUp(task.id, decision.followUp)});
       if (decision.text) await this.#reply(source, decision.text, operation + ":reply", task, false, undefined, traceId);
     } else if (decision.action === "assist" && decision.assistance) {
       task ??= this.ledger.createTask({ id: operation, title: decision.title ?? text.slice(0, 120), source });
@@ -1514,7 +1515,7 @@ export class CCApplication {
     } else if (delivery.action === "close") {
       this.ledger.record(task.id, {kind:"close",reason:delivery.instruction ?? delivery.text ?? "Internal work complete"});
     } else if (delivery.action === "follow_up" && delivery.followUp) {
-      this.ledger.record(task.id, {kind:"follow-up",plan:delivery.followUp});
+      this.ledger.record(task.id, {kind:"follow-up",plan:this.ledger.resolveFollowUp(task.id, delivery.followUp)});
     } else if (delivery.action === "assist" && task.source && delivery.assistance) {
       await this.#assist(judged, task.source, delivery.assistance, work.eventId + ":assistance", traceId);
     }

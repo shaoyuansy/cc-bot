@@ -229,6 +229,12 @@ export class TaskLedger {
       && !this.#db.prepare("SELECT 1 FROM due_acknowledgements WHERE id=?").get(notice.id);
   }
 
+  resolveFollowUp(taskId: string, plan: FollowUp): FollowUp {
+    if (plan.kind !== "prerequisite" || (plan.taskId !== taskId && this.task(plan.taskId))) return plan;
+    const { nextStep, assignee, checkAt } = plan;
+    return { kind: "time", nextStep, assignee, checkAt };
+  }
+
   record(taskId: string, event: TaskEvent): Task {
     return this.#transaction(() => this.#record(this.#requireTask(taskId), event));
   }
