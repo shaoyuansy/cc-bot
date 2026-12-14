@@ -17,6 +17,8 @@ export class ConsoleHistory {
   readonly #scopeTask: StatementSync;
   readonly #contextScope: StatementSync;
   readonly #contextTask: StatementSync;
+  readonly #compactScope: StatementSync;
+  readonly #compactTask: StatementSync;
   #writeFailed = false;
 
   constructor(path: string) {
@@ -47,6 +49,9 @@ export class ConsoleHistory {
          json_extract(event, '$.usage.cacheWriteTokens') > 0)))`;
     this.#contextScope = this.#db.prepare(`SELECT event FROM console_events WHERE json_extract(event, '$.role') = ? AND ${context} ORDER BY seq DESC LIMIT 60`);
     this.#contextTask = this.#db.prepare(`SELECT event FROM console_events WHERE json_extract(event, '$.taskId') = ? AND json_extract(event, '$.role') = ? AND ${context} ORDER BY seq DESC LIMIT 60`);
+    const autoCompact = "json_extract(event, '$.compact.trigger') = 'auto' AND json_extract(event, '$.compact.beforeTokens') > 0";
+    this.#compactScope = this.#db.prepare(`SELECT event FROM console_events WHERE json_extract(event, '$.role') = ? AND ${autoCompact} ORDER BY seq DESC LIMIT 1`);
+    this.#compactTask = this.#db.prepare(`SELECT event FROM console_events WHERE json_extract(event, '$.taskId') = ? AND json_extract(event, '$.role') = ? AND ${autoCompact} ORDER BY seq DESC LIMIT 1`);
     this.#event = this.#db.prepare("SELECT event FROM console_events WHERE id = ?");
     this.#receiptEvents = this.#db.prepare(`SELECT id, json_extract(event, '$.kind') AS kind, json_extract(event, '$.at') AS at
       FROM console_events WHERE id GLOB 'receipt:*' ORDER BY seq DESC LIMIT 400`);
@@ -97,6 +102,8 @@ export class ConsoleHistory {
 
   contextEvents(role: "router" | "work", taskId?: string): ConsoleEvent[] {
     const rows = taskId ? this.#contextTask.all(taskId, role) : this.#contextScope.all(role);
+    const compact = taskId ? this.#compactTask.get(taskId, role) : this.#compactScope.get(role);
+    if (compact) rows.push(compact);
     return rows.map(row => JSON.parse(row.event as string) as ConsoleEvent);
   }
 
