@@ -651,6 +651,10 @@ test("temporary review returns to original Work by SDK input and leaves a busy R
       assert.doesNotMatch(current, /Relay the already recorded Work result/);
       if (current.includes("Address this review in the original Work")) {
         assert.match(all, /Initial result preserved/);
+        assert.match(current, /Prior Work report[^<]+Initial result preserved/);
+        assert.match(current, /Complete the original task/);
+        assert.match(current, /Recorded requirement update: Keep the original evidence time window/);
+        assert.doesNotMatch(current, /Unlinked unrelated text/);
         assert.match(current, /Verify the missing criterion/);
         assert.doesNotMatch(current, /decoy payload/);
         enteredOriginalWork.resolve();
@@ -667,6 +671,18 @@ test("temporary review returns to original Work by SDK input and leaves a busy R
       assert.ok(approved || current.includes("Initial result preserved"));
       reviewedWork.push(approved ? "Full verified result" : "Initial result preserved");
       if (approved) approvedReview.resolve();
+      else {
+        const task = ledger.tasks()[0]!;
+        for (const [messageId, text] of [
+          ["linked-update", "Keep the original evidence time window."],
+          ["irrelevant-peer", "Unlinked unrelated text."]
+        ] as const) {
+          const source = {channel:"fixture",conversationId:"work-room",messageId};
+          channels.receive({...source, senderId:"operator", text, kind:"message", revision:"1", occurredAt:Date.now()});
+          if (messageId === "linked-update") ledger.record(task.id,{kind:"add-source",source,requirement:true});
+        }
+        store.acknowledge(store.nextBatch(2).map(entry => entry.sequence));
+      }
       return {type:"tool_use",id:"toolu_recorded_review",name:"StructuredOutput",
         input:{accepted:approved,reason:approved?"Verified":"Verify the missing criterion."}};
     }
