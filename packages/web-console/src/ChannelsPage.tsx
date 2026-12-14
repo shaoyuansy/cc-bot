@@ -42,8 +42,8 @@ function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingress
   const [open, setOpen] = useState(false);
   const plugins = useResource<ChannelSettings>(editing ? null : '/settings/channels');
   const [type, setType] = useState(''), [customBusy, setCustomBusy] = useState(false);
-  // Web Console is the built-in web entry, not an addable channel type.
-  const addablePlugins = plugins.data?.items.filter(item => item.type !== 'web-console');
+  // Web is built in and DingTalk already has its own option below.
+  const addablePlugins = plugins.data?.items.filter(item => item.type !== 'web-console' && item.type !== 'dingtalk-dws');
   const selectedPlugin = addablePlugins?.find(item => item.type === type);
   const showingDingtalk = editing || type === 'dingtalk-dws';
   const [draft, setDraft] = useState(() => ({ ...emptyChannel(), channelId: channelId ?? '' }));
@@ -190,8 +190,8 @@ function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingress
   const reset = () => { setDraft(emptyChannel()); setErrors({}); setError(null); setFeedback(''); setSaved(false); setUnknownSave(null); };
   return <>
     {editing ? <ActionMenu label={`渠道操作：${channelId}`} actions={[{ label: '编辑配置', onSelect: openDialog, disabled: !managed && channelStatus?.configurationSource === 'runtime', description: !managed && channelStatus?.configurationSource === 'runtime' ? '此渠道由运行配置管理。' : undefined },
-      ...(onIngress && channelStatus ? [{ label: ingressPending ? '核对接收状态' : ingressAction(channelStatus), onSelect: onIngress, disabled: !ingressPending && !!ingressUnavailable(channelStatus), description: ingressPending ? '上次操作结果未确认，只读核对后才能继续。' : ingressUnavailable(channelStatus) }] : []),
-      ...(onDelete || managed ? [{ label: '删除渠道', onSelect: onDelete ?? (() => {}), danger: true, disabled: managed || channelStatus?.configurationSource === 'runtime', description: managed || channelStatus?.configurationSource === 'runtime' ? '此渠道由运行配置管理。' : undefined }] : [])]} />
+      ...(onIngress && channelStatus ? [{ label: ingressPending ? '核对接收状态' : ingressAction(channelStatus), onSelect: onIngress, disabled: !ingressPending && !!ingressUnavailable(channelStatus), description: managed ? undefined : ingressPending ? '上次操作结果未确认，只读核对后才能继续。' : ingressUnavailable(channelStatus) }] : []),
+      ...(onDelete || managed ? [{ label: '删除渠道', onSelect: onDelete ?? (() => {}), danger: true, disabled: managed || channelStatus?.configurationSource === 'runtime', description: !managed && channelStatus?.configurationSource === 'runtime' ? '此渠道由运行配置管理。' : undefined }] : [])]} />
       : <button ref={addTriggerRef} type="button" className="channel-card channel-card--add" aria-haspopup="dialog" onClick={event => openDialog(event.currentTarget)}>
           <span className="channel-symbol" aria-hidden="true"><RiAddLine size={21} /></span><span>添加渠道</span>
         </button>}
