@@ -110,14 +110,14 @@ export interface Overview { tasks: Page<Task> | null; running: Page<Task> | null
 
 export interface MemoryProvenance {channelId?: string;conversationId?: string;conversationName?: string;conversationType?: 'chat'|'chat-room';conversationKey?: string;taskId?: string;taskTitle?: string;messageId?: string;resolvedFrom?: string}
 export interface EvolutionItem {
-  id: string; kind: 'memory' | 'skill'; name: string; summary?: string; scope: 'bot'|'personal'|'group'|'project';
+  id: string; kind: 'memory' | 'skill' | 'contact'; name: string; summary?: string; scope: 'bot'|'personal'|'group'|'project';
   status: 'applied'|'candidate'|'disabled'|'invalid'|'shadowed'|'undiscovered'|'unsupported'; temperature?: 'hot' | 'cold'; revision: string | number; updatedAt: string | null; taskId?: string;
   origin?: 'installed'|'learned';location?:string;modelUseCount?:number|null;userUseCount?:number|null;fileReadCount?:number|null;lastUsedAt?:string|null;updatedSinceUse?:boolean;
   memoryUse?:{readCount:number;searchCount:number;lastAccess?:{counter:string;at:string;provenance:MemoryProvenance|null}|null}|null;
   provenance?:MemoryProvenance|null;origins?:MemoryProvenance[];taskIds?:string[];migration?:{conflict?:boolean};
 }
 export interface EvolutionBody {
-  id: string; name: string; kind: 'memory' | 'skill'; revision: string | number;
+  id: string; name: string; kind: 'memory' | 'skill' | 'contact'; revision: string | number;
   current: {text: string; updatedAt: string | null; revision: string | number};
   previous: {text: string; updatedAt: string | null; revision: string | number} | null;
   comparison: {basis?: 'observed' | 'saved'; status: 'available' | 'no_previous'; reason?: 'not_recorded' | 'new_entry' | 'unsafe_previous'; added: number; removed: number; lines: {type: 'unchanged' | 'added' | 'removed'; text: string}[]};

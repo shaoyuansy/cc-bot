@@ -136,7 +136,7 @@ const indexLinks = (text: string) => text.split(/\r?\n/).flatMap(line => {
   catch { return []; }
 });
 
-export async function inventory(memoryIndex: string, skillsDir: string) {
+export async function inventory(memoryIndex: string, skillsDir: string, contactsIndex?: string) {
   const memoryRoot = dirname(memoryIndex);
   const read = async (file: string) => {
     const stat = await lstat(file).catch((error: NodeJS.ErrnoException) => {
@@ -156,7 +156,7 @@ export async function inventory(memoryIndex: string, skillsDir: string) {
     // Do not use a Markdown link to follow a symlink out of the indexed library.
     return actual === expected ? read(actual) : undefined;
   };
-  const row = (kind: "memory" | "skill", key: string, fallback: string, content: NonNullable<Awaited<ReturnType<typeof read>>>, categories: string[] = [], index?: {label: string; description?: string}) => {
+  const row = (kind: "memory" | "skill" | "contact", key: string, fallback: string, content: NonNullable<Awaited<ReturnType<typeof read>>>, categories: string[] = [], index?: {label: string; description?: string}) => {
     const {text, updatedAt} = content;
     const lines = text.split(/\r?\n/);
     return { text, data: {
@@ -200,7 +200,29 @@ export async function inventory(memoryIndex: string, skillsDir: string) {
     const content = await read(join(skillsDir, name, "SKILL.md"));
     return content ? row("skill", name, name, content) : undefined;
   }));
-  return { categories, files: [...flat.values(), ...installed.filter(x => x !== undefined)] };
+  const contacts = new Map<string, ReturnType<typeof row>>();
+  if (contactsIndex) {
+    const contactsRoot = await realpath(dirname(contactsIndex));
+    const indexFile = join(contactsRoot, "index.md");
+    const contactsList = await read(indexFile);
+    for (const link of indexLinks(contactsList?.text ?? "")) {
+      if (!/^people\/[^/\\]+\.md$/.test(link.path)) continue;
+      const file = join(contactsRoot, link.path);
+      const actual = await realpath(file).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
+        throw error;
+      });
+      if (actual !== file || contacts.has(file)) continue;
+      const content = await read(file);
+      if (!content) continue;
+      // The generated channel identity is for internal matching, not part of the human-readable profile.
+      if (/^observed-[a-f0-9]{64}\.md$/.test(basename(file))) {
+        content.text = content.text.replace(/(?:^|\r?\n)Channel identity \(provider metadata\):\r?\n\r?\n {4}\{"channel":[^\r\n]+\}\r?\n?/, "\n").trimEnd();
+      }
+      contacts.set(file, row("contact", link.path, link.label, content, [], link));
+    }
+  }
+  return { categories, files: [...flat.values(), ...installed.filter(x => x !== undefined), ...contacts.values()] };
 }
 
 

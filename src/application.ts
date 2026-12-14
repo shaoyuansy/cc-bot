@@ -25,7 +25,7 @@ export interface ApplicationOptions extends Omit<RoleRunOptions, "role" | "resum
   channels: ChannelGateway;
   modelForRole?: (role: Role) => Pick<RoleRunOptions, "model" | "env" | "effort">;
   ledger: TaskLedger;
-  resources?: (role: Role) => Promise<{ sdk: RoleRunOptions["resources"]; indexes?: string[]; hooks?: RoleRunOptions["hooks"]; principles?: readonly RolePrinciple[]; operatorPrinciples?: string; memoryDirectory?: string }>;
+  resources?: (role: Role) => Promise<{ sdk: RoleRunOptions["resources"]; indexes?: string[]; hooks?: RoleRunOptions["hooks"]; principles?: readonly RolePrinciple[]; operatorPrinciples?: string; memoryDirectory?: string; contactFacts?: (message: string) => readonly string[] }>;
   run?: typeof runRole;
   stageRouterMemory?: (changes: readonly RouterMemoryChange[]) => Promise<void>;
   eventHistory?: ConsoleHistory;
@@ -2416,6 +2416,10 @@ export class CCApplication {
     const resources = await this.#options.resources?.(role);
     if (role === "router" && !input.relay && resources?.operatorPrinciples !== undefined)
       turn = { ...turn, operatorPrinciples: resources.operatorPrinciples };
+    if (role === "router" && !input.relay) {
+      const contactFacts = resources?.contactFacts?.(turn.message) ?? [];
+      if (contactFacts.length) turn = { ...turn, currentFacts: [...turn.currentFacts ?? [], ...contactFacts] };
+    }
     if (preparingAt !== undefined) {
       this.#event("router.resources", "Application prepared Router resources", role, input.taskId,
         Math.round(performance.now() - preparingAt), { traceId: input.traceId });
