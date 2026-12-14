@@ -86,7 +86,7 @@ test("Router asks before Work, records only confirmed assistance and associates 
   await service.app.poll();
   const task = service.ledger.tasks().find(task => task.title === "Original release")!;
   assert.equal(task.source?.messageId, "known-quote");
-  assert.equal(sends.length, 2);
+  assert.equal(sends.length, 5);
   assert.equal(sends[0].conversationId, source.conversationId);
   assert.deepEqual(sends[0].mentions, ["helper"]);
   assert.equal(sends[0].replyTo, undefined);
@@ -95,7 +95,12 @@ test("Router asks before Work, records only confirmed assistance and associates 
   for (const title of ["Invented recipient", "Unrelated recipient", "Bot echo recipient"]) {
     const rejected = service.ledger.tasks().find(task => task.title === title)!;
     assert.equal(rejected.followUp, undefined);
-    assert.equal(rejected.interruption?.reason, "assistance-failed");
+    assert.equal(rejected.phase, "closed");
+    assert.equal(rejected.interruption, undefined);
+    const report = sends.find(send=>send.replyTo===rejected.source?.messageId);
+    assert.equal(report?.conversationId,source.conversationId);
+    assert.match(report?.text??"",/协助请求没有发出/);
+    assert.equal(report?.mentions?.length??0,0);
   }
   assert.equal(task.work, undefined);
   assert.equal(task.followUp, undefined);
@@ -109,7 +114,7 @@ test("Router asks before Work, records only confirmed assistance and associates 
   verified = true;
   service = open();
   await service.app.reconcileAssistance();
-  assert.equal(sends.length, 2);
+  assert.equal(sends.length, 5);
   assert.deepEqual(service.ledger.task(task.id)?.followUp?.plan, { kind: "person", receiptId: sends[0].id,
     assignee: "helper", nextStep: assistance.nextStep, checkAt: assistance.checkAt });
   assert.equal(service.ledger.task(task.id)?.phase, "queued");
@@ -121,6 +126,42 @@ test("Router asks before Work, records only confirmed assistance and associates 
   assert.equal(JSON.parse(assistanceReplyEvidence[0]).id, task.id);
   await service.app.reconcileAssistance();
   assert.equal(service.ledger.events(task.id).filter(event => event.kind === "follow-up").length, 1);
+});
+
+test("a reviewed blocker without a named contact reports to the original request and closes", async t => {
+  const dir = await mkdtemp(join(tmpdir(),"cc-unassigned-assistance-"));
+  const ledger = new TaskLedger(join(dir,"tasks.sqlite"));
+  const store = new ChannelStore(join(dir,"channels.sqlite"));
+  const sends: SendIntent[] = [];
+  const channels = new ChannelGateway({store,adapters:[{id:"fixture",async send(intent){
+    const task = ledger.tasks()[0];
+    assert.equal(task?.phase,"completed","the report is sent before recording closure");
+    sends.push(intent);
+    return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"blocked-receipt"};
+  }}]});
+  t.after(async()=>{store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
+  const report = "已核对历史记录。剩余问题需要外部协助，目前没有能确认的联系人，故障本身尚未解决。";
+  const app = new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:async ({role,guidance},turn)=>{
+    if(role==="work")return {...decision(undefined),sessionId:"work",text:"Read-only checks done; cannot identify the helper."};
+    if(role==="review")return {...decision({accepted:true,reason:"Verified partial findings"}),sessionId:"review"};
+    assert.match(guidance??"",/External help requires an identified, reachable person/);
+    if (turn.objective.includes("passed temporary review")) {
+      assert.match(turn.objective,/choose close with blockedReport/);
+      return decision({action:"close",blockedReport:report,instruction:"No confirmed external contact"});
+    }
+    return decision({action:"work",title:"Blocked fixture",instruction:"Check available sources"});
+  }});
+  channels.receive(incoming("original-blocked","Check the issue"));
+  await app.poll();
+  await app.waitForWork();
+  assert.deepEqual(sends.map(x=>[x.conversationId,x.replyTo,x.text]),[[source.conversationId,"original-blocked",report]]);
+  const task = ledger.tasks()[0];
+  assert.equal(task?.phase,"closed");
+  assert.equal(task?.closure?.reason,"No confirmed external contact");
+  assert.equal(task?.followUp,undefined);
+  assert.equal(task?.delivery,undefined);
+  assert.equal(ledger.receipt(sends[0]!.id)?.outcome,"sent");
+  assert.equal(await app.patrol(date(35)),undefined);
 });
 
 test("patrol hands Router the due predecessor facts and resumes the original Work", async t => {

@@ -46,6 +46,7 @@ type Decision = {
   taskId?: string;
   closeTaskIds?: string[];
   beforeCloseText?: string;
+  blockedReport?: string;
   title?: string;
   instruction?: string;
   expectedAt?: string;
@@ -78,6 +79,7 @@ const decisionSchema = {
       description: "For close only: exact ledger IDs of all confirmed tasks the requester wants closed. The reply text is sent after the closure is recorded, so say what is closed, not what you will close." },
     beforeCloseText: { type: "string",
       description: "For close only: a short acknowledgment sent before recording the closure, when the requester asks whether missing evidence is now readable and the original closure can proceed." },
+    blockedReport: { type: "string", description: "With close: final original-channel report of what was verified, what is blocked, and that no specific reachable external helper was identified. Do not claim success." },
     progressText: { type: "string", description: "Optional immediate reply for a user request that needs a longer Control lookup. Say what you are actually checking or what is already known, not just received. This is not the result; return a substantive answer after the lookup separately." },
     instruction: { type: "string" }, expectedAt: { type: "string" }, outboundQuery: { type: "string" },
     runtimeAccess: { type: "boolean", description: "For a Control verification of current CC Bot access after a reported permission change or earlier denial. Checks current runtime settings and the linked workspace read, never reruns a denied command." },
@@ -186,6 +188,8 @@ const reviewSchema = {
 
 const approvalEvidenceGuide = "Separate verified tool permission denials, pending approval requests, and blockers mentioned only in a Work report. A denial is not a pending request. Review acceptance of a partial report is not proof of its unverified claims. If no actual actionable approval link or request ID exists, never ask the requester to look for an approval screen or record. Report the specific blocked scope and any verified findings separately. Continue safe independent read-only checks within the task's authorization; do not repeat a denied action or use another tool to perform that same action. If someone reports that access changed and asks you to check again, compare the current Bot runtime facts with what they changed. A past denial cannot prove present access; verify a distinct, harmless operation relevant to the task with an already authorized native read when available. Continue the same task with independent unblocked steps. If the requested scope still cannot be tested, state exactly which scope is unverified; do not claim it is either fixed or permanently blocked.";
 
+const externalAssistanceGuide = "Finish any authorized checks that can run now before deciding the disposition. External help requires an identified, reachable person: use the contact index and Control evidence to find the specific person, then use assist with their observed recipientRef. A team name, role, unidentified owner, or the Bot itself is not a person to wait for. Only a confirmed assistance message allows waiting for that person's answer. If no such person can be identified after checking, choose close with blockedReport (verified findings, exact remaining blocker and no named reachable helper). The Host reports back on the original request and closes the assignment without claiming the underlying issue was fixed. Do not create a follow-up timer or prerequisite to wait for an unknown person or to repeat the same query later. A separate real prerequisite or actual time condition still uses follow_up.";
+
 const replyJudgment = "Decide whether this particular message needs a reply from its intent, addressee and prior outcomes. A clear request to you, direct question, request for progress, or renewed request whose earlier answer did not arrive calls for a useful reply. For a direct request, answer what is known now, acknowledge the concrete work actually started, or ask one focused question only after checking available context. If you need a longer lookup, use progressText with Control only when a useful interim update is warranted; send the substantive answer after the lookup even if there is no new finding. Do not answer on other people's behalf, acknowledge every routine supplement, or repeat a confirmed answer for unchanged duplicate chatter. An internal decision, an unconfirmed send and a final result are different things.";
 const dispatchGuide = [
   replyJudgment,
@@ -196,6 +200,7 @@ const dispatchGuide = [
   "For a progress question, combine the active request and its conversation or quote with matching task status, Work findings, review, and delivery receipts. Answer what's done and what's still needed. Ask Control to find missing facts across the available refs and keywords, not the requester to find task IDs. Distinguish live Work notes from checked results. If a fact is still missing, say which one. A question alone does not reopen Work.",
   "Own the next task decision. If any authorized implementation, verification or evidence lookup can be done now, start it with Work or Control, including read-only steps that do not depend on the remaining blocker. Do not ask the user to tell you to start again. Only record follow_up for an observed prerequisite, a real time condition, or assistance already requested; state what specifically remains.",
   approvalEvidenceGuide,
+  externalAssistanceGuide,
   "A direct follow-up such as 'Try again' to a message saying access was denied is a request to recheck current access, not a status question. Use action control with runtimeAccess true to verify current configuration and an independent read of the linked Work workspace before replying. Set taskId when the quote chain links the prior task. Do this even if historic denial appears only in quoted text, not the current task record. After Control returns the result, do not repeat the verification or replay blocked commands. State what the current check verified and what it could not verify.",
   "For a continuation after a status check, treat the completed check as evidence, not as completion of the underlying work. Use available quoted history and the task ledger to identify what remains before asking for details.",
   "When the requester tells you to stop or set aside existing work and says they will decide or tell you when to pick it up (for example: 导入导出那几项任务先放一放，之后确定了再说), close the identified tasks now. Do not just reply, keep a follow-up timer, or schedule a check. This ends the current assignment without claiming the business work was delivered. Select taskId for one task or closeTaskIds for all matching tasks explicitly covered by the request. If the target is not clear from the evidence, ask Control to identify it before confirming closure. A request to wait for a stated time or prerequisite is follow_up instead. Later explicit continuation may reopen the original task.",
@@ -706,6 +711,11 @@ export class CCApplication {
       this.#startWork(task, decision.instruction ?? task.title);
     }
     else if (task && decision.action === "close") {
+      if (decision.blockedReport?.trim()) {
+        await this.#reportAssistanceBlocker(task, decision.blockedReport, notice.id, undefined, decision.instruction);
+        this.ledger.acknowledgeDue(notice);
+        return notice;
+      }
       const event = { kind: "close", reason: decision.instruction ?? decision.text ?? "No work remains" } as const;
       if (notice.kind === "schedule") { this.ledger.applyScheduledTaskDecision(notice, event); return notice; }
       this.ledger.record(task.id, event);
@@ -1018,6 +1028,14 @@ export class CCApplication {
       task = await this.#acknowledgeWork(task, source, operation, decision, traceId);
       await this.#assist(task, task.source ?? source, decision.assistance, operation + ":assistance", traceId);
     } else if (decision.action === "close") {
+      if (decision.blockedReport?.trim()) {
+        task ??= this.ledger.createTask({ id: operation, title: decision.title ?? text.slice(0, 120), source });
+        if (!task.source) task = this.ledger.record(task.id, { kind: "add-source", source });
+        await this.#reportAssistanceBlocker(task, decision.blockedReport, operation, traceId, decision.instruction);
+        const pending = workBatch?.get(task.id);
+        if (pending && workBatch?.delete(task.id)) this.channels.acknowledge(pending.requests.map(({entry}) => entry.sequence));
+        return true;
+      }
       const selected = !explicit && decision.closeTaskIds?.length
         ? [...new Set(decision.closeTaskIds)].map(id => candidates.find(candidate => candidate.id === id))
         : [task];
@@ -1308,16 +1326,24 @@ export class CCApplication {
     return [...people];
   }
 
+  async #reportAssistanceBlocker(task: Task, text: string, operation: string, traceId?: string, reason?: string) {
+    const current = this.ledger.task(task.id) ?? task;
+    if (current.phase === "closed" || current.phase === "delivered") return;
+    const reply = current.source && await this.#reply(current.source, text, operation + ":blocked-report", current, false, undefined, traceId);
+    const reportState = !current.source ? "（无原始回复渠道）" :
+      reply?.state === "sent" && reply.messageId ? "" : "（原路汇报未确认送达，见回执）";
+    this.ledger.record(task.id, { id: operation + ":blocked-close", kind: "close", reason: (reason?.trim() || text.trim()) + reportState });
+  }
+
   async #assist(task: Task, source: SourceRef, request: Assistance, operation: string, traceId?: string) {
     const { recipientRef, text, replyTo, nextStep, checkAt } = request;
     const { channel, conversationId } = recipientRef;
     const recipientId = task.sources.some(scope => scope.channel === channel && scope.conversationId === conversationId)
       ? this.#observedRecipient(recipientRef)?.senderId : undefined;
     if (!recipientId) {
-      if (task.phase !== "closed" && task.phase !== "delivered") {
-        this.ledger.record(task.id, { id: operation + ":recipient", kind: "interrupted", reason: "assistance-failed",
-          detail: "The recipient has no observed human message in a conversation linked to this task." });
-      }
+      await this.#reportAssistanceBlocker(task,
+        "这项任务卡在外部协助：还没找到能确认身份并联系到的负责人，协助请求没有发出。本轮先收尾，问题本身还未解决。",
+        operation, traceId);
       return;
     }
     const pending = this.ledger.recordReceipt({
@@ -1731,8 +1757,9 @@ export class CCApplication {
       objective: "The attached work passed temporary review. Decide how to deliver the reviewed result to the original requester or close the internal task."
         + " Use the recorded state of this exact delivery: not-started means no final send was initiated; unknown or pending channel state is not a reason to resend."
         + " A prior acknowledgment is not a final receipt. Ask Control only for a specific fact missing from the evidence. Approval confirms this Work result, not the underlying task. If there is an actionable next step, continue the original Work now; record follow-up only when actual blockers remain."
-        + " No external send does not mean no task decision. For an internal partial report that leaves work outstanding, use follow_up with the missing evidence, owner and check time, or choose a specific independently authorized next Work step. Review the last relevant follow-up as a clue, not as an instruction to replay old actions. Do not close unfinished work or repeat a refused operation. A reviewed result cannot be settled with ignore."
-        + (progress ? " This Work answers the direct requester message recorded below. When the request asks to check now or asks for a result and a blocker still remains, use follow_up with text answering what this review actually found and what remains; this is a nonfinal reply to that request. Do not merely state the next check time." : " There is no current requester message for an interim reply; do not turn a background follow-up into an unsolicited progress message.")
+        + " " + externalAssistanceGuide
+        + " No external send does not mean no task decision. A partial report is not proof the task objective was achieved. Review past follow-ups as evidence, not instructions to repeat earlier attempts. Do not repeat a refused operation. A reviewed result cannot be settled with ignore."
+        + (progress ? " This Work answers the direct requester message recorded below. If a genuine dependency will change and a wait is appropriate, include the current findings and what remains in a nonfinal reply. If waiting has no concrete condition, report the blocker via blockedReport and close instead of stating another check time." : " There is no current requester message for an interim reply; do not turn a background follow-up into an unsolicited progress message.")
         + (judged.resultDelivery ? " A final reply uses the recorded request's delivery mode. Supply the reply text; do not repeat the file path." : verdict.artifact ? " If delivering the checked artifact, use the recorded review artifact." : ""),
       message: original?.message.text || task.title,
       currentFacts: ["Latest Work report: " + work.result, "Review conclusion: " + verdict.reason,
@@ -1838,7 +1865,8 @@ export class CCApplication {
       this.#startWork(judged, delivery.instruction, undefined, undefined, traceId,
         undefined, undefined, [], undefined, work.progressRequest);
     } else if (delivery.action === "close") {
-      this.ledger.record(task.id, {kind:"close",reason:delivery.instruction ?? delivery.text ?? "Internal work complete"});
+      if (delivery.blockedReport?.trim()) await this.#reportAssistanceBlocker(latest, delivery.blockedReport, work.eventId, traceId, delivery.instruction);
+      else this.ledger.record(task.id, {kind:"close",reason:delivery.instruction ?? delivery.text ?? "Internal work complete"});
     } else if (delivery.action === "follow_up" && delivery.followUp) {
       const updated = this.ledger.record(task.id, {kind:"follow-up",plan:this.ledger.resolveFollowUp(task.id, delivery.followUp)});
       const requester = progressEntry(updated);
