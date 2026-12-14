@@ -766,3 +766,41 @@ test("batch recovery accepts valid positions and reasks a blank reply without re
   assert.deepEqual(f.sent.map(v => [v.replyTo, v.text]), [["first","First answer"],["second","Second answer"]]);
   assert.equal(f.channels.store.pendingCount(), 0);
 });
+
+test("resident batch-shaped singleton is applied once and does not block the next message", async t => {
+  const turns: string[] = [];
+  const f = await fixture(t, async (_options, turn) => {
+    turns.push(turn.message);
+    return result("router", "", { action: "batch", decisions: [
+      { position: 1, decision: { action: "reply", text: "One reply" } }
+    ] });
+  });
+  f.channels.receive(message("single", "Single request"));
+  await f.app.poll(10);
+  await f.app.poll(10);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(f.sent.map(v => [v.replyTo, v.text]), [["single", "One reply"]]);
+  f.channels.receive(message("later", "Later request"));
+  await f.app.poll(10);
+  assert.equal(turns.length, 2);
+  assert.deepEqual(f.sent.map(v => v.replyTo), ["single", "later"]);
+  assert.equal(f.channels.store.pendingCount(), 0);
+});
+
+test("ambiguous singleton output stays visible as failed after one correction and is never replayed", async t => {
+  let turns = 0;
+  const f = await fixture(t, async () => {
+    turns++;
+    return result("router", "", { action: "batch", decisions: [
+      { position: 1, decision: { action: "reply", text: "Do not send" } },
+      { position: 2, decision: { action: "ignore" } }
+    ] });
+  });
+  const input = message("ambiguous", "Original request");
+  f.channels.receive(input);
+  await f.app.poll(10);
+  await f.app.poll(10);
+  assert.equal(turns, 2);
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.channels.store.message(input.channel, input.conversationId, input.messageId, true)?.disposition, "failed");
+});

@@ -153,6 +153,21 @@ const routerSchema = {
   }
 };
 
+const isRouterDecision = (value: unknown): value is Decision =>
+  !!value && typeof value === "object" && "action" in value &&
+  decisionSchema.properties.action.enum.some(action => action === value.action);
+
+function singleRouterDecision(output: unknown): Decision | undefined {
+  if (!output || typeof output !== "object") return undefined;
+  if ("decisions" in output && Array.isArray(output.decisions) &&
+    (!isRouterDecision(output) || (output.action === "reply" && !output.text?.trim()))) {
+    const [item] = output.decisions;
+    return output.decisions.length === 1 && item?.position === 1 && isRouterDecision(item.decision)
+      ? item.decision : undefined;
+  }
+  return isRouterDecision(output) ? output : undefined;
+}
+
 const routerSingleSchema = { ...routerSchema, properties: { ...routerSchema.properties, action: decisionSchema.properties.action } };
 const routerBatchSchema = { ...routerSchema, required: ["action", "decisions"], properties: { ...routerSchema.properties, action: { enum: ["batch"] } } };
 
@@ -880,8 +895,9 @@ export class CCApplication {
     const decisions = (response as RouterBatch | undefined)?.decisions;
     // Some backends historically mislabeled a valid per-position payload with the ordinary reply action.
     if (Array.isArray(decisions)) {
-      for (const { position, decision } of decisions) if (Number.isInteger(position) && batch[position - 1] && decision && !planned.has(position)) {
-        planned.set(position, decision);
+      for (const item of decisions) {
+        if (item && Number.isInteger(item.position) && batch[item.position - 1] &&
+          isRouterDecision(item.decision) && !planned.has(item.position)) planned.set(item.position, item.decision);
       }
     }
     return planned;
@@ -892,12 +908,16 @@ export class CCApplication {
     const { candidates, exact, quote, turn } = context;
     const traceId = traceOf(entry);
     let decision = planned ?? await this.#askRouter<Decision>(turn, undefined, { traceId }, entry.admittedAt);
-    if (decision?.action === "reply" && !decision.text?.trim()) {
-      decision = await this.#askRouter<Decision>({ ...turn, objective: "Decide what to do with this one original message. The previous decision chose reply but provided no text. For a reply include actual text; if work is needed select Work or Control; choose ignore only if no action is needed. Do not return batch decisions." },
+    if (!decision || (decision.action === "reply" && !decision.text?.trim())) {
+      const problem = decision ? "The previous decision chose reply but provided no text." :
+        "The previous output did not supply an unambiguous decision for this message.";
+      decision = await this.#askRouter<Decision>({ ...turn, objective: "Decide what to do with this one original message. " + problem +
+        " For a reply include actual text; if work is needed select Work or Control; choose ignore only if no action is needed. Do not return batch decisions." },
         undefined, { traceId });
-      if (decision?.action === "reply" && !decision.text?.trim()) {
+      if (!decision || (decision.action === "reply" && !decision.text?.trim())) {
         this.channels.store.recordFailure([entry.sequence], "failed");
-        this.#event("router.output.incomplete", "Router did not provide text for the selected reply", "router", undefined, undefined, { traceId, state: "failed" });
+        this.#event("router.output.incomplete", "Router did not produce an actionable decision; original source retained", "router",
+          undefined, undefined, { traceId, state: "failed" });
         return false;
       }
     }
@@ -1333,7 +1353,9 @@ export class CCApplication {
       try {
         const result = await this.#role("router", turn, {
           traceId: scope?.traceId, resume: this.#routerId,
-          schema: scope?.reviewDisposition ? reviewDispositionSchema : scope?.batchDecision ? routerBatchSchema : routerSingleSchema, guidance: dispatchGuide, handoff
+          // A resident SDK runner keeps the schema from its first invocation.
+          schema: !this.#options.run ? routerSchema : scope?.reviewDisposition ? reviewDispositionSchema :
+            scope?.batchDecision ? routerBatchSchema : routerSingleSchema, guidance: dispatchGuide, handoff
         });
         const changes = (result.output as RouterMemory | undefined)?.memoryChanges;
         if (Array.isArray(changes) && changes.length) {
@@ -1341,7 +1363,7 @@ export class CCApplication {
         }
         this.#routerId = result.sessionId;
         writeFileSync(join(this.#options.dataDir, "router-session"), this.#routerId);
-        return result.output as T;
+        return (scope?.batchDecision ? result.output : singleRouterDecision(result.output)) as T;
       } finally { this.#residentRelay = undefined; }
     });
     this.#routerTurn = next.catch(() => {});
