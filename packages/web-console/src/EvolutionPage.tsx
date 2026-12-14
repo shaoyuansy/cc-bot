@@ -41,11 +41,12 @@ export default function EvolutionPage({ route }: { route: URL }) {
   const closeContent = () => { restoreFocus.current = true; setSelection(null); };
   useLayoutEffect(() => { if (!selection && restoreFocus.current) { restoreFocus.current = false; opener.current?.focus(); } }, [selection]);
   // Old unfiltered links open the memory tab; the API remains backwards compatible.
-  const kind = route.searchParams.get('kind') === 'skill' ? 'skill' : 'memory';
+  const requestedKind = route.searchParams.get('kind');
+  const kind = requestedKind === 'contact' || requestedKind === 'skill' ? requestedKind : 'memory';
   const requestedOffset = Number(route.searchParams.get('offset'));
   const offset = Number.isSafeInteger(requestedOffset) && requestedOffset >= 0 ? requestedOffset : 0;
   const rawSort = route.searchParams.get('sort');
-  const sort = (['usage', 'lastUsed', 'updated'].includes(rawSort || '') ? rawSort : 'updated') as EvolutionSort;
+  const sort = (kind !== 'contact' && ['usage', 'lastUsed', 'updated'].includes(rawSort || '') ? rawSort : 'updated') as EvolutionSort;
   const direction: EvolutionDirection = route.searchParams.get('direction') === 'asc' ? 'asc' : 'desc';
   const sortQuery = `&sort=${sort}&direction=${direction}`;
   const path = `/evolution?kind=${kind}&offset=${offset}&limit=10${sortQuery}`;
@@ -84,9 +85,9 @@ export default function EvolutionPage({ route }: { route: URL }) {
   return <div className="page-content evolution-page">
     {selected && <EvolutionContent key={`${selected.id}:${selected.revision}`} item={selected} onClose={closeContent} onRefreshList={refreshList} />}
     <div hidden={!!selected}>{summary && <UsageSummary data={summary} />}</div>
-    <section className="evolution-library" aria-label="记忆与技能条目" hidden={!!selected}>
+    <section className="evolution-library" aria-label="联系人、记忆与技能条目" hidden={!!selected}>
       <div className="evolution-list-toolbar">
-        <nav className="filter-tabs" aria-label="自进化记录类型">{[['memory', '记忆'], ['skill', 'Skills']].map(([value, label]) => <a key={value} href={`#/evolution?kind=${value}${sortQuery}`} aria-current={kind === value ? 'page' : undefined} aria-controls="evolution-list-body">{label}</a>)}</nav>
+        <nav className="filter-tabs" aria-label="自进化记录类型">{[['contact', '联系人'], ['memory', '记忆'], ['skill', 'Skills']].map(([value, label]) => <a key={value} href={`#/evolution?kind=${value}${sortQuery}`} aria-current={kind === value ? 'page' : undefined} aria-controls="evolution-list-body">{label}</a>)}</nav>
         <EvolutionListActions cache={summary?.cache} sessionsRead={summary?.usageCoverage?.sessionsRead} loading={query.loading} onRefresh={refreshList} />
       </div>
       <div ref={body} id="evolution-list-body" className="evolution-list-body" aria-busy={query.loading} style={!ready && query.loading ? {minHeight: bodyHeight.current} : undefined}>
@@ -95,7 +96,7 @@ export default function EvolutionPage({ route }: { route: URL }) {
           : !ready ? query.error ? null : <EmptyState title={forbidden || revoked ? '无权查看自进化记录' : busy ? '自进化记录正在更新' : '自进化记录暂不可读'} action={!query.error ? <Button variant="secondary" onClick={query.refresh}>重新获取</Button> : undefined} />
           : <>
             {kind === 'skill' && ready.skills.inventoryComplete === false && <p className="evolution-list-notice" role="status">技能盘点不完整：{ready.skills.inventoryIssues?.join('；') || '部分资源不可读'}</p>}
-            {!ready.items.length ? <EmptyState title={offset ? '这一页已没有记录' : '暂无自进化记录'} action={offset ? <Button variant="secondary" onClick={() => changePage(0)}>返回第一页</Button> : undefined} />
+            {!ready.items.length ? <EmptyState title={offset ? '这一页已没有记录' : kind === 'contact' ? '暂无联系人' : '暂无自进化记录'} action={offset ? <Button variant="secondary" onClick={() => changePage(0)}>返回第一页</Button> : undefined} />
               : <EvolutionEntryList kind={kind} sort={sort} direction={direction} onSort={next => navigate(`/evolution?kind=${kind}&sort=${next}&direction=${next === sort && direction === 'desc' ? 'asc' : 'desc'}`)} items={ready.items} onView={(item, button) => { opener.current = button; setSelection({item, route: route.search}); }} />}
             <Pagination pageSize={10} offset={offset} total={ready.total} nextOffset={ready.nextOffset} onPage={changePage} loading={query.loading} />
           </>}

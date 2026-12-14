@@ -782,3 +782,42 @@ test("saved model role reaches the official SDK on the next service start", {tim
     assert.equal((req as any)?.model,"fixture-saved-model");
   }finally{await service.close();}
 });
+
+test("native resident Router grounds who-is-this in a contact added after the session opened", { timeout: 60000 }, async t => {
+  const question = "现在回答我，翠丝是谁";
+  const expected = "翠丝是我在钉钉里收到过消息的联系人，真实姓名和岗位还没确认。";
+  const f = await fixture(t, (request, n) => {
+    const message = JSON.stringify(request.messages.at(-1)?.content ?? "");
+    if (message.includes(question)) {
+      assert.match(message, /<current_facts>[\s\S]*Verified contact:[\s\S]*翠丝[\s\S]*钉钉[\s\S]*does not confirm/);
+      assert.doesNotMatch(message, /SYNTHETIC_PRIVATE_CONTACT_ACCOUNT|unrelated-profile/);
+    }
+    return { type:"tool_use", id:"toolu_contact_live_"+n, name:"StructuredOutput",
+      input:{action:"reply",text:message.includes(question)?expected:"Fixture first turn."} };
+  });
+  const {startService} = await import("../src/service.ts");
+  const delivered: Array<{text:string; replyTo?:string}> = [];
+  const service = await startService({...f, adapters:[{id:"fixture",async send(intent){
+    delivered.push(intent);
+    return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"fixture-out-"+delivered.length};
+  }}]});
+  const ask = async (id:string,text:string,count:number) => {
+    service.channels.receive({channel:"fixture",conversationId:"fixture-room",messageId:id,senderId:"fixture-user",kind:"message",text,occurredAt:Date.now(),revision:"1"});
+    for(let n=0;n<150 && (delivered.length<count || service.channels.store.pendingCount());n++)
+      await new Promise(resolve=>setTimeout(resolve,100));
+    assert.equal(delivered.length,count);
+  };
+  try {
+    await ask("before-contact","Open a resident Router session.",1);
+    const first = (await readFile(join(f.dataDir,"router-session"),"utf8")).trim();
+    assert.ok(first);
+    await service.knowledge.observeContactSenders([
+      {channel:"dingtalk",id:"SYNTHETIC_PRIVATE_CONTACT_ACCOUNT",name:"翠丝"},
+      {channel:"dingtalk",id:"unrelated-profile",name:"无关联系人"}
+    ]);
+    await ask("ask-contact",question,2);
+    assert.deepEqual({text:delivered[1]!.text,replyTo:delivered[1]!.replyTo},{text:expected,replyTo:"ask-contact"});
+    assert.equal((await readFile(join(f.dataDir,"router-session"),"utf8")).trim(),first);
+    assert.equal(f.requests.length,2,"no extra model turn or outreach is needed");
+  } finally { await service.close(); }
+});

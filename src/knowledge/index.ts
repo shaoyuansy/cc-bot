@@ -35,6 +35,36 @@ const memoryReadGuidance = "When prior conventions or known facts affect the dec
 const memoryWriteGuidance = "Maintain confirmed lasting team facts during the ordinary turn with native Read, Write or Edit. Search the index first: edit the matching entry when the fact changes and add an entry only for a genuinely new durable topic. Leave unchanged facts alone; keep temporary work and compaction handoffs in the conversation or task ledger. Start with a single > lookup description and no separate title: one or two concise sentences that name the topic, when to open the record and what it helps decide; never copy or truncate Summary for the index. In the body write Summary:, **Why:**, **How to apply:**, and optional **Clues:** for useful source pointers. If the reason is not documented, say so rather than guessing. Update the record, not the generated index.";
 const contactGuidance = "When a sender, form of address or responsible person matters, use the private contacts index supplied in context without reopening it; open the matching profile only if you need details beyond the index. Distinguish namesakes using verified actor IDs and evidence, not the same display name. Put only verified identity, responsibilities and lasting preferences in one Markdown file per person; link names or identities only when verified. Correct the same file with native Edit when the person corrects a fact. Temporary assignments belong in the task ledger; do not quote or attach the private profile in a channel.";
 
+export function contactFactsForTurn(index: string, message: string): string[] {
+  const query = message.normalize("NFKC").toLowerCase();
+  const matches = new Map<string, { label: string; observedChannels: Set<string>; entries: number }>();
+  for (const line of index.split(/\r?\n/)) {
+    const found = /^- \[((?:\\.|[^\]\\])+)\]\(<(people\/[^<>]+)>\)(?: — (.*))?$/.exec(line);
+    if (!found) continue;
+    const label = found[1]!.replace(/\\([\\\[\]])/g, "$1");
+    const name = label.normalize("NFKC").trim().toLowerCase();
+    if (name.length < 2 || !query.includes(name)) continue;
+    if (/^[a-z0-9_. -]+$/.test(name)) {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\const escapeLabel = ");
+      if (!new RegExp("(^|[^a-z0-9_])" + escaped + "($|[^a-z0-9_])").test(query)) continue;
+    }
+    const record = matches.get(name) ?? { label, observedChannels: new Set<string>(), entries: 0 };
+    record.entries++;
+    if (/^people\/observed-[a-f0-9]{64}\.md$/.test(found[2]!)) {
+      const channel = /^Observed sender on ([a-z0-9_-]+);/i.exec(found[3] ?? "")?.[1];
+      if (channel) record.observedChannels.add(channel === "dingtalk" ? "钉钉" : channel);
+    }
+    matches.set(name, record);
+  }
+  return [...matches.values()].slice(0, 6).map(record => {
+    const name = JSON.stringify(record.label);
+    if (record.entries > 1) return "Contact roster has separate entries for the displayed name " + name + "; use verified context to distinguish them, do not merge or guess.";
+    return record.observedChannels.size
+      ? "Verified contact: the Bot has received messages from the display name " + name + " on " + [...record.observedChannels].join(", ") + ". This alone does not confirm their legal name, position or duties. For an identity question, answer with the known contact identity first and mark only the missing details as unknown. Do not make or discuss an unrelated outreach request."
+      : "Current contact roster contains " + name + ". If asked who this is, use the matching record and report only verified details, not an older absence or unrelated outreach.";
+  });
+}
+
 const escapeLabel = (value: string) => value.replace(/[\\\[\]]/g, "\\$&");
 const markdownPath = (value: string) => value.replace(/[%<>?#]/g, encodeURIComponent);
 

@@ -12,17 +12,17 @@ export default function EvolutionContent({ item, onClose, onRefreshList }: {
 }) {
   const [view, setView] = useState<'current' | 'changes'>('current');
   const heading = useRef<HTMLHeadingElement>(null);
-  const query = useResource<EvolutionBody>(`/evolution/items/${encodeURIComponent(item.id)}?revision=${encodeURIComponent(String(item.revision))}`);
+  const query = useResource<EvolutionBody>(`/evolution/items/${encodeURIComponent(item.id)}?revision=${encodeURIComponent(String(item.revision))}${item.kind === "contact" ? "&kind=contact" : ""}`);
   // Hide cached bodies during every revalidation, including retries after revoked access.
   const body = !query.loading && !query.error ? query.data : null;
   const rawText = body?.current.text;
   // Keep the original file available to the revision viewer, but do not repeat
   // the index description and any legacy title in the current-reading view.
-  const currentText = item.kind === 'memory'
+  const currentText = item.kind === 'contact' ? rawText?.replace(/^# [^\r\n]+\r?\n\s*/, '') : item.kind === 'memory'
     ? rawText?.replace(/^(?:# [^\r\n]+\r?\n(?:\r?\n)*)?> [^\r\n]+\r?\n(?:\r?\n)+(?=Summary:)/, '')
     : rawText;
   const code = query.error instanceof ApiError ? query.error.code : '';
-  const refreshNeeded = ['EVOLUTION_VERSION_STALE', 'EVOLUTION_ITEM_NOT_FOUND'].includes(code);
+  const refreshNeeded = ['EVOLUTION_VERSION_STALE', 'EVOLUTION_ITEM_NOT_FOUND', 'SESSION_PAGE_STALE'].includes(code);
   useEffect(() => { heading.current?.focus(); }, []);
   // The API supplies the complete ordered diff, not a cropped context window.
   let oldLine = 0, newLine = 0;
@@ -37,7 +37,7 @@ export default function EvolutionContent({ item, onClose, onRefreshList }: {
     </header>
     <div className="evolution-reader-tabs"><div className="evolution-content-switch" role="group" aria-label="内容视图">
       <Button variant="ghost" aria-pressed={view === 'current'} onClick={() => setView('current')}>当前内容</Button>
-      <Button variant="ghost" aria-pressed={view === 'changes'} onClick={() => setView('changes')}>最近差异</Button>
+      {item.kind !== "contact" && <Button variant="ghost" aria-pressed={view === 'changes'} onClick={() => setView('changes')}>最近差异</Button>}
     </div><span className="evolution-reader-updated">{body && <>更新于 <time>{dateTime(body.current.updatedAt || undefined)}</time></>}</span></div>
     <div className="evolution-content-body" aria-busy={query.loading}>
       {query.loading ? <Loading>正在读取内容…</Loading> : query.error ? <>
@@ -54,6 +54,6 @@ export default function EvolutionContent({ item, onClose, onRefreshList }: {
           </>}
       </>}
     </div>
-    <footer className="evolution-reader-footer"><EvolutionEntryMetadata item={item}/></footer>
+    {item.kind !== "contact" && <footer className="evolution-reader-footer"><EvolutionEntryMetadata item={item}/></footer>}
   </section>;
 }

@@ -6,7 +6,7 @@ import type { ChannelAdapter } from "./channels/index.ts";
 import type { DingTalkSubscriptionConfig } from "./channels/dingtalk-subscriptions.ts";
 import { TaskLedger } from "./ledger/index.ts";
 import { openModelSettings } from "./console/model-settings.ts";
-import { openKnowledge } from "./knowledge/index.ts";
+import { contactFactsForTurn, openKnowledge } from "./knowledge/index.ts";
 import { startConsole } from "./console/index.ts";
 import { consoleAssets } from "./console/web.ts";
 import { createWorkLog } from "./console/work-log.ts";
@@ -60,6 +60,7 @@ export async function startService(options: ServiceOptions) {
       return {
         sdk, indexes: [guidance, ...indexPaths.filter(path => path !== knowledge.contactsIndexPath).map(path => "Use SDK Read when needed for this index: " + path),
           ...(contactIndex ? ["Current private contacts index, one lookup entry per person. Use it directly; do not reread the index or quote it in a reply. Resolve profile links under " + knowledge.contactsDir + " and open only the relevant profile if needed.\n" + contactIndex] : [])],
+        ...(contactIndex && role === "router" && { contactFacts: (message: string) => contactFactsForTurn(contactIndex, message) }),
         hooks, memoryDirectory: knowledge.memoryDir, operatorPrinciples: role === "router" ? custom : undefined,
         principles: role === "work" && custom?.trim() ? [...principles, { text: custom, roles: ["work"] as const }] : principles
       };

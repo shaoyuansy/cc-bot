@@ -1,4 +1,4 @@
-import {RiArrowRightSLine, RiArrowUpLine, RiArrowDownLine, RiExpandUpDownLine, RiBookOpenLine, RiBrainLine} from '@remixicon/react';
+import {RiArrowRightSLine, RiArrowUpLine, RiArrowDownLine, RiExpandUpDownLine, RiBookOpenLine, RiBrainLine, RiContactsLine} from '@remixicon/react';
 import type {EvolutionItem, MemoryProvenance} from '../api';
 import {dateTime} from '../hooks';
 import {Button} from './BoardPrimitives';
@@ -10,6 +10,7 @@ const statuses: Record<EvolutionItem['status'], string> = {applied: '已应用',
 
 /** Per-entry observations only. Never infer use from modification or aggregate timestamps. */
 function lastUsedAt(item: EvolutionItem): string | null {
+  if (item.kind === "contact") return null;
   const value = item.kind === 'skill' ? item.lastUsedAt : item.memoryUse?.lastAccess?.at;
   return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null;
 }
@@ -71,6 +72,16 @@ const columns = [['usage', '使用次数'], ['lastUsed', '最近使用'], ['upda
 
 /** Metadata only. Opening a row requests the version-bound content. */
 export default function EvolutionEntryList({kind, items, onView, sort, direction = 'desc', onSort}: {kind: EvolutionItem['kind']; sort?: EvolutionSort; direction?: EvolutionDirection; onSort?: (sort: EvolutionSort) => void; items: EvolutionItem[]; onView: (item: EvolutionItem, button: HTMLButtonElement) => void}) {
+  if (kind === "contact") return <div className="evolution-table-wrap"><table className="evolution-table">
+    <caption className="sr-only">Bot 联系人名册</caption>
+    <colgroup><col className="evolution-col-entry"/><col className="evolution-col-updated"/><col className="evolution-col-action"/></colgroup>
+    <thead><tr><th scope="col">姓名</th><th scope="col" aria-sort={direction === "asc" ? "ascending" : "descending"}><button type="button" className="evolution-sort" onClick={() => onSort?.("updated")}>最近更新{direction === "asc" ? <RiArrowUpLine size={14} aria-hidden="true"/> : <RiArrowDownLine size={14} aria-hidden="true"/>}</button></th><th scope="col"><span className="sr-only">查看档案</span></th></tr></thead>
+    <tbody>{items.map(item => <tr key={item.id}>
+      <td className="evolution-entry-cell"><Button variant="ghost" className="evolution-entry-open" aria-label={"查看档案：" + item.name} onClick={event => onView(item, event.currentTarget)}><span className="evolution-item-icon" aria-hidden="true"><RiContactsLine size={18}/></span><span className="evolution-item-title">{item.name}</span></Button></td>
+      <td className="evolution-updated-cell"><span className="evolution-time-label">最近更新</span><time dateTime={item.updatedAt || undefined}>{dateTime(item.updatedAt || undefined)}</time></td>
+      <td className="evolution-action-cell"><Button variant="ghost" className="evolution-entry-action" aria-label={"打开档案：" + item.name} onClick={event => onView(item, event.currentTarget)}><RiArrowRightSLine size={17} aria-hidden="true"/></Button></td>
+    </tr>)}</tbody>
+  </table></div>;
   return <div className="evolution-table-wrap"><table className="evolution-table">
     <caption className="sr-only">Bot 公共记忆与技能，使用次数仅统计已核查会话中的有效记录。</caption>
     <colgroup><col className="evolution-col-entry"/><col className="evolution-col-temperature"/><col className="evolution-col-usage"/><col className="evolution-col-last-used"/><col className="evolution-col-updated"/><col className="evolution-col-action"/></colgroup>

@@ -5,7 +5,8 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { createWebAPI } from "../src/console/web-api.ts";
 import { inventory } from "../src/console/web.ts";
-import { openKnowledge } from "../src/knowledge/index.ts";
+import { formatTurn } from "../src/turn.ts";
+import { contactFactsForTurn, openKnowledge } from "../src/knowledge/index.ts";
 
 test("Evolution counts indexed memory bodies and filters categories and uses only index descriptions in the list", async t => {
   const dataDir = await mkdtemp(join(tmpdir(), "cc-evolution-"));
@@ -91,4 +92,54 @@ test("rebuilding the index for a titleless memory keeps a single description and
   const { files } = await inventory(knowledge.memoryIndexPath, knowledge.skillsDir);
   assert.equal(files[0]?.data.summary, description);
   assert.equal(files[0]?.text, "> " + description + "\n\n" + body);
+});
+
+
+test("演进名册分页并只在点开后展示档案，不返回观察到的内部账号", async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), "cc-evolution-contacts-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const knowledge = await openKnowledge(dataDir);
+  await knowledge.observeContactSenders([{channel:"dingtalk", id:"PRIVATE_TEST_ACTOR", name:"翠丝"}]);
+  await writeFile(join(knowledge.contactsEntriesDir, "confirmed.md"), "# 已确认联系人\n\n> 负责发布。\n\nVERIFIED_PROFILE_DETAILS\n", "utf8");
+  await knowledge.refreshIndexes();
+  await writeFile(join(dataDir,"outside.md"), "NOT_A_CONTACT");
+  const indexText = await readFile(knowledge.contactsIndexPath, "utf8");
+  await writeFile(knowledge.contactsIndexPath, indexText + "- [不在名册](<../../outside.md>)\n");
+  const { api } = createWebAPI({ dataDir, workspace:dataDir, knowledge, options:{}, adapters:[] } as Parameters<typeof createWebAPI>[0]);
+  const get = async (path: string, query: Record<string, string>) => {
+    const response = await api({ path, query:new URLSearchParams(query), method:"GET", base:"http://127.0.0.1", sessionId:"fixture", body:async()=>({}) });
+    return response?.value as { total:number; items: {id:string;name:string;revision:string;kind:string}[]; skills:{totalCount:number}; current:{text:string} };
+  };
+  const list = await get("/evolution", {kind:"contact",limit:"1"});
+  assert.equal(list.total, 2);
+  assert.equal(list.items.length, 1);
+  assert.equal(list.skills.totalCount, 0);
+  assert.doesNotMatch(JSON.stringify(list), /VERIFIED_PROFILE_DETAILS|PRIVATE_TEST_ACTOR|NOT_A_CONTACT/);
+  const all = await get("/evolution", {kind:"contact"});
+  const triss = all.items.find(x => x.name === "翠丝")!;
+  assert.equal(triss.kind,"contact");
+  const manual = all.items.find(x => x.name === "已确认联系人")!;
+  assert.match((await get("/evolution/items/"+manual.id,{kind:"contact",revision:manual.revision})).current.text,/VERIFIED_PROFILE_DETAILS/);
+  const observed = await get("/evolution/items/"+triss.id,{kind:"contact",revision:triss.revision});
+  assert.match(observed.current.text,/翠丝/);
+  assert.doesNotMatch(observed.current.text,/PRIVATE_TEST_ACTOR/);
+  assert.equal((await get("/evolution", {})).total, 0);
+  await assert.rejects(get("/evolution/items/"+triss.id,{kind:"contact",revision:"old"}), /SESSION_PAGE_STALE/);
+});
+
+test("current Router turn contains the verified display identity without revealing its provider account", async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), "cc-contact-facts-"));
+  t.after(() => rm(dataDir,{recursive:true,force:true}));
+  const knowledge = await openKnowledge(dataDir);
+  assert.deepEqual(contactFactsForTurn(await knowledge.readContactsIndex(),"现在回答我，翠丝是谁"),[]);
+  await knowledge.observeContactSenders([{channel:"dingtalk",id:"PRIVATE_WONT_LEAK",name:"翠丝"},
+    {channel:"dingtalk",id:"OTHER_PRIVATE_ACTOR",name:"Triss"}]);
+  const index = await knowledge.readContactsIndex();
+  const facts = contactFactsForTurn(index,"现在回答我，翠丝是谁");
+  assert.equal(facts.length,1);
+  const prompt = formatTurn({role:"router",objective:"Answer from visible facts",message:"现在回答我，翠丝是谁",currentFacts:facts});
+  assert.match(prompt, /<current_facts>[\s\S]+翠丝[\s\S]+钉钉[\s\S]+does not confirm/);
+  assert.doesNotMatch(prompt, /PRIVATE_WONT_LEAK|OTHER_PRIVATE_ACTOR/);
+  assert.deepEqual(contactFactsForTurn(index,"trissville is not a known name"),[]);
+  assert.equal(contactFactsForTurn(index,"Who is Triss?").length,1);
 });

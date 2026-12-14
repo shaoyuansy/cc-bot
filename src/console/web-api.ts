@@ -517,18 +517,19 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         : { conversationId: webRoom, accepted: true, status: "accepted" }, 202);
     }
     if (get && (path === "/evolution" || path.startsWith("/evolution/items/"))) {
-      const { files, categories } = await inventory(knowledge.memoryIndexPath, knowledge.skillsDir);
+      const kind = query.get("kind");
+      const { files, categories } = await inventory(knowledge.memoryIndexPath, knowledge.skillsDir,
+        kind === "contact" ? knowledge.contactsIndexPath : undefined);
       if (path !== "/evolution") {
-        const row = files.find(x => x.data.id === path.split("/").at(-1));
+        const row = files.find(x => x.data.id === path.split("/").at(-1) && (kind !== "contact" || x.data.kind === "contact"));
         if (!row) return webError(404, "EVOLUTION_CONTENT_UNAVAILABLE");
         if (row.data.revision !== query.get("revision")) return webError(409, "SESSION_PAGE_STALE");
         return ok({ ...row.data, current: { text: row.text, updatedAt: row.data.updatedAt, revision: row.data.revision }, previous: null,
           comparison: { status: "no_previous", reason: "not_recorded", added: 0, removed: 0, lines: [] }, redacted: false });
       }
-      const kind = query.get("kind");
       const search = (query.get("q") ?? "").toLowerCase();
-      const category = kind !== "skill" ? query.get("category") : null;
-      const rows = files.map(x => x.data).filter(x => (kind !== "memory" && kind !== "skill" || x.kind === kind)
+      const category = kind !== "skill" && kind !== "contact" ? query.get("category") : null;
+      const rows = files.map(x => x.data).filter(x => (kind !== "memory" && kind !== "skill" && kind !== "contact" || x.kind === kind)
         && (!category || x.categories.includes(category))
         && (!search || (x.name + " " + (x.summary ?? "")).toLowerCase().includes(search)));
       if (!query.has("sort") || query.get("sort") === "updated") {
@@ -536,7 +537,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         rows.sort((a, b) => direction * a.updatedAt.localeCompare(b.updatedAt) || a.id.localeCompare(b.id));
       }
       const memories = files.filter(x => x.data.kind === "memory").length;
-      const skills = files.length - memories;
+      const skills = files.filter(x => x.data.kind === "skill").length;
       return ok({ ...page(rows, offset, limit), limit, status: "ready", coverage: "bot-shared-current-state",
         memory: { categories, acceptedCount: memories, candidateCount: 0, readCount: null, searchCount: null, lastUsedAt: null, trackingSince: null },
         skills: { activeCount: skills, candidateCount: 0, loadCount: null, lastUsedAt: null, trackingSince: null,
