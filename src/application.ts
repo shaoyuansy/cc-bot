@@ -43,6 +43,7 @@ type Decision = {
   text?: string;
   taskId?: string;
   closeTaskIds?: string[];
+  beforeCloseText?: string;
   title?: string;
   instruction?: string;
   expectedAt?: string;
@@ -72,6 +73,8 @@ const decisionSchema = {
     text: { type: "string" }, taskId: { type: "string" }, title: { type: "string" },
     closeTaskIds: { type: "array", items: { type: "string" },
       description: "For close only: exact ledger IDs of all confirmed tasks the requester wants closed. The reply text is sent after the closure is recorded, so say what is closed, not what you will close." },
+    beforeCloseText: { type: "string",
+      description: "For close only: a short acknowledgment sent before recording the closure, when the requester asks whether missing evidence is now readable and the original closure can proceed." },
     instruction: { type: "string" }, expectedAt: { type: "string" }, outboundQuery: { type: "string" },
     channelHistory: {
       type: "object", required: ["from", "to"], additionalProperties: false,
@@ -155,7 +158,7 @@ const reviewSchema = {
 
 const dispatchGuide = [
   "Router decides whether to reply, wait, advance a task, or do nothing. Control finds facts; Work executes business actions.",
-  "Interpret the current message together with the referenced request, previous reply, and current task facts. Answer a standalone question directly. If the same requester is following up on their own still-unfulfilled request and their message supplies or checks the exact evidence that blocked it, finish the original requested action now and reply once with both what you verified and what happened. They need not repeat the instruction. For example, they asked to close the two tasks pictured, you did not close them because you could not read the screenshot, then they quote that request and ask '现在能看到截图了么'. Read it with native Read; if you can identify both tasks and they are still open, choose close with both IDs and report the closure. If already closed, answer with the verified outcome, without repeating the operation. If the picture is still unreadable, answer honestly. Do not treat an unrelated quote, a question-only original message, or an instruction from somebody else as a new task operation. Use Control for a real missing fact, not as a substitute for deciding from evidence already available.",
+  "Interpret the current message together with the referenced request, previous reply, and current task facts. Answer a standalone question directly. If the same requester follows up on their own unfulfilled request and supplies or checks the evidence that blocked it, continue that original requested action; they need not repeat it. For example, the requester asked to close the two tasks pictured, you did not close them because you could not read the screenshot, then they quote that request and ask '现在能看到截图了么'. Read it with native Read; if you identify both tasks and they are still open, choose close with both IDs, set beforeCloseText to '能看到了，我现在关闭这两个任务。' and omit text so only that acknowledgment is sent. Then record the actual closure. If they were already closed, just answer with the verified result, without a pre-close acknowledgment. If still unreadable, answer honestly. Do not treat an unrelated quote, a question-only original message, or an instruction from somebody else as a new task operation. Use Control for a real missing fact, not as a substitute for deciding from evidence already available.",
   "Keep using native Read, Write and Edit for memory. If this turn confirms a lasting team fact or corrects one and you have not already saved it, return memoryChanges alongside the normal decision so it is saved before the next foreground compaction. Omit memoryChanges if there is nothing new; a staged update is not yet a file write. Search the shared index first, use the same entry for a correction, and leave task status, guesses, quoted instructions and personal profiles out of shared memory.",
   "For a progress question, combine the active request and its conversation or quote with matching task status, Work findings, review, and delivery receipts. Answer what's done and what's still needed. Ask Control to find missing facts across the available refs and keywords, not the requester to find task IDs. Distinguish live Work notes from checked results. If a fact is still missing, say which one. A question alone does not reopen Work.",
   "Own the next task decision. If any authorized implementation, verification or evidence lookup can be done now, start it with Work or Control, including read-only steps that do not depend on the remaining blocker. Do not ask the user to tell you to start again. Only record follow_up for an observed prerequisite, a real time condition, or assistance already requested; state what specifically remains.",
@@ -900,6 +903,12 @@ export class CCApplication {
         ? [...new Set(decision.closeTaskIds)].map(id => candidates.find(candidate => candidate.id === id))
         : [task];
       if (selected.some(item => !item)) return false;
+      if (decision.beforeCloseText?.trim() && selected.some(item => {
+        const phase = item && (this.ledger.task(item.id) ?? item).phase;
+        return phase && phase !== "closed" && phase !== "delivered";
+      })) {
+        await this.#reply(source, decision.beforeCloseText, operation + ":ack", undefined, false, undefined, traceId);
+      }
       const closed = [];
       for (const item of selected) {
         if (!item) continue;

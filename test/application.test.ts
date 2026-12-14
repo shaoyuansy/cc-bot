@@ -28,7 +28,8 @@ const message = (messageId: string, text: string, replyTo?: string): InboundMess
   occurredAt: Date.now(), senderId: "operator", revision: "1", kind: "message"
 });
 
-async function fixture(t: import("node:test").TestContext, run: ApplicationOptions["run"], readMessage?: ChannelAdapter["readMessage"]) {
+async function fixture(t: import("node:test").TestContext, run: ApplicationOptions["run"], readMessage?: ChannelAdapter["readMessage"],
+  onSend?: (intent: SendIntent, ledger: TaskLedger) => void) {
   const path = await mkdtemp(join(tmpdir(), "cc-app-"));
   const store = new ChannelStore(join(path, "channels.sqlite"));
   const ledger = new TaskLedger(join(path, "tasks.sqlite"));
@@ -37,6 +38,7 @@ async function fixture(t: import("node:test").TestContext, run: ApplicationOptio
     id: "fixture",
     readMessage,
     async send(intent) {
+      onSend?.(intent, ledger);
       sent.push(intent);
       if (intent.text === "Verified result") return {
         id: intent.id, channel: intent.channel, conversationId: intent.conversationId,
@@ -501,4 +503,33 @@ test("patrol sends one due message and applies the decision after Control report
   assert.equal(turns.filter(msg=>msg.includes("follow-up:first-due")).length,1);
   assert.equal(f.ledger.task(task.id)?.followUp?.plan.checkAt,"2030-01-02T06:00:00.000Z");
   assert.equal(await f.app.patrol("2030-01-01T06:00:02Z"),undefined);
+});
+
+test("Router sends the screenshot acknowledgment before closing the selected tasks and never repeats a closure", async t => {
+  const ids = ["fixture-ilcd", "fixture-unlock"];
+  const line = "能看到了，我现在关闭这两个任务。";
+  const observed: (string | undefined)[][] = [];
+  const f = await fixture(t, async () => result("router", "", {action:"close",closeTaskIds:ids,beforeCloseText:line}),
+    undefined, (intent, ledger) => {
+      assert.equal(intent.text, line);
+      observed.push(ids.map(id => ledger.task(id)?.phase));
+    });
+  const source = {channel:"fixture",conversationId:"test-room",messageId:"original"};
+  for (const id of ids) {
+    f.ledger.createTask({id,title:id,source});
+    f.ledger.record(id,{kind:"follow-up",plan:{kind:"time",nextStep:"Check",assignee:"Bot",checkAt:"2030-01-01T06:00:00Z"}});
+  }
+  f.channels.receive(message("readable", "现在能看到截图了么"));
+  assert.equal(await f.app.poll(), 1);
+  assert.deepEqual(observed, [["queued","queued"]]);
+  const closureIds = ids.map(id => {
+    const t = f.ledger.task(id)!;
+    assert.equal(t.phase,"closed");
+    assert.equal(t.followUp,undefined);
+    return t.closure?.eventId;
+  });
+  f.channels.receive(message("again", "现在能看到截图了么"));
+  assert.equal(await f.app.poll(), 1);
+  assert.equal(f.sent.length,1);
+  assert.deepEqual(ids.map(id=>f.ledger.task(id)?.closure?.eventId),closureIds);
 });
