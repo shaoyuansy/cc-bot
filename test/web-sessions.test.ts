@@ -47,3 +47,47 @@ test("native tool details preserve matching outputs across page refresh and prot
   assert.equal(page?.items[0]?.source?.sessionId, sessionId);
   assert.equal(page?.items[0]?.source?.callId, "a");
 });
+
+test("Router history labels each message from its own trusted envelope", async t => {
+  const {formatTurn}=await import("../src/turn.ts");
+  const {routerOriginLabel}=await import("../src/console/router-origin.ts");
+  const dir=await mkdtemp(join(tmpdir(),"cc-router-origins-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const sessionId="23bbf8a1-3919-4563-b939-1e72f2fa678c";
+  const work=join(dir,"claude","projects","fixture");await mkdir(work,{recursive:true});
+  const group={channel:"dingtalk",conversationId:"hidden-group-key",messageId:"m1"};
+  const direct={channel:"dingtalk",conversationId:"hidden-direct-key",messageId:"m2"};
+  const web={channel:"web",conversationId:"primary",messageId:"23bbf8a1-3919-4563-b939-1e72f2fa678c"};
+  const due=(kind:string)=>JSON.stringify({id:"due-1",dueAt:"2026-12-14T03:00:00Z",kind,prefix:"system",taskId:"task",scheduleId:"check"});
+  const human=(msg:string,source:typeof group)=>({objective:"Understand and process this channel message.",message:msg,
+    evidence:["Original channel request: "+JSON.stringify({source})]});
+  const cases=[
+    {objective:"Process this numbered batch of messages from one conversation.",message:JSON.stringify([
+      {position:1,text:"Group original <tag>",source:group},{position:2,text:"Group second",source:{...group,messageId:"m1-b"}}
+    ])},
+    human("Direct original",direct),human("Web original: "+due("interruption"),web),
+    {objective:"Act on this due item. Choose work.",message:due("schedule")},
+    {objective:"Consider this due item. Decide what remains.",message:due("interruption")},
+    {objective:"Act on this due item. Choose work.",message:due("follow-up")},
+    {objective:"Unknown source",message:"Still readable"}
+  ];
+  await writeFile(join(work,sessionId+".jsonl"),cases.map((action,i)=>JSON.stringify({
+    type:"user",uuid:"e"+i,sessionId,message:{content:formatTurn({role:"router",...action})}
+  })).join("\n")+"\n");
+  const names = {
+    conversation: ({conversationId}:{conversationId:string}) => conversationId===group.conversationId
+      ? {kind:"chat-room" as const,name:"发布协作群"} : {kind:"chat" as const,name:"同事"},
+    task: ()=>"原任务",schedule:()=>"构建检查"
+  };
+  const page=await nativeSessionPage({dataDir:dir,sessionId,query:new URLSearchParams(),active:false,role:"router",
+    resolveOrigin:origin=>routerOriginLabel(origin,names)});
+  assert.deepEqual(page?.items.map(x=>x.originLabel),[
+    "钉钉群聊 · 发布协作群","钉钉群聊 · 发布协作群","钉钉私聊 · 同事","Web","定时任务 · 构建检查","账本断点提醒 · 原任务","账本跟进提醒 · 原任务","来源未记录"
+  ]);
+  assert.equal(page?.items[0]?.text,"Group original <tag>");
+  assert.equal(page?.items[3]?.requestId,web.messageId);
+  assert.doesNotMatch(JSON.stringify(page),/hidden-group-key|hidden-direct-key/);
+  const workPage=await nativeSessionPage({dataDir:dir,sessionId,query:new URLSearchParams(),active:false,role:"work",
+    resolveOrigin:origin=>routerOriginLabel(origin,names)});
+  assert.ok(workPage?.items.every(x=>x.originLabel===undefined));
+});

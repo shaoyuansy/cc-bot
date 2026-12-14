@@ -683,6 +683,7 @@ export function MessageList({ messages, pending, empty, footer, footerVersion, u
           {message.kind === 'router-trigger' && <div className="scheduled-message-origin"><span>Router 事件</span></div>}
           {message.kind === 'scheduled-trigger' && <div className="scheduled-message-origin" aria-label="定时触发"><RiTimeLine size={12} aria-hidden="true" /><span>由已安排任务发送</span></div>}
           <div className="message-body">{message.kind === 'context-summary' && <div className="message-origin-label">上下文摘要</div>}{onInspect && <button type="button" className="message-process-trigger sr-only" aria-haspopup="dialog" aria-expanded={inspectedId === message.id} aria-label={`查看消息处理过程：${message.text.slice(0, 40) || '无正文消息'}`} onClick={event => onInspect(message, event.currentTarget)}>处理过程</button>}{message.kind === 'thinking' ? <ThinkingMessage message={message} history={history} compact={compact} live={live} onUnavailable={() => onRecordUnavailable?.(message.id)} /> : <MessageBody key={message.id} message={message} history={history} showSource={!compact} onUnavailable={() => onRecordUnavailable?.(message.id)} />}</div>
+          {message.originLabel && <div className="router-message-origin"><span title={message.originLabel}>{message.originLabel}</span></div>}
           {compact && message.createdAt && ['source','instruction','task-result','router-reply'].includes(message.kind || '') && <time className="execution-message-time" dateTime={message.createdAt}>{dateTime(message.createdAt)}</time>}
         </article>;
   };

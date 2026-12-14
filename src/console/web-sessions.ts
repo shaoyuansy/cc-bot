@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { open, readdir, lstat } from "node:fs/promises";
 import { join } from "node:path";
+import { channelOrigin, noticeOrigin, type RouterOrigin } from "./router-origin.ts";
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const readBytes = 2 * 1024 * 1024;
@@ -8,7 +9,7 @@ const toolCallLookback = 64 * 1024;
 type Detail = {
   id: string; role: "user" | "assistant" | "tool"; text: string; createdAt?: string;
   kind?: string; toolName?: string; callId?: string; isError?: boolean;
-  requestId?: string; nativeTool?: true;
+  requestId?: string; nativeTool?: true; originLabel?: string;
   source?: { sessionId: string; entryId: string; callId: string };
   detailState?: "not-recorded" | "empty" | "withheld";
 };
@@ -73,8 +74,10 @@ async function transcript(dataDir: string, sessionId: string) {
   }
 }
 
-function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls: Map<string, {name: string; protected: boolean}>, secrets: readonly string[]): Detail[] {
+function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls: Map<string, {name: string; protected: boolean}>, secrets: readonly string[], resolveOrigin?: (value: RouterOrigin) => string): Detail[] {
   const createdAt = row.timestamp;
+  const originLabel = (value?: RouterOrigin) => role === "router" && resolveOrigin
+    ? { originLabel: value ? resolveOrigin(value) : "来源未记录" } : {};
   if (!row.uuid || row.isSidechain || !row.message) return [];
   const content = row.message.content;
   if (row.type === "user" && typeof content === "string") {
@@ -87,7 +90,7 @@ function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls:
           if (entry?.position !== index + 1 || typeof entry.text !== "string" || typeof entry.source?.messageId !== "string") return [];
           const text = safeText(entry.text);
           const requestId = entry.source.channel === "web" && uuid.test(entry.source.messageId) ? entry.source.messageId : undefined;
-          return text ? [{ id: row.uuid + ":" + index, role: "user", text, createdAt, ...(requestId && { requestId }) }] : [];
+          return text ? [{ id: row.uuid + ":" + index, role: "user", text, createdAt, ...originLabel(channelOrigin(entry.source)), ...(requestId && { requestId }) }] : [];
         });
       } catch {}
       return [];
@@ -95,12 +98,14 @@ function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls:
     if (role === "router" && /^(Communicate the recorded Control operation result|Use the completed Control lookup|The attached work passed temporary review|Deliver the already decided supplement)/.test(objective)) return [];
     const text = payload ? safeText(entity(payload)) : "";
     const citation = /<(citation|reference)>Original channel request: ([\s\S]*?)<\/\1>/.exec(content)?.[2];
-    const requestId = (() => {
-      if (!citation) return;
-      try { const { source } = JSON.parse(entity(citation)); return source?.channel === "web" && uuid.test(source.messageId) ? source.messageId as string : undefined; }
+    const source = (() => {
+      try { return citation ? channelOrigin(JSON.parse(entity(citation)).source) : undefined; }
       catch { return undefined; }
     })();
-    return text ? [{ id: row.uuid, role: "user", text, createdAt, ...(requestId && { requestId }) }] : [];
+    const ref = source?.kind === "channel" ? source.source : undefined;
+    const requestId = ref?.channel === "web" && uuid.test(ref.messageId) ? ref.messageId : undefined;
+    const origin = source ?? (payload ? noticeOrigin(objective, entity(payload)) : undefined);
+    return text ? [{ id: row.uuid, role: "user", text, createdAt, ...originLabel(origin), ...(requestId && { requestId }) }] : [];
   }
   if (!Array.isArray(content)) return [];
   return content.flatMap((block, number): Detail[] => {
@@ -131,8 +136,8 @@ function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls:
   });
 }
 
-export async function nativeSessionPage({ dataDir, sessionId, query, active, role, secrets = [] }: {
-  dataDir: string; sessionId?: string; query: URLSearchParams; active: boolean; role?: "router" | "work"; secrets?: readonly string[];
+export async function nativeSessionPage({ dataDir, sessionId, query, active, role, secrets = [], resolveOrigin }: {
+  dataDir: string; sessionId?: string; query: URLSearchParams; active: boolean; role?: "router" | "work"; secrets?: readonly string[]; resolveOrigin?: (value: RouterOrigin) => string;
 }) {
   if (!sessionId || !uuid.test(sessionId)) return;
   const pathname = await transcript(dataDir, sessionId);
@@ -163,7 +168,7 @@ export async function nativeSessionPage({ dataDir, sessionId, query, active, rol
       try {
         const row = JSON.parse(line) as NativeRow;
         if (row.sessionId !== sessionId || (row.type !== "user" && row.type !== "assistant")) continue;
-        const values = project(row, role, toolCalls, secrets);
+        const values = project(row, role, toolCalls, secrets, resolveOrigin);
         if (values.length && (!forward || start + rowAt >= checkpoint)) rows.push({ at: start + rowAt, values });
       } catch {}
     }

@@ -111,3 +111,6 @@
 .execution-turn-process > summary > .pi-tool-chevron,
 .execution-compaction > summary > .pi-tool-chevron,
 .execution-thought > summary > .pi-tool-chevron { margin-inline-start: 0; }
+
+.router-message-origin { display: flex; justify-content: end; margin-top: 5px; max-width: 100%; }
+.router-message-origin > span { display: block; min-width: 0; max-width: min(100%, 40ch); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; border: 1px solid var(--board-border); border-radius: 999px; padding: 2px 8px; color: var(--board-muted); font-size: 11px; line-height: 1.35; }

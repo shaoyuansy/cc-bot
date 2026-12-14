@@ -14,6 +14,7 @@ import type { TaskLedger } from "../ledger/index.ts";
 import type { Task } from "../ledger/types.ts";
 import type { ConsoleEvent } from "./index.ts";
 import type { ConsoleHistory } from "./history.ts";
+import { routerOriginLabel, type RouterOrigin } from "./router-origin.ts";
 import { nativeSessionPage } from "./web-sessions.ts";
 import { attachmentKey } from "../channels/material.ts";
 import type { openModelSettings } from "./model-settings.ts";
@@ -508,7 +509,19 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return undefined; });
       const secrets = [...(modelSettings?.knownSecrets() ?? []), ...Object.entries(options.env ?? {}).flatMap(([key, value]) =>
         /token|password|secret|api[_-]?key/i.test(key) && value ? [value] : [])];
-      const native = await nativeSessionPage({ dataDir, sessionId, query, active, role: scope, secrets });
+      const aliases = scope === "router" ? await names() : {};
+      let schedules: ReturnType<typeof ledger.schedules> | undefined;
+      const resolveOrigin = scope === "router" ? (value: RouterOrigin) => routerOriginLabel(value, {
+        conversation: ({channel,conversationId,messageId}) => {
+          const kind = roomType(channel,conversationId);
+          const name = aliases[roomKey(channel,conversationId)] || options.conversationName?.(channel,conversationId) ||
+            (kind === "chat" ? channels.store.message(channel,conversationId,messageId,true)?.message.senderName : undefined);
+          return {kind,name};
+        },
+        task: id => ledger.task(id)?.title,
+        schedule: id => (schedules ??= ledger.schedules()).find(row=>row.id === id)?.instruction
+      }) : undefined;
+      const native = await nativeSessionPage({ dataDir, sessionId, query, active, role: scope, secrets, resolveOrigin });
       if (native) return { ...native, items: native.items.map(item => {
         if (item.kind !== "tool-result" || !item.isError || !item.callId) return item;
         const event = history.event(nativeToolResultId(native.sessionId, item.callId));

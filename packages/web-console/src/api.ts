@@ -75,7 +75,7 @@ export interface Message {
   messageVersion?: number;
   transient?: boolean;
   id: string; role: 'user' | 'assistant' | 'tool'; text: string; createdAt?: string;
-  status?: string; senderName?: string; requestId?: string; taskIds?: string[];
+  status?: string; senderName?: string; requestId?: string; taskIds?: string[]; originLabel?: string;
   attachments?: { name: string; mediaType: string; bytes: number }[];
   failure?: {reason: string; code?: string};
   timing?: MessageTiming;
