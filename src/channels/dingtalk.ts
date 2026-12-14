@@ -370,18 +370,11 @@ export class DingTalkChannel implements ChannelAdapter {
   }
 
   async verifyOwnMessage(message: InboundMessage, signal?: AbortSignal): Promise<boolean> {
-    const timeout = AbortSignal.timeout(2500);
-    try {
-      const payload = fields(await this.#transport.run([
-        "chat", "+messages-mget", "--msg-ids", message.messageId, "--no-reactions", "--no-threads", "--timeout", "2"
-      ], undefined, signal ? AbortSignal.any([signal, timeout]) : timeout));
-      const { data } = outcome(payload);
-      const messages = data.messages ?? fields(data.result).messages;
-      return Array.isArray(messages) && messages.some(row => {
-        const canonical = this.message(row);
-        return canonical?.messageId === message.messageId && canonical.conversationId === message.conversationId && canonical.own === true;
-      });
-    } catch { return false; }
+    for (let attempt = 0; attempt < 2 && !signal?.aborted; attempt++) {
+      const canonical = await this.readMessage(message, signal).catch(() => undefined);
+      if (canonical) return canonical.own === true && canonical.senderId === message.senderId;
+    }
+    return false;
   }
 
   async conversationName(conversationId: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -469,10 +462,11 @@ export class DingTalkChannel implements ChannelAdapter {
     });
   }
 
-  async readMessage({ conversationId, messageId }: Omit<ReceiveResource, "attachment">): Promise<InboundMessage | undefined> {
+  async readMessage({ conversationId, messageId }: Omit<ReceiveResource, "attachment">, signal?: AbortSignal): Promise<InboundMessage | undefined> {
+    const timeout = AbortSignal.timeout(3500);
     const response = fields(await this.#transport.run([
       "chat", "+messages-mget", "--msg-ids", messageId, "--no-reactions", "--no-threads", "--timeout", "2"
-    ], undefined, AbortSignal.timeout(3500)));
+    ], undefined, signal ? AbortSignal.any([signal, timeout]) : timeout));
     const { data, error } = outcome(response);
     const list = data.messages ?? response.messages;
     if (error || (data.contractVersion ?? response.contractVersion) !== "im.message-list.v1" ||

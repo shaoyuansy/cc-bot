@@ -242,3 +242,75 @@ test("a quote outside the selected conversation becomes a plain send to that des
   assert.deepEqual(receipts, [undefined, "original-in-chat-a"]);
   store.close();
 });
+test("DWS verifies a receiptless Bot reply before Router admission and can then recall it", async () => {
+  const store = new ChannelStore(":memory:");
+  try {
+    const calls: string[][] = [];
+    const transport: DingTalkTransport = {
+      async run(args) {
+        calls.push([...args]);
+        if (args.includes("+messages-reply")) return { outcome: "unknown" };
+        if (args.includes("+messages-mget")) {
+          const id = args[args.indexOf("--msg-ids") + 1];
+          return { contractVersion: "im.message-list.v1", messagesComplete: true, failedCount: 0, messages: [{
+            messageId: id, conversationId: "chat-a", senderId: "current-user", text: "accepted",
+            quotedMessage: { messageId: "request" }, ...(id === "bot" ? { messageAiSendFlag: "DWS" } : {})
+          }] };
+        }
+        if (args.includes("+messages-recall")) return { outcome: "success" };
+        throw new Error("unexpected transport call");
+      },
+      async *events() {}
+    };
+    const adapter = new DingTalkChannel({ selfSenderId: "current-user", transport });
+    const gateway = new ChannelGateway({ store, adapters: [adapter] });
+    const channel = adapter.id;
+    gateway.receive({ ...msg("request"), channel });
+    gateway.acknowledge(gateway.nextBatch(10).map(row => row.sequence));
+    const receipt = await gateway.send({ id: "ack", channel, conversationId: "chat-a", replyTo: "request", text: "accepted" });
+    assert.equal(receipt.state, "unknown");
+    assert.equal(receipt.sentText, "accepted");
+    const inbound = (id: string, text = "accepted"): InboundMessage => ({
+      ...msg(id), channel, origin: "live", fromChannelAccount: true, senderId: "current-user", text, replyTo: "request"
+    });
+    gateway.receive(inbound("bot"));
+    gateway.receive(inbound("human", "human follow-up"));
+    assert.deepEqual(gateway.nextBatch(10), []);
+    await new Promise<void>(done => setImmediate(done));
+    assert.equal(store.message(channel, "chat-a", "bot")?.message.own, true);
+    assert.deepEqual(gateway.nextBatch(10).map(row => row.message.messageId), ["human"]);
+    assert.equal(store.receipt("ack")?.messageId, "bot");
+    assert.equal(store.outbound(channel, "chat-a", { messageId: "bot" })[0]?.id, "ack");
+    assert.equal((await gateway.recall("ack"))?.state, "recalled");
+    gateway.receive({ ...inbound("bot"), kind: "recall", revision: "r" });
+    await gateway.recall("ack");
+    assert.equal(calls.filter(args => args.includes("+messages-recall")).length, 1);
+    assert.deepEqual(calls.find(args => args.includes("+messages-recall")),
+      ["chat", "+messages-recall", "--conversation-id", "chat-a", "--msg-id", "bot", "--yes"]);
+    assert.equal(gateway.nextBatch(10).some(row => row.message.kind === "recall"), false);
+  } finally { store.close(); }
+});
+
+test("an identical human message on the shared account is not adopted as a Bot send", async () => {
+  const store = new ChannelStore(":memory:");
+  try {
+    const adapter: ChannelAdapter = {
+      id: "dingtalk",
+      async send({ id, channel, conversationId }) { return { id, channel, conversationId, state: "unknown" }; },
+      async verifyOwnMessage() { return false; },
+      async recall() { assert.fail("must not recall an unconfirmed message"); }
+    };
+    const gateway = new ChannelGateway({ store, adapters: [adapter] });
+    const { id } = await gateway.send({ id: "unknown", channel: adapter.id, conversationId: "chat-a", text: "same text" });
+    gateway.receive({ ...msg("person"), channel: adapter.id, text: "same text", origin: "live", fromChannelAccount: true });
+    await new Promise<void>(done => setImmediate(done));
+    assert.equal((await gateway.recall(id))?.state, "unknown");
+    assert.equal(store.message(adapter.id, "chat-a", "person")?.message.own, undefined);
+    const future = new Date(Date.now() + 16_000);
+    const now = Date.now;
+    try {
+      Date.now = () => future.getTime();
+      assert.deepEqual(gateway.nextBatch(10).map(row => row.message.messageId), ["person"]);
+    } finally { Date.now = now; }
+  } finally { store.close(); }
+});

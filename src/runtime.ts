@@ -39,6 +39,11 @@ const roles = {
 
 export type Role = keyof typeof roles;
 
+const workPermissionMode = "acceptEdits";
+const permissionPrompts = "none";
+export const workPermissionEvidence =
+  `CC Bot Work runtime: Claude Agent SDK mode ${workPermissionMode}; interactive permission prompts are ${permissionPrompts}; Bash availability does not mean it is preapproved. Desktop access settings are not this Bot's runtime settings.`;
+
 export interface SessionOptions {
   role: Role;
   workspace: string;
@@ -80,8 +85,8 @@ export function startSession({
     systemPrompt: { type: "preset", preset: "claude_code", append: instructions },
     tools: relayOnly ? ["SendMessage"] : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
     allowedTools: relayOnly ? ["SendMessage"] : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel)],
-    permissionMode: role === "work" || (role === "router" && resources) ? "acceptEdits" : "default",
-    permissionPrompts: "none",
+    permissionMode: role === "work" || (role === "router" && resources) ? workPermissionMode : "default",
+    permissionPrompts,
     includePartialMessages: true,
     ...(outputFormat && { outputFormat }),
     ...(hooks && { hooks }),

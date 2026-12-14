@@ -29,14 +29,14 @@ const message = (messageId: string, text: string, replyTo?: string): InboundMess
 });
 
 async function fixture(t: import("node:test").TestContext, run: ApplicationOptions["run"], readMessage?: ChannelAdapter["readMessage"],
-  onSend?: (intent: SendIntent, ledger: TaskLedger) => void) {
+  onSend?: (intent: SendIntent, ledger: TaskLedger) => void, recall?: ChannelAdapter["recall"]) {
   const path = await mkdtemp(join(tmpdir(), "cc-app-"));
   const store = new ChannelStore(join(path, "channels.sqlite"));
   const ledger = new TaskLedger(join(path, "tasks.sqlite"));
   const sent: SendIntent[] = [];
   const adapter: ChannelAdapter = {
     id: "fixture",
-    readMessage,
+    readMessage, recall,
     async send(intent) {
       onSend?.(intent, ledger);
       sent.push(intent);
@@ -559,6 +559,9 @@ test("progress reports observed Work permission denials without repeating the de
     }
     if (turn.message === "Start fixture inspection") return result("router", "", { action: "work", title: "Fixture inspection" });
     assert.match(options.guidance ?? "", /never ask the requester to look for an approval screen or record/i);
+    assert.match(options.guidance ?? "", /past denial cannot prove present access/i);
+    assert.match(options.guidance ?? "", /distinct, harmless operation/i);
+    assert.ok(turn.evidence?.some(line => line.startsWith("CC Bot Work runtime:") && line.includes("acceptEdits")));
     const packet = turn.evidence?.filter(line => line.startsWith("{")).map(line => JSON.parse(line));
     assert.deepEqual(packet?.find(row => row.title === "Fixture inspection")?.runtimePermissionDenials, permissionDenials);
     return result("router", "", { action: "reply", text: "The repository read is complete. The UAT check is blocked; no approval is pending." });
@@ -579,4 +582,33 @@ test("progress reports observed Work permission denials without repeating the de
   assert.equal(f.sent[0]?.replyTo, "status-inspect");
   assert.equal(f.sent[0]?.text, "The repository read is complete. The UAT check is blocked; no approval is pending.");
   assert.equal(f.ledger.task(task!.id)?.delivery, undefined);
+});
+
+test("Router retracts its own quote and resends only after confirmed recall", async t => {
+  const events: string[] = [];
+  let target: string;
+  const f = await fixture(t, async (_options, turn) => {
+    if (turn.message === "Original question") return result("router", "", { action: "reply", text: "Incorrect" });
+    if (turn.message === "Correct that") {
+      const evidence = turn.evidence?.find(line => line.startsWith("Bot send in this conversation: "));
+      assert.ok(evidence?.includes('"messageId":"sent-1"'));
+      return result("router", "", { action: "correct", correction: { receiptId: target, replacement: "Corrected" } });
+    }
+    return result("router", "", { action: "correct", correction: { receiptId: target } });
+  }, undefined, intent => events.push("send:" + intent.text), async receipt => {
+    events.push("recall:" + receipt.messageId);
+    return { ...receipt, state: "recalled" };
+  });
+  f.channels.receive(message("q", "Original question"));
+  await f.app.poll();
+  target = f.sent[0]!.id;
+  f.channels.receive({ ...message("other-room", "Wrong room"), conversationId: "other" });
+  await f.app.poll();
+  assert.equal(f.channels.store.receipt(target)?.state, "sent");
+  f.channels.receive(message("correct", "Correct that", "sent-1"));
+  await f.app.poll();
+  await f.app.reconcileCorrections();
+  assert.deepEqual(events, ["send:Incorrect", "recall:sent-1", "send:Corrected"]);
+  assert.equal(f.sent.at(-1)?.replyTo, "q");
+  assert.equal(f.channels.store.receipt(target)?.state, "recalled");
 });
