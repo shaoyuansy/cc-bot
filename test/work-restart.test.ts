@@ -86,6 +86,14 @@ for (const stage of ["running", "returned", "reviewed", "delivery-not-started", 
       }
     }], run:async (options, turn) => {
       const result = (sessionId: string, text = "", output?: unknown) => ({sessionId,text,output,durationMs:0});
+      if (options.role === "work" && options.readOnlyProgress) {
+        assert.equal(stage, "running");
+        assert.equal(options.resume, "sdk-original-work");
+        assert.equal(JSON.parse(turn.message).reason, "unknown-effect");
+        assert.equal(turn.task, original.id);
+        calls.push("lead-patrol");
+        return result("sdk-original-work", "", {action:"ignore"});
+      }
       if (options.role === "work") {
         calls.push("work");
         resume = options.resume;
@@ -112,7 +120,9 @@ for (const stage of ["running", "returned", "reviewed", "delivery-not-started", 
     try {
       if (stage === "running") {
         assert.equal(service.ledger.task(original.id)?.interruption?.reason, "unknown-effect");
-        assert.deepEqual(calls, []);
+        await waitUntil(() => calls.includes("lead-patrol"), "The original Lead did not inspect the restart notice");
+        assert.deepEqual(calls, ["lead-patrol"]);
+        assert.equal(sends, 0);
         service.channels.receive({channel:"fixture",conversationId:"room",messageId:"next",replyTo:"original",
           senderId:"user",text:"Continue original",kind:"message",revision:"1",occurredAt:Date.now()});
       }
@@ -125,7 +135,7 @@ for (const stage of ["running", "returned", "reviewed", "delivery-not-started", 
       } else {
         const phase = stage === "delivery-not-started" ? "delivered" : "closed";
         await waitUntil(() => service.ledger.task(original.id)?.phase === phase, "The task stalled after host restart");
-        assert.deepEqual(calls, stage === "running" ? ["work","review","deliver"]
+        assert.deepEqual(calls, stage === "running" ? ["lead-patrol","work","review","deliver"]
           : stage === "returned" ? ["review","deliver"] : ["deliver"]);
         assert.equal(service.ledger.task(original.id)?.sessions.work, "sdk-original-work");
         assert.equal(resume, stage === "running" ? "sdk-original-work" : undefined);
