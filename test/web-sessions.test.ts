@@ -42,6 +42,8 @@ test("native tool details preserve matching outputs across page refresh and prot
     ["Bash", "failed [已隐藏凭据]", undefined, true],
     [undefined, "", "withheld", false]
   ]);
+  assert.ok(initial?.items.every(x => x.nativeTool === true));
+  assert.ok(page?.items.every(x => x.nativeTool === true));
   assert.equal(page?.items[0]?.source?.sessionId, sessionId);
   assert.equal(page?.items[0]?.source?.callId, "a");
 });

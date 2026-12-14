@@ -8,7 +8,7 @@ const toolCallLookback = 64 * 1024;
 type Detail = {
   id: string; role: "user" | "assistant" | "tool"; text: string; createdAt?: string;
   kind?: string; toolName?: string; callId?: string; isError?: boolean;
-  requestId?: string;
+  requestId?: string; nativeTool?: true;
   source?: { sessionId: string; entryId: string; callId: string };
   detailState?: "not-recorded" | "empty" | "withheld";
 };
@@ -114,7 +114,7 @@ function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls:
       const restricted = protectedToolPath(block.input);
       toolCalls.set(block.id, { name, protected: restricted });
       const source = { sessionId: row.sessionId!, entryId: id, callId: block.id };
-      return [{ id, role: "tool", kind: "tool-call", toolName: name, callId: block.id, source, createdAt,
+      return [{ id, role: "tool", kind: "tool-call", nativeTool: true, toolName: name, callId: block.id, source, createdAt,
         text: restricted || block.input === undefined ? "" : visibleToolBody(JSON.stringify(block.input, null, 2), secrets),
         ...(restricted ? { detailState: "withheld" } : block.input === undefined ? { detailState: "not-recorded" } : {}) }];
     }
@@ -122,7 +122,7 @@ function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls:
       const call = toolCalls.get(block.tool_use_id);
       const source = { sessionId: row.sessionId!, entryId: id, callId: block.tool_use_id };
       const result = toolResultBody(block.content);
-      return [{ id, role: "tool", kind: "tool-result", callId: block.tool_use_id, toolName: call?.name, source,
+      return [{ id, role: "tool", kind: "tool-result", nativeTool: true, callId: block.tool_use_id, toolName: call?.name, source,
         text: !call || call.protected ? "" : visibleToolBody(result.text, secrets),
         detailState: !call || call.protected ? "withheld" : result.detailState,
         isError: block.is_error === true, createdAt }];

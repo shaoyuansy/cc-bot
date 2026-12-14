@@ -314,7 +314,8 @@ function ToolActivity({ item, history, compact = false, disclosures, onRecordUna
   const shell = shellToolNames.includes(name);
   const state = toolState(item);
   const running = ['running', 'active'].includes(state);
-  const receipt = summaryHidden ? null : specializedToolSummary(name, result);
+  const nativeTool = (item.call || item.results[0])?.nativeTool === true;
+  const receipt = nativeTool || summaryHidden ? null : specializedToolSummary(name, result);
   const failed = ['error', 'failed'].includes(state) || receipt?.tone === 'danger';
   const complete = state !== 'not-executed' && !!(result || item.resultStatus) && (!receipt || receipt.tone === 'success');
   const previousState = useRef(state);
@@ -324,7 +325,7 @@ function ToolActivity({ item, history, compact = false, disclosures, onRecordUna
     previousState.current = state;
   }, [state, running, failed, result]);
   const unavailable = (id: string) => { setSummaryHidden(true); onRecordUnavailable?.(item.id); if (id !== item.id) onRecordUnavailable?.(id); };
-  const object = summaryHidden || failed ? '' : toolObject(item);
+  const object = nativeTool || summaryHidden || failed ? '' : toolObject(item);
   let duplicateReadPath = false;
   if (object && ['read', 'read_window'].includes(name) && item.call && !item.call.truncated && item.call.textNextOffset == null) {
     try {
@@ -347,7 +348,7 @@ function ToolActivity({ item, history, compact = false, disclosures, onRecordUna
   const residentInput = !summaryHidden && outputs.length === 1 ? residentInputRemainder(item.call, outputs[0]) : null;
   const duplicateGuidanceScope = name === 'communication_guidance_read' && isGuidanceDocument(result) && wholeToolMessage(item.call)
     && /^\{\s*"scope"\s*:\s*"communication-guidance"\s*\}$/u.test(item.call.text.trim());
-  const inputRepresented = !inputNotice && (mergedPlan || mergedAction || residentInput === '' || appliedEdit || duplicateResourceAction || duplicateReadPath || duplicateGuidanceScope);
+  const inputRepresented = !nativeTool && !inputNotice && (mergedPlan || mergedAction || residentInput === '' || appliedEdit || duplicateResourceAction || duplicateReadPath || duplicateGuidanceScope);
   const outputNotice = !result && toolDetailNotice('output', undefined, {elsewhere: !!item.resultStatus, running});
   const label = receipt?.label || (state === 'completed' && complete ? '成功' : states[state]?.[0] || state);
   const statusIcon = running ? mdiLoading : failed ? mdiAlertCircle : complete ? mdiCheck : undefined;
@@ -372,12 +373,12 @@ function ToolActivity({ item, history, compact = false, disclosures, onRecordUna
       </summary>
       {(opened || open) && <div className="pi-tool-body pi-specialized-tool">
         {shell && <div className="pi-web-tool-body-title">Shell</div>}
-        {!inputRepresented && <section className="tool-part">{inputNotice ? <ToolDetailState phase="input" text={inputNotice} /> : item.call && <><p className="sr-only">输入</p><MessageBody message={item.call} history={history} plain formatText={(text, offset) => hasSpecializedToolContent(name)
+        {!inputRepresented && <section className="tool-part">{inputNotice ? <ToolDetailState phase="input" text={inputNotice} /> : item.call && <><p className="sr-only">输入</p><MessageBody message={item.call} history={history} plain formatText={(text, offset) => nativeTool ? plainOutputPresentation(text) : hasSpecializedToolContent(name)
           ? <SpecializedToolContent toolName={name} phase="input" text={offset === 0 ? residentInput ?? text : text} offset={offset} status={item.call?.status} complete={wholeToolMessage(item.call)} todoRecorded={todoRecorded} />
           : toolInputPresentation(name, text, offset === 0 && !item.call?.truncated && item.call?.textNextOffset == null)} onUnavailable={() => unavailable(item.call!.id)} /></>}</section>}
-        {!todoRecorded && outputs.map(output => {
+        {(nativeTool || !todoRecorded) && outputs.map(output => {
           const notice = toolDetailNotice('output', output);
-          return <section className="tool-part" key={output.id + (output.resourceContent === true ? ':resource' : '')}>{notice ? <ToolDetailState phase="output" text={notice} /> : <><p className="sr-only">输出{output.status === 'not-executed' ? ' · 未执行' : output.isError || ['error', 'failed'].includes(output.status || '') ? ' · 失败' : ''}</p><MessageBody message={output} history={history} plain formatText={(text, offset) => toolOutputPresentation(name, text, offset, output, item.call?.text, mergedPlan, mergedAction)} onUnavailable={() => unavailable(output.id)} /></>}</section>;
+          return <section className="tool-part" key={output.id + (output.resourceContent === true ? ':resource' : '')}>{notice ? <ToolDetailState phase="output" text={notice} /> : <><p className="sr-only">输出{output.status === 'not-executed' ? ' · 未执行' : output.isError || ['error', 'failed'].includes(output.status || '') ? ' · 失败' : ''}</p><MessageBody message={output} history={history} plain formatText={(text, offset) => nativeTool ? plainOutputPresentation(text) : toolOutputPresentation(name, text, offset, output, item.call?.text, mergedPlan, mergedAction)} onUnavailable={() => unavailable(output.id)} /></>}</section>;
         })}
         {outputNotice && <section className="tool-part"><ToolDetailState phase="output" text={outputNotice} /></section>}
         <div className="pi-web-tool-footer"><span className={statusClass}>{statusIcon && <PiIcon path={statusIcon} size={13} />}<span className="pi-tool-state">{label}</span></span></div>
