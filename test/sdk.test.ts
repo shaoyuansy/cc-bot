@@ -189,32 +189,20 @@ test("resident SDK runner serves two turns without reopening the process", { tim
   assert.match(JSON.stringify(f.requests[1].messages), /First turn/);
 });
 
-test("saved Control result uses native messaging after restart rather than rechecking or mixing requests", { timeout: 65000 }, async t => {
+test("saved read-only Control result resumes on Router after restart without a second Control turn or mixed requests", { timeout: 65000 }, async t => {
   const { setTimeout: delay } = await import("node:timers/promises");
   const releaseLookup = Promise.withResolvers<void>(), releaseOrdinary = Promise.withResolvers<void>();
   const fact = "Original Control checked unique finding.";
-  let lookups = 0, publishers = 0, received = 0, ordinaryRequests = 0;
+  let lookups = 0, received = 0, ordinaryRequests = 0;
   const f = await fixture(t, request => {
-    const system = JSON.stringify(request.system), all = JSON.stringify(request.messages);
-    const current = JSON.stringify(request.messages.at(-1));
+    const system = JSON.stringify(request.system), current = JSON.stringify(request.messages.at(-1));
     if (system.includes("You are Control")) {
-      if (!all.includes("Relay the already recorded Control lookup result")) {
-        assert.match(current, /Check original release evidence/);
-        lookups++;
-        return { type: "text", text: fact, wait: releaseLookup.promise };
-      }
-      if (all.includes('"tool_use_id":"toolu_relay_control_result"'))
-        return { type: "text", text: "The result was sent" };
-      assert.doesNotMatch(all, /Original Control checked unique finding/);
-      const to = current.match(/Send to (cc-[a-f0-9]+)\./)?.[1];
-      const reference = current.match(/control-handoff:[a-f0-9-]+/)?.[0];
-      assert.ok(to && reference);
-      publishers++;
-      return { type: "tool_use", id: "toolu_relay_control_result", name: "SendMessage",
-        input: { to, message: reference + " wrong placeholder", summary: "Original Control result" } };
+      assert.match(current, /Check original release evidence/);
+      lookups++;
+      return { type: "text", text: fact, wait: releaseLookup.promise };
     }
     if (current.includes("Use the completed Control lookup")) {
-      assert.match(current, /control-handoff:/);
+      assert.doesNotMatch(current, /control-handoff:/);
       assert.match(current, /Original Control checked unique finding/);
       assert.doesNotMatch(current, /wrong placeholder|Unrelated ordinary chat/);
       received++;
@@ -265,7 +253,7 @@ test("saved Control result uses native messaging after restart rather than reche
     await until(() => !!store.pendingControl(1, [])[0]?.result?.sessionId);
     const savedControl = store.pendingControl(1, [])[0]?.result;
     assert.equal(savedControl?.text, fact);
-    assert.deepEqual([publishers, received, sent.length], [0, 0, 0]);
+    assert.deepEqual([lookups, received, sent.length], [1, 0, 0]);
     const routerSession = join(f.dataDir, "router-session");
     const originalRouterId = await readFile(routerSession, "utf8");
     originalController.abort();
@@ -277,7 +265,7 @@ test("saved Control result uses native messaging after restart rather than reche
     await restored.poll();
     await restored.waitForControl();
     assert.equal(await readFile(routerSession, "utf8"), originalRouterId);
-    assert.deepEqual([lookups, publishers, received], [1, 1, 1]);
+    assert.deepEqual([lookups, received], [1, 1]);
     assert.deepEqual(sent.sort((a,b) => a[0]!.localeCompare(b[0]!)), [
       ["original-room", "first-request", "Original finding, verified"],
       ["other-room", "other-request", "Unrelated answer"]
