@@ -2555,7 +2555,10 @@ export class CCApplication {
       const reviewInputId = fixedReviewInput ? randomUUID() : undefined;
       const project = observeSdkEvents({ role, taskId: input.taskId, ...scope }, diagnostics);
       const observe: NonNullable<Parameters<typeof runRole>[2]> = (event, readContext) => {
-        this.#recordEvents(project(event));
+        const events = project(event);
+        const leadExecution = role === "work" && !!input.taskId && !input.relay && !input.readOnlyProgress;
+        this.#recordEvents(events.map(row => row.kind === "session.result" && role === "work"
+          ? { ...row, leadExecution } : row));
         if (liveKey) {
           const compacting = this.#liveExecution.get(liveKey)?.phase === "compaction";
           if (event.type === "system" && event.subtype === "status") {
