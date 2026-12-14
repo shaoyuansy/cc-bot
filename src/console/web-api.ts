@@ -97,6 +97,10 @@ function projectEvent(event: ConsoleEvent) {
     ...(event.failure && { failure: event.failure, status: "failed" }) };
 }
 
+const isExecuting = (task: Task) => task.phase === "running" && !task.interruption && !task.followUp;
+const updatedTime = (task: Task) => Date.parse(task.updatedAt || task.createdAt) || 0;
+const latestFirst = (a: Task, b: Task) => updatedTime(b) - updatedTime(a) || a.id.localeCompare(b.id);
+
 const number = (input: string | null, fallback: number) => input !== null && /^\d{1,9}$/.test(input) ? Number(input) : fallback;
 const page = <T>(items: readonly T[], offset: number, limit: number) =>
   ({ items: items.slice(offset, offset + limit), total: items.length, offset, nextOffset: offset + limit < items.length ? offset + limit : null });
@@ -220,7 +224,8 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     if (path === "/settings/appearance" && method === "PUT") return ok(await appearance.save(await body()));
     if (get && path === "/overview") {
       const tasks = ledger.tasks();
-      return ok({ tasks: page(tasks.map(projectTask), 0, 10), running: page(tasks.filter(t => t.phase === "running" && !t.interruption && !t.followUp).map(projectTask), 0, 30),
+      const recent = tasks.toSorted((a, b) => Number(isExecuting(b)) - Number(isExecuting(a)) || latestFirst(a, b));
+      return ok({ tasks: page(recent.map(projectTask), 0, 10), running: page(tasks.filter(isExecuting).map(projectTask), 0, 30),
         interrupted: page(tasks.filter(x => x.interruption).map(projectTask), 0, 30), channels: await listChannels(),
         conversations: await listRooms(), timestamp: new Date().toISOString() });
     }
@@ -228,8 +233,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const requested = query.get("state");
       const state = requested === "closed" || requested === "delivered" ? "finished" : requested;
       const rows = ledger.tasks().filter(t => !state || (state === "not-running" ? t.phase === "queued" : taskFilter(t) === state));
-      const updated = (task: Task) => Date.parse(task.updatedAt || task.createdAt) || 0;
-      rows.sort((a, b) => updated(b) - updated(a) || a.id.localeCompare(b.id));
+      rows.sort(latestFirst);
       return ok(page(rows.map(projectTask), offset, limit));
     }
     const taskRow = /^\/tasks\/([^/]+)(?:\/(session|context-window|learning|dialogue|executions))?$/.exec(path);
