@@ -187,6 +187,18 @@ export class ChannelStore {
     return { items: rows.map(entry), total, revision };
   }
 
+  recentBefore(current: InboxEntry, limit: number, windowMs: number): InboxEntry[] {
+    const { channel, conversationId, senderId } = current.message;
+    if (!senderId) return [];
+    const rows = this.#db.prepare(`SELECT sequence, body, received_at, stored_at, handed_off_at, acknowledged
+      FROM channel_inbox AS inbox WHERE channel = ? AND conversation_id = ? AND sequence < ?
+      AND received_at >= ? AND kind = 'message' AND acknowledged IN (0, 1)
+      AND json_extract(body, '$.senderId') = ? AND coalesce(json_extract(body, '$.own'), 0) = 0
+      AND NOT (${superseded("inbox")}) ORDER BY sequence DESC LIMIT ?`)
+      .all(channel, conversationId, current.sequence, current.receivedAt - windowMs, senderId, limit) as Row[];
+    return rows.map(entry).reverse();
+  }
+
   consoleInbox(offset: number, limit: number, status: string | null) {
     const filter = `acknowledged = 0 AND NOT (${superseded("inbox")})`;
     const counts = this.#db.prepare(`SELECT count(handed_off_at) processing,

@@ -92,3 +92,67 @@ for (const batch of [false, true]) test("Router can read a DingTalk screenshot b
   assert.equal(ledger.tasks().length, 3);
 });
 
+
+test("a separately sent addressed request receives the same-room screenshot and identifier and dispatches Work", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "cc-router-reference-"));
+  const store = new ChannelStore(join(dir, "channels.sqlite"));
+  const ledger = new TaskLedger(join(dir, "tasks.sqlite"));
+  const now = Date.now(), work = Promise.withResolvers<void>();
+  const id = "fixture-screenshot", target = "Same-room batch 823";
+  const message = (messageId: string, text: string, extra = {}) => ({
+    channel: "dingtalk", conversationId: conversation, senderId: "operator",
+    messageId, revision: "0", kind: "message" as const, text, occurredAt: now, ...extra
+  });
+  const png = {kind:"image" as const, name:"reference.png", resourceId:"fixture-media"};
+  const adapter = new DingTalkChannel({ selfSenderId: "bot", transport: {
+    async *events() {},
+    async run(args, cwd) {
+      const get = (flag: string) => args[args.indexOf(flag) + 1];
+      if (args[1] === "+messages-resource-download") {
+        assert.equal(get("--message-id"), id);
+        assert.equal(get("--open-conversation-id"), conversation);
+        await writeFile(join(cwd!, get("--output")!), image);
+        return {ok:true,data:{messageVerified:true,messageId:id,resourceId:"fixture-media",resourceType:"mediaId",localPath:get("--output")}};
+      }
+      if (args[1] === "+messages-mget") {
+        return {ok:true,data:{contractVersion:"im.message-list.v1",messagesComplete:true,failedCount:0,
+          messages:[{messageId:id,conversationId:conversation,senderId:"operator",msgType:"richText",
+            text:"[image]",resourceRefs:[{type:"mediaId",resourceId:"fixture-media"}]}]}};
+      }
+      assert.fail("Unexpected provider call: " + args[1]);
+    }
+  }});
+  const channels = new ChannelGateway({store, adapters:[adapter]});
+  const app = new CCApplication({workspace:dir,dataDir:dir,ledger,channels,async run(options, turn) {
+    let output: Record<string, unknown> = { action:"ignore" };
+    if (options.role === "router") {
+      assert.match(turn.history?.join("\n") ?? "", /Same-room batch 823/);
+      assert.doesNotMatch(turn.history?.join("\n") ?? "", /other-room|other-person|old-reference/);
+      assert.equal(turn.attachments?.length, 1);
+      const path = turn.attachments![0]!.match(/Use native Read on (.*?) before deciding/)?.[1];
+      assert.ok(path);
+      assert.deepEqual(await readFile(path), image);
+      output = {action:"work",title:"Review batch 823",instruction:"Investigate Same-room batch 823 with the attached screenshot"};
+    } else if (options.role === "work") {
+      assert.match(turn.objective, /Same-room batch 823/);
+      assert.equal(turn.attachments?.length, 1);
+      const path = turn.attachments![0]!.match(/Use native Read on (.*)/)?.[1];
+      assert.ok(path);
+      assert.deepEqual(await readFile(path), image);
+      work.resolve();
+    } else if (options.role === "review") output = {accepted:false,reason:"Fixture stops before delivery"};
+    return {sessionId:options.role+"-fixture",text:"",output,durationMs:1,firstOutputMs:1,usage:{inputTokens:1,outputTokens:1}};
+  }});
+  t.after(async () => { await app.waitForWork(); await app.close(); store.close(); ledger.close(); await rm(dir,{recursive:true,force:true}); });
+  channels.receive(message("old","old-reference",{attachments:[png]}),now-240_000);
+  channels.receive(message("outside","other-room",{conversationId:"outside",attachments:[png]}),now-3_000);
+  channels.receive(message("other","other-person",{senderId:"someone-else",attachments:[png]}),now-2_000);
+  channels.receive(message(id,"[image]",{attachments:[png]}),now-1_500);
+  channels.receive(message("identifier",target),now-1_000);
+  for (let i=0;i<4;i++) channels.acknowledge(channels.nextBatch(10).map(row=>row.sequence));
+  channels.receive(message("request","小小鹏，查一下这个"),now);
+  await app.poll();
+  await work.promise;
+  assert.equal(ledger.tasks().length,1);
+  assert.equal(store.pendingCount(),0);
+});
