@@ -612,3 +612,46 @@ test("Router retracts its own quote and resends only after confirmed recall", as
   assert.equal(f.sent.at(-1)?.replyTo, "q");
   assert.equal(f.channels.store.receipt(target)?.state, "recalled");
 });
+
+test("a quoted permission retry checks current access without resuming a denied command", async t => {
+  let workRuns = 0, controlRuns = 0;
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "work") {
+      workRuns++;
+      return result("original-work", "Partial results; a historic shell operation is unverified.");
+    }
+    if (options.role === "review") return result("review", "", { accepted: true, reason: "Partial evidence only." });
+    if (turn.objective.includes("passed temporary review")) return result("router", "", { action: "follow_up", followUp: {
+      kind: "time", checkAt: "2030-01-01T06:00:00Z", assignee: "Bot", nextStep: "Check independent evidence."
+    } });
+    if (options.role === "control") {
+      controlRuns++;
+      assert.ok(turn.evidence?.some(line => line.startsWith("Fresh host probe: read metadata")));
+      assert.ok(turn.evidence?.some(line => line.includes("No shell command was run")));
+      return result("access-control", "The configured workspace exists; no Shell approval was established.");
+    }
+    if (turn.message === "Start access fixture") return result("router", "", { action: "work", title: "Access fixture" });
+    if (turn.evidence?.some(line => line.startsWith("Control lookup: "))) {
+      assert.ok(turn.evidence.some(line => line.includes("Fresh host probe: read metadata")));
+      return result("router", "", { action: "reply", text: "Workspace metadata is readable. Bash is not verified." });
+    }
+    assert.equal(turn.message, "\u518d\u8bd5\u8bd5");
+    assert.match(options.guidance ?? "", /runtimeAccess true/);
+    assert.ok(turn.evidence?.some(line => line.startsWith("{") && JSON.parse(line).id === f.ledger.tasks()[0]!.id));
+    return result("router", "", { action: "control", taskId: f.ledger.tasks()[0]!.id, runtimeAccess: true });
+  });
+  f.channels.receive(message("start", "Start access fixture"));
+  await f.app.poll();
+  await f.app.waitForWork();
+  f.channels.receive({ ...message("first-bot", "Prior approval wording", "start"), own: true });
+  f.channels.receive(message("requester-aside", "The environment changed", "first-bot"));
+  f.channels.acknowledge(f.channels.nextBatch(5).map(row => row.sequence));
+  f.channels.receive({ ...message("second-bot", "Shell operation did not run", "requester-aside"), own: true });
+  f.channels.receive(message("retry", "\u518d\u8bd5\u8bd5", "second-bot"));
+  await f.app.poll();
+  await f.app.waitForControl();
+  assert.equal(controlRuns, 1);
+  assert.equal(workRuns, 1);
+  assert.equal(f.sent.at(-1)?.replyTo, "retry");
+  assert.match(f.sent.at(-1)?.text ?? "", /Workspace metadata is readable/);
+});
