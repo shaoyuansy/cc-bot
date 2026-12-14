@@ -504,7 +504,9 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         : app.snapshot().roles?.some(x => x.role === scope && x.status === "running") ?? false;
       const sessionId = task ? task.sessions.work : await readFile(join(dataDir, "router-session"), "utf8").then(text => text.trim())
         .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return undefined; });
-      const native = await nativeSessionPage({ dataDir, sessionId, query, active, role: scope });
+      const secrets = Object.entries(options.env ?? {}).flatMap(([key, value]) =>
+        /token|password|secret|api[_-]?key/i.test(key) && value ? [value] : []);
+      const native = await nativeSessionPage({ dataDir, sessionId, query, active, role: scope, secrets });
       if (native) return native;
       const { events: rows, nextCursor, cursorUnavailable } = history.pageScope(scope, { taskId: task?.id, before: query.get("before") ?? undefined, limit });
       if (cursorUnavailable) return webError(409, "SESSION_PAGE_STALE");

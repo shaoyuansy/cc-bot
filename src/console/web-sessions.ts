@@ -4,14 +4,17 @@ import { join } from "node:path";
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const readBytes = 2 * 1024 * 1024;
+const toolCallLookback = 64 * 1024;
 type Detail = {
   id: string; role: "user" | "assistant" | "tool"; text: string; createdAt?: string;
   kind?: string; toolName?: string; callId?: string; isError?: boolean;
   requestId?: string;
+  source?: { sessionId: string; entryId: string; callId: string };
+  detailState?: "not-recorded" | "empty" | "withheld";
 };
 type NativeRow = {
   uuid?: string; type?: string; sessionId?: string; timestamp?: string; isSidechain?: boolean;
-  message?: { content?: string | {type: string; text?: string; id?: string; name?: string; tool_use_id?: string; is_error?: boolean}[] };
+  message?: { content?: string | {type: string; text?: string; id?: string; name?: string; tool_use_id?: string; is_error?: boolean; input?: unknown; content?: unknown}[] };
 };
 const entity = (s: string) => s.replace(/&(amp|lt|gt);/g, (_, key: "amp"|"lt"|"gt") => ({ amp: "&", lt: "<", gt: ">" })[key]);
 const safeText = (s: string) => s
@@ -20,6 +23,34 @@ const safeText = (s: string) => s
   .replace(/\bBearer\s+[A-Za-z0-9._-]{12,}/gi, "Bearer [redacted]")
   .trim().slice(0, 12000);
 const names = (key: string) => key.slice(0, 80).replace(/[^A-Za-z0-9_:. -]/g, "");
+const toolLimit = 96 * 1024;
+function visibleToolBody(value: string, secrets: readonly string[]) {
+  let text = value.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "")
+    .replace(/-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z]+ )?PRIVATE KEY-----/g, "[已隐藏密钥]")
+    .replace(/\b(?:sk-ant-|sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}\b/g, "[已隐藏密钥]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{8,}={0,2}/gi, "Bearer [已隐藏密钥]")
+    .replace(/(\b(?:https?|postgres(?:ql)?|redis):\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[已隐藏凭据]@")
+    .replace(/((?:["']?[\w-]*(?:token|password|api[_-]?key|secret|authorization)[\w-]*["']?)\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'[^'\r\n]*'|[^\s,}]+)/gi, "$1[已隐藏凭据]");
+  for (const secret of secrets) if (secret.length >= 8) text = text.replaceAll(secret, "[已隐藏凭据]");
+  return text.length > toolLimit ? text.slice(0, toolLimit) + "\n… [输出过长，后续未在此处展示]" : text;
+}
+function toolResultBody(content: unknown): { text: string; detailState?: Detail["detailState"] } {
+  if (typeof content === "string") return { text: content, ...(!content.trim() && { detailState: "empty" as const }) };
+  if (!Array.isArray(content)) return { text: "", detailState: "not-recorded" };
+  const parts = content.flatMap(block => {
+    if (block?.type === "text" && typeof block.text === "string") return [block.text];
+    if (block?.type === "image") return ["[图片输出]"];
+    if (block?.type === "document") return ["[文档输出]"];
+    return [];
+  });
+  return { text: parts.join("\n"), ...(!parts.length && { detailState: content.length ? "not-recorded" as const : "empty" as const }) };
+}
+function protectedToolPath(input: unknown): boolean {
+  if (!input || typeof input !== "object") return false;
+  const path = (input as { file_path?: unknown }).file_path;
+  return typeof path === "string" && /(?:^|[/\\])(?:\.env(?:[./\\]|$)|\.ssh(?:[/\\]|$)|\.credentials[^/\\]*|(?:credentials|auth|kubeconfig)(?:[.-][^/\\]*)?(?:[/\\]|$))/i.test(path);
+}
+
 const marker = (session: string, position: number) => session + "." + position;
 const point = (session: string, raw: string | null) => {
   const match = raw && /^(.*)\.(\d+)$/.exec(raw);
@@ -42,7 +73,7 @@ async function transcript(dataDir: string, sessionId: string) {
   }
 }
 
-function project(row: NativeRow, role?: "router" | "work"): Detail[] {
+function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls: Map<string, {name: string; protected: boolean}>, secrets: readonly string[]): Detail[] {
   const createdAt = row.timestamp;
   if (!row.uuid || row.isSidechain || !row.message) return [];
   const content = row.message.content;
@@ -78,17 +109,30 @@ function project(row: NativeRow, role?: "router" | "work"): Detail[] {
       const text = safeText(block.text);
       return text ? [{ id, role: "assistant", text, createdAt }] : [];
     }
-    if (row.type === "assistant" && block.type === "tool_use" && block.name && block.id)
-      return [{ id, role: "tool", kind: "tool-call", toolName: names(block.name), callId: block.id, text: names(block.name), createdAt }];
-    if (row.type === "user" && block.type === "tool_result" && block.tool_use_id)
-      return [{ id, role: "tool", kind: "tool-result", callId: block.tool_use_id, text: block.is_error ? "执行失败" : "执行完成",
+    if (row.type === "assistant" && block.type === "tool_use" && block.name && block.id) {
+      const name = names(block.name);
+      const restricted = protectedToolPath(block.input);
+      toolCalls.set(block.id, { name, protected: restricted });
+      const source = { sessionId: row.sessionId!, entryId: id, callId: block.id };
+      return [{ id, role: "tool", kind: "tool-call", toolName: name, callId: block.id, source, createdAt,
+        text: restricted || block.input === undefined ? "" : visibleToolBody(JSON.stringify(block.input, null, 2), secrets),
+        ...(restricted ? { detailState: "withheld" } : block.input === undefined ? { detailState: "not-recorded" } : {}) }];
+    }
+    if (row.type === "user" && block.type === "tool_result" && block.tool_use_id) {
+      const call = toolCalls.get(block.tool_use_id);
+      const source = { sessionId: row.sessionId!, entryId: id, callId: block.tool_use_id };
+      const result = toolResultBody(block.content);
+      return [{ id, role: "tool", kind: "tool-result", callId: block.tool_use_id, toolName: call?.name, source,
+        text: !call || call.protected ? "" : visibleToolBody(result.text, secrets),
+        detailState: !call || call.protected ? "withheld" : result.detailState,
         isError: block.is_error === true, createdAt }];
+    }
     return [];
   });
 }
 
-export async function nativeSessionPage({ dataDir, sessionId, query, active, role }: {
-  dataDir: string; sessionId?: string; query: URLSearchParams; active: boolean; role?: "router" | "work";
+export async function nativeSessionPage({ dataDir, sessionId, query, active, role, secrets = [] }: {
+  dataDir: string; sessionId?: string; query: URLSearchParams; active: boolean; role?: "router" | "work"; secrets?: readonly string[];
 }) {
   if (!sessionId || !uuid.test(sessionId)) return;
   const pathname = await transcript(dataDir, sessionId);
@@ -100,14 +144,17 @@ export async function nativeSessionPage({ dataDir, sessionId, query, active, rol
     const checkpoint = point(sessionId, query.get("checkpoint"));
     const forward = before === undefined && checkpoint !== undefined && checkpoint <= size;
     const end = forward ? Math.min(size, checkpoint + readBytes) : Math.min(size, before ?? size);
-    const start = forward ? checkpoint : Math.max(0, end - readBytes);
+    const start = forward ? Math.max(0, checkpoint - toolCallLookback) : Math.max(0, end - readBytes);
+    if (forward && checkpoint === size) return { items: [], status: "ready", scope: "cc-native-session", sessionId, before: null,
+      checkpoint: marker(sessionId, checkpoint), hasNewer: false, revision: createHash("sha256").update(sessionId).digest("hex"), live: { active, items: [] } };
     const chunk = Buffer.alloc(end - start);
     const { bytesRead } = await handle.read(chunk, 0, chunk.length, start);
     const lines = chunk.subarray(0, bytesRead);
-    const first = !forward && start > 0 ? Math.max(lines.indexOf(10) + 1, 0) : 0;
+    const first = start > 0 ? Math.max(lines.indexOf(10) + 1, 0) : 0;
     const at = lines.lastIndexOf(10);
     const readEnd = at < first ? first : at + 1;
     let consumed = first;
+    const toolCalls = new Map<string, {name: string; protected: boolean}>();
     const rows: { at: number; values: Detail[] }[] = [];
     for (const line of lines.subarray(first, readEnd).toString("utf8").split("\n")) {
       const rowAt = consumed;
@@ -116,8 +163,8 @@ export async function nativeSessionPage({ dataDir, sessionId, query, active, rol
       try {
         const row = JSON.parse(line) as NativeRow;
         if (row.sessionId !== sessionId || (row.type !== "user" && row.type !== "assistant")) continue;
-        const values = project(row, role);
-        if (values.length) rows.push({ at: start + rowAt, values });
+        const values = project(row, role, toolCalls, secrets);
+        if (values.length && (!forward || start + rowAt >= checkpoint)) rows.push({ at: start + rowAt, values });
       } catch {}
     }
     const limit = Math.min(80, Math.max(1, Number(query.get("limit")) || 60));
