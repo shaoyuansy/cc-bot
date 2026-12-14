@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { script, page, style } from "./page.ts";
+import { consoleAssets, openLegacyConsole } from "./web.ts";
 import { projectTiming } from "./telemetry.ts";
 import type { FollowUp } from "../ledger/types.ts";
 import type { TaskLedger } from "../ledger/index.ts";
@@ -40,9 +41,10 @@ export interface ConsoleEvent {
   sdkRunId?: string;
   state?: "running" | "completed" | "failed" | "stopped" | "unknown";
   code?: string;
+  failure?: { reason: string; code?: string; toolName?: string };
   usage?: ConsoleUsage;
   compact?: { trigger: "auto" | "manual"; beforeTokens: number; afterTokens?: number };
-  contextWindow?: { compactId: string; estimatedTokens: number; maxTokens: number; thresholdTokens?: number; autoCompactEnabled: boolean };
+  contextWindow?: { compactId: string; estimatedTokens: number; maxTokens: number; thresholdTokens?: number; autoCompactEnabled: boolean; categories?: {key: string; tokens: number}[] };
 }
 
 export interface ConsoleSnapshot {
@@ -77,13 +79,15 @@ export interface ConsoleOptions {
   host?: string;
   port?: number;
   token?: string;
+  legacy?: Parameters<typeof openLegacyConsole>[1];
 }
 
 export function projectEvent({
-  id, kind, label, at, timingMs, timingSource, role, taskId, requestId, traceId, callId, sdkTaskId, sdkRunId, state, code, usage, compact, contextWindow, channelOrigin, sharedRouterTraceId, upstreamRequestId, responseModel
+  id, kind, label, at, timingMs, timingSource, role, taskId, requestId, traceId, callId, sdkTaskId, sdkRunId, state, code, failure, usage, compact, contextWindow, channelOrigin, sharedRouterTraceId, upstreamRequestId, responseModel
 }: ConsoleEvent): ConsoleEvent {
   return {
     id, kind, label, at, timingMs, timingSource, role, taskId, requestId, traceId, callId, sdkTaskId, sdkRunId, state, code,
+    ...(failure && { failure: { reason: failure.reason, code: failure.code, toolName: failure.toolName } }),
     ...(kind === "model.end" && upstreamRequestId && { upstreamRequestId }),
     ...(kind === "model.end" && responseModel && { responseModel }),
     channelOrigin: kind === "channel.received" && (channelOrigin === "live" || channelOrigin === "history") ? channelOrigin : undefined,
@@ -98,7 +102,7 @@ export function projectEvent({
     contextWindow: contextWindow && {
       compactId: contextWindow.compactId, estimatedTokens: contextWindow.estimatedTokens,
       maxTokens: contextWindow.maxTokens, thresholdTokens: contextWindow.thresholdTokens,
-      autoCompactEnabled: contextWindow.autoCompactEnabled
+      autoCompactEnabled: contextWindow.autoCompactEnabled, categories: contextWindow.categories
     },
     compact: compact && {
       trigger: compact.trigger,
@@ -145,12 +149,13 @@ function equalCredential(header: string, expected: Buffer) {
 }
 
 export async function startConsole({
-  host = "127.0.0.1", port = 0, token, snapshot, history, reviews
+  host = "127.0.0.1", port = 0, token, snapshot, history, reviews, legacy
 }: ConsoleOptions) {
   if (!loopback.has(host) && !token) {
     throw new Error("A console token is required when binding outside loopback.");
   }
   const credential = token ? Buffer.from("Basic " + Buffer.from("operator:" + token).toString("base64")) : null;
+  const browser = legacy && await openLegacyConsole(consoleAssets, { ...legacy, token });
   const server = createServer(async (req, res) => {
     res.setHeader("Cache-Control", "private, no-store");
     res.setHeader("Content-Security-Policy", securityPolicy);
@@ -159,17 +164,28 @@ export async function startConsole({
       res.writeHead(403).end();
       return;
     }
+    const url = URL.parse(req.url ?? "/", "http://localhost");
+    if (!url) {
+      res.writeHead(400).end();
+      return;
+    }
+    if (browser) {
+      const base = "http://" + req.headers.host;
+      res.setHeader("Content-Security-Policy", securityPolicy + "; img-src 'self' data: blob:; font-src 'self'; style-src-attr 'unsafe-inline'");
+      try {
+        if (await browser(req, res, url, base)) return;
+      } catch {
+        if (!res.headersSent) res.writeHead(503);
+        res.end();
+        return;
+      }
+    }
     if (credential && !equalCredential(req.headers.authorization ?? "", credential)) {
       res.writeHead(401, { "WWW-Authenticate": 'Basic realm="CC Bot operator"' }).end();
       return;
     }
     if (req.method !== "GET" && req.method !== "HEAD") {
       res.writeHead(405, { Allow: "GET, HEAD" }).end();
-      return;
-    }
-    const url = URL.parse(req.url ?? "/", "http://localhost");
-    if (!url) {
-      res.writeHead(400).end();
       return;
     }
     const asset = staticContent.get(url.pathname);

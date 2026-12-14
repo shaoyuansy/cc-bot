@@ -4,6 +4,7 @@ import { basename, join, relative, resolve } from "node:path";
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import type { Role } from "../runtime.ts";
 import type { RolePrinciple } from "../turn.ts";
+import { openOperatorPrinciples } from "./operator-principles.ts";
 
 export type RouterMemoryChange = { entry: string; text: string; replace?: string };
 
@@ -21,15 +22,17 @@ export interface Knowledge {
   contactsEntriesDir: string;
   contactsIndexPath: string;
   skillsDir: string;
+  operatorPrinciples: ReturnType<typeof openOperatorPrinciples>;
   readPrinciples(): Promise<readonly RolePrinciple[]>;
+  readContactsIndex(): Promise<string>;
   refreshIndexes(): Promise<void>;
   stageRouterMemory(changes: readonly RouterMemoryChange[]): Promise<void>;
   session(role: Role): SessionKnowledge;
 }
 
 const memoryReadGuidance = "When prior conventions or known facts affect the decision, locate the matching entry with native Read or Grep on the shared memory index, then open only the relevant record.";
-const memoryWriteGuidance = "Maintain confirmed lasting team facts during the ordinary turn with native Read, Write or Edit. Search the index first: edit the matching entry when the fact changes and add an entry only for a genuinely new durable topic. Leave unchanged facts alone; keep temporary work and compaction handoffs in the conversation or task ledger. Start each indexed Markdown record with a # Title and a > one-line lookup description. Update the record, not the generated index.";
-const contactGuidance = "When a sender, form of address or responsible person matters, consult the private contact index and read the matching profile. Distinguish namesakes using verified actor IDs and evidence, not the same display name. Put only verified identity, responsibilities and lasting preferences in one Markdown file per person; link names or identities only when verified. Correct the same file with native Edit when the person corrects a fact. Temporary assignments belong in the task ledger; do not quote or attach the private profile in a channel.";
+const memoryWriteGuidance = "Maintain confirmed lasting team facts during the ordinary turn with native Read, Write or Edit. Search the index first: edit the matching entry when the fact changes and add an entry only for a genuinely new durable topic. Leave unchanged facts alone; keep temporary work and compaction handoffs in the conversation or task ledger. Start with a single > lookup description and no separate title: one or two concise sentences that name the topic, when to open the record and what it helps decide; never copy or truncate Summary for the index. In the body write Summary:, **Why:**, **How to apply:**, and optional **Clues:** for useful source pointers. If the reason is not documented, say so rather than guessing. Update the record, not the generated index.";
+const contactGuidance = "When a sender, form of address or responsible person matters, use the private contacts index supplied in context without reopening it; open the matching profile only if you need details beyond the index. Distinguish namesakes using verified actor IDs and evidence, not the same display name. Put only verified identity, responsibilities and lasting preferences in one Markdown file per person; link names or identities only when verified. Correct the same file with native Edit when the person corrects a fact. Temporary assignments belong in the task ledger; do not quote or attach the private profile in a channel.";
 
 const escapeLabel = (value: string) => value.replace(/[\\\[\]]/g, "\\$&");
 const markdownPath = (value: string) => value.replace(/[%<>?#]/g, encodeURIComponent);
@@ -43,6 +46,7 @@ async function entryHeader(file: string) {
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean);
+    if (heading?.startsWith("> ")) return { title: heading.slice(2), summary: undefined };
     return {
       title: heading?.startsWith("# ") ? heading.slice(2) : basename(file, ".md"),
       summary: summary?.startsWith("> ") ? summary.slice(2) : undefined
@@ -197,10 +201,16 @@ export async function openKnowledge(dataDir: string): Promise<Knowledge> {
     await savePendingMemory();
   }
 
+  async function readContactsIndex() {
+    const index = await readFile(contactsIndexPath, "utf8").catch(() => "");
+    return index.split(/\r?\n/).filter(line => line.startsWith("- [")).join("\n");
+  }
+
   await refreshIndexes();
   return {
     memoryDir, memoryEntriesDir, memoryIndexPath, contactsDir, contactsEntriesDir, contactsIndexPath,
-    skillsDir, refreshIndexes, stageRouterMemory, readPrinciples: () => readPrinciples(principlesPath),
+    skillsDir, refreshIndexes, stageRouterMemory, readContactsIndex, readPrinciples: () => readPrinciples(principlesPath),
+    operatorPrinciples: openOperatorPrinciples(dataDir),
     session(role) {
       const router = role === "router";
       return {
@@ -216,22 +226,30 @@ export async function openKnowledge(dataDir: string): Promise<Knowledge> {
             }] }],
             SessionStart: [{ matcher: "compact", hooks: [async () => {
               await refreshIndexes().catch(() => console.error("Knowledge index refresh failed"));
-              const index = await readFile(contactsIndexPath, "utf8").catch(() => "");
-              const rows = index.split(/\r?\n/).filter(line => line.startsWith("- ["));
-              return rows.length ? { hookSpecificOutput: {
+              const index = await readContactsIndex();
+              return index ? { hookSpecificOutput: {
                 hookEventName: "SessionStart",
-                additionalContext: "Current private contacts index. Use these lookup entries to find the matching profile.\n" + rows.join("\n")
+                additionalContext: "Refreshed private contacts index. Use it directly instead of older lookup entries; do not reopen the index.\n" + index
               } } : {};
             }] }]
           }),
-          PostToolUse: [{ matcher: "^(Write|Edit)$", hooks: [async event => {
-            if (event.hook_event_name !== "PostToolUse") return {};
-            const input = event.tool_input as { file_path?: unknown } | undefined;
-            if (typeof input?.file_path !== "string") return {};
-            const file = resolve(event.cwd, input.file_path);
-            const update = isEntry(memoryEntriesDir, file) ? refreshMemory
-              : router && isEntry(contactsEntriesDir, file) ? refreshContacts : undefined;
-            if (update) await update().catch(() => console.error("Knowledge index refresh failed"));
+          PostToolBatch: [{ hooks: [async event => {
+            if (event.hook_event_name !== "PostToolBatch") return {};
+            let memoryChanged = false;
+            let contactsChanged = false;
+            for (const call of event.tool_calls) {
+              if (call.tool_name !== "Write" && call.tool_name !== "Edit") continue;
+              const input = call.tool_input as { file_path?: unknown } | undefined;
+              if (typeof input?.file_path !== "string") continue;
+              const file = resolve(event.cwd, input.file_path);
+              if (isEntry(memoryEntriesDir, file)) memoryChanged = true;
+              else if (router && isEntry(contactsEntriesDir, file)) contactsChanged = true;
+            }
+            const updates = await Promise.allSettled([
+              ...(memoryChanged ? [refreshMemory()] : []),
+              ...(contactsChanged ? [refreshContacts()] : [])
+            ]);
+            if (updates.some(update => update.status === "rejected")) console.error("Knowledge index refresh failed");
             return {};
           }] }]
         },

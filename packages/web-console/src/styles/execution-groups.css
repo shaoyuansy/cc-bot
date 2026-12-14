@@ -1,0 +1,201 @@
+/* Shared execution disclosures use the existing BoardUI surface and controls. */
+.execution-tool-group { width: 100%; min-width: 0; }
+.execution-tool-group > summary { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; cursor: pointer; min-height: 44px; padding: 6px 2px; border-radius: var(--board-radius-control); font-size: 12px; color: var(--board-muted); list-style: none; overflow-wrap: anywhere; }
+.execution-tool-group > summary::-webkit-details-marker { display: none; }
+.execution-tool-group > summary:hover { color: var(--board-text); background: var(--board-panel); }
+.execution-tool-group > summary:active { background: var(--board-hover); }
+.execution-tool-group > summary:focus-visible { outline: 2px solid var(--board-focus); outline-offset: 3px; }
+.execution-tool-group-chevron { flex: 0 0 12px; font-size: 18px; line-height: 18px; text-align: center; }
+.execution-tool-group[open] > summary > .execution-tool-group-chevron { transform: rotate(90deg); }
+.execution-tool-group-summary { min-width: 0; overflow-wrap: anywhere; }
+.execution-tool-group-action { margin-left: auto; white-space: nowrap; font-size: 11px; }
+.execution-tool-group-items { display: flex; flex-direction: column; gap: 12px; min-width: 0; margin: 2px 0 8px 7px; padding: 2px 0 4px 14px; border-left: 1px solid var(--board-border); }
+.execution-tool-group-items > .message { width: 100%; min-width: 0; }
+.execution-tool-group-items .tool-message { padding: 6px 0; border: 0; background: transparent; }
+.execution-tool-group-items .message-meta { margin-bottom: 2px; }
+.execution-tool-group-items .tool-message > summary { min-height: 32px; align-content: center; }
+
+/* Execution-only reading flow, independently implemented from the reference layout. */
+.execution-transcript { background: var(--board-panel); --execution-mono: "Geist Mono", ui-monospace, Consolas, monospace; }
+.execution-transcript .transcript { overflow-anchor: none; }
+.execution-history-start { min-height: 32px; padding-bottom: 10px; color: var(--board-muted); font-size: 11px; text-align: center; }
+.execution-transcript .message-column { max-width: none; padding: 16px max(16px, calc((100% - 760px) / 2)) 22px; gap: 0; }
+.execution-transcript .message { width: 100%; max-width: 100%; align-self: stretch; }
+.execution-transcript .message:not(.message-user) > .message-body { margin: 0; padding: 0; border: 0; border-radius: 0; box-shadow: none; background: transparent; --board-muted: inherit; }
+.execution-transcript .message-assistant { padding: 7px 0; }
+.execution-transcript .markdown { font-size: 13px; line-height: 1.7; }
+.execution-transcript .markdown p, .execution-transcript .markdown :is(ul, ol) { margin: .5em 0; }
+.execution-transcript .markdown :is(ul, ol) { padding-left: 1.4em; }
+.execution-transcript .message-user { padding: 12px 0; align-items: flex-end; }
+.execution-transcript .message-user > .message-body { max-width: 82%; margin-left: auto; }
+.execution-transcript .execution-message-role { font-size: 11px; color: var(--board-muted); }
+.execution-transcript .execution-message-role:not(:has(.execution-tool-state)) { height: 0; }
+.execution-transcript .message-tool { margin: 1px 0 5px; }
+.execution-transcript .execution-tool-input-row { padding: 4px 0; min-width: 0; }
+.execution-transcript .execution-tool-output-row { margin: 0 0 2px 21px; min-width: 0; font: 11.5px/1.9 var(--execution-mono); color: var(--board-muted); }
+.execution-transcript .execution-tool-input > summary { font: 12px/2 var(--execution-mono); }
+.execution-transcript .execution-tool-input > summary > strong { font-weight: 600; }
+.execution-transcript :is(.execution-tool-input, .execution-tool-output) > summary { list-style: none; cursor: pointer; overflow-wrap: anywhere; }
+.execution-transcript :is(.execution-tool-input, .execution-tool-output) > summary::-webkit-details-marker { display: none; }
+.execution-transcript :is(.execution-tool-input, .execution-tool-output) > summary:hover { color: var(--board-text); }
+.execution-transcript :is(.execution-tool-input, .execution-tool-output) > summary:focus-visible { outline: 2px solid var(--board-focus); outline-offset: 3px; }
+.execution-transcript .execution-tool-preview, .execution-transcript .execution-tool-more { color: var(--board-muted); }
+.execution-transcript summary:hover .execution-tool-preview { color: var(--board-text); }
+.execution-transcript .execution-tool-state { margin-left: 6px; color: var(--board-muted); font: 10.5px/1.9 var(--execution-mono); }
+.execution-transcript .execution-tool-state.is-error { color: var(--board-danger); }
+.execution-transcript .execution-tool-missing { font: 11.5px/1.9 var(--execution-mono); color: var(--board-muted); min-width: 0; overflow-wrap: anywhere; }
+.execution-transcript .tool-content { font: 11px/1.9 var(--execution-mono); padding: 8px 10px; max-height: 420px; margin: 6px 0 4px; border: 0; box-shadow: inset 0 0 0 1px var(--board-border); border-radius: 6px; background: var(--board-panel); white-space: pre-wrap; overflow-wrap: anywhere; }
+.execution-transcript .execution-tool-group { margin: 2px 0; }
+.execution-transcript .execution-tool-group > summary { min-height: 0; padding: 5px 0; gap: 9px; align-items: baseline; font-size: 12.5px; line-height: 1.8; }
+.execution-transcript .execution-tool-group > summary:hover, .execution-transcript .execution-tool-group > summary:active { background: transparent; }
+.execution-transcript .execution-tool-group-items { margin: 2px 0 8px 21px; padding: 0 0 0 12px; gap: 0; border-left: 1px solid var(--board-border); }
+
+/* Adapted from pi-agent-dashboard ToolCallStep / ToolBurstGroup and liveness
+ * CSS, MIT © 2026 Robert Csakany. See licenses/pi-agent-dashboard-MIT.txt. */
+.execution-transcript .pi-tool-frame,
+.execution-transcript .execution-tool-group { margin: 8px 16px; padding-left: 12px; border-left: 2px solid var(--board-border); width: auto; }
+.execution-transcript .execution-tool-group > summary,
+.pi-tool-step > summary { display: flex; align-items: center; gap: 6px; min-height: 28px; padding: 3px 4px; border-radius: 6px; font-size: 12px; line-height: 1.6; color: var(--board-muted); cursor: pointer; list-style: none; }
+.pi-tool-step > summary::-webkit-details-marker { display: none; }
+.pi-tool-step > summary:hover { color: var(--board-text); }
+.pi-tool-step > summary:focus-visible { outline: 2px solid var(--board-focus); outline-offset: 2px; }
+.pi-tool-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pi-tool-state { font-size: 10px; white-space: nowrap; }
+.pi-tool-chevron { margin-left: auto; transition: transform 160ms ease; }
+.pi-tool-step[open] > summary > .pi-tool-chevron,
+.execution-tool-group[open] > summary > .pi-tool-chevron { transform: rotate(90deg); }
+.pi-tool-status { display: inline-flex; align-items: center; flex: 0 0 14px; }
+.pi-tool-status.is-complete { color: var(--board-success, #4d9c70); }
+.pi-tool-status.is-error { color: var(--board-danger); }
+.pi-tool-status.is-running { color: #b98b29; }
+.pi-tool-status.is-running svg { animation: pi-tool-spin 1.8s linear infinite; }
+.execution-transcript .execution-tool-group-items { margin: 4px 0; padding: 0; border: none; gap: 8px; }
+.execution-transcript .execution-tool-group-items .pi-tool-frame { margin: 0; }
+.pi-tool-body { --pi-expanded-bg: #fafafa; --pi-code-bg: #f5f5f5; --pi-expanded-text: #444; margin: 4px 0 0 16px; padding: 8px; border: 1px solid var(--board-border); border-radius: 12px; background: var(--pi-expanded-bg); color: var(--pi-expanded-text); box-shadow: 0 4px 6px -1px rgb(0 0 0 / 10%), 0 2px 4px -2px rgb(0 0 0 / 10%); overflow-x: auto; }
+[data-theme="dark"] .pi-tool-body { --pi-expanded-bg: #141414; --pi-code-bg: #1a1a1a; --pi-expanded-text: #b0b0b0; }
+.pi-tool-body .tool-part { margin: 0; }
+.pi-tool-body .tool-part + .tool-part { margin-top: 8px; }
+.pi-tool-body .tool-part h4 { font-size: 10px; margin: 0 0 4px; }
+.execution-transcript .pi-tool-body .tool-content { margin: 0; padding: 0; background: transparent; box-shadow: none; border: 0; color: var(--pi-expanded-text); }
+.pi-tool-shimmer { position: relative; overflow: hidden; }
+.pi-tool-shimmer::after { content: ''; position: absolute; inset: 0; pointer-events: none; border-radius: inherit; background: linear-gradient(100deg, transparent 20%, rgb(250 204 21 / 10%) 45%, rgb(250 204 21 / 16%) 50%, rgb(250 204 21 / 10%) 55%, transparent 80%); animation: pi-tool-sweep 1.6s linear infinite; }
+@keyframes pi-tool-sweep { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+@keyframes pi-tool-spin { to { transform: rotate(360deg); } }
+@media(max-width: 760px) {
+ .execution-transcript .pi-tool-frame, .execution-transcript .execution-tool-group { margin-inline: 8px; }
+ .pi-tool-step > summary, .execution-transcript .execution-tool-group > summary { min-height: 44px; }
+}
+@media(prefers-reduced-motion: reduce) {
+ .pi-tool-shimmer::after, .pi-tool-status.is-running svg { animation: none; }
+ .pi-tool-shimmer::after { background: none; }
+ .pi-tool-chevron { transition: none; }
+}
+
+.pi-offscreen .pi-tool-shimmer::after, .pi-offscreen .pi-tool-status.is-running svg { animation-play-state: paused; }
+
+/* ChatView and ThinkingBlock: use the available pane, not the old 760px rail. */
+.execution-transcript .message-column { padding: 16px; }
+.execution-transcript .message-assistant { align-items: flex-start; padding: 8px 0; }
+/* Ordinary output, committed replies and legacy results share unboxed prose. */
+.execution-transcript .message-assistant:not(:has(.thinking-message)) > .message-body { width: fit-content; max-width: 80%; }
+.execution-transcript .message-assistant .markdown { font-size: 14px; line-height: 1.6; }
+.execution-transcript .message-assistant:has(.thinking-message) { padding: 4px 0; }
+.execution-transcript .thinking-message { border: 0; padding: 0 17px; font-size: 12px; color: var(--board-text); }
+.execution-transcript .thinking-message > summary { min-height: 28px; align-content: center; cursor: pointer; }
+.execution-transcript .thinking-message[open] > .markdown { margin: 4px 0; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--board-text); }
+@media(max-width:760px) {
+ .execution-transcript .message-assistant:not(:has(.thinking-message)) > .message-body { max-width: 95%; }
+ .execution-transcript .message-assistant:has(.thinking-message) { padding-inline: 0; }
+ .execution-transcript .thinking-message > summary { min-height: 44px; }
+}
+.execution-transcript .thinking-message > summary { display: flex; align-items: center; gap: 6px; list-style: none; }
+.execution-transcript .thinking-message > summary::-webkit-details-marker { display: none; }
+.pi-thinking-icon { color: var(--board-muted); }
+.thinking-message[open] > summary > .pi-tool-chevron { transform: rotate(90deg); }
+.pi-motion-cue { transition: opacity 180ms ease-out, transform 220ms cubic-bezier(.2,1.3,.4,1); }
+@starting-style { .pi-motion-cue { opacity: 0; transform: scale(.6); } }
+@media(prefers-reduced-motion: reduce) { .pi-motion-cue { transition: none; } }
+.execution-transcript .message-assistant:not(:has(.thinking-message)) { margin-block: 6px 10px; padding: 0; }
+.execution-transcript .execution-turn-items > .message-assistant:not(:has(.thinking-message)) { margin-block: 0; }
+.execution-transcript .message-assistant:not(:has(.thinking-message)) > .message-body > .markdown > :first-child { margin-block-start: 0; }
+.execution-transcript .message-assistant:not(:has(.thinking-message)) > .message-body > .markdown > :last-child { margin-block-end: 0; }
+.execution-transcript .pi-tool-body .tool-content { font-size: 12px; line-height: 1.5; max-height: none; }
+@media(max-width:760px) { .execution-transcript .message-column { padding: 8px; } }
+.execution-transcript .pi-tool-frame, .execution-transcript .execution-tool-group { margin-block: 2px; }
+.execution-transcript .execution-tool-group > summary, .pi-tool-step > summary { flex-wrap: nowrap; min-height: 20px; padding-block: 0; }
+.execution-tool-group-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pi-tool-count { flex-shrink: 0; color: var(--board-text); font-weight: 500; }
+.execution-transcript .execution-tool-group-items { gap: 2px; }
+.execution-transcript .thinking-message[open] > summary { margin-bottom: 0; }
+.execution-transcript .thinking-message > summary { min-height: 20px; }
+.pi-tool-status.is-running { animation: pi-tool-opacity 1.8s ease-in-out infinite; }
+@keyframes pi-tool-opacity { 0%,100% {opacity:1} 50% {opacity:.55} }
+@media(max-width:760px) { .execution-transcript .execution-tool-group > summary, .pi-tool-step > summary, .execution-transcript .thinking-message > summary { min-height: 44px; } }
+@media(prefers-reduced-motion:reduce) { .pi-tool-status.is-running { animation:none; } }
+.pi-offscreen .pi-tool-status.is-running { animation-play-state:paused; }
+.pi-specialized-tool .tool-part h4 { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+.pi-specialized-tool .tool-part + .tool-part { margin-top: 4px; }
+.pi-read-path, .pi-shell-command { display: flex; align-items: flex-start; gap: 8px; font: 12px/1.5 var(--execution-mono); color: var(--pi-expanded-text); }
+.pi-read-path code, .pi-shell-command code { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pi-read-path small, .pi-shell-command small { font: 10px/1.5 var(--execution-mono); color: var(--board-muted); flex-shrink: 0; white-space: nowrap; }
+.pi-shell-command > span { color: var(--board-success, #4d9c70); }
+.execution-transcript .pi-tool-body :is(.pi-read-output, .pi-plain-output) { padding: 8px; background: var(--pi-code-bg); border-radius: 4px; max-height: 320px; overflow: auto; }
+.pi-code-line { display: flex; }
+.pi-code-line > span:last-child { min-width: 0; }
+.pi-line-number { min-width: 2em; padding-right: 12px; text-align: right; user-select: none; opacity: .55; font-style: italic; }
+.pi-line-number::before { content: attr(data-line); }
+.pi-tool-breakdown { display: inline-flex; align-items: center; gap: 8px; min-width: 0; margin-left: 6px; color: var(--board-muted); }
+.pi-tool-breakdown > span { display: inline-flex; align-items: center; gap: 2px; font-variant-numeric: tabular-nums; }
+/* Empty source lines keep their height without inserting copyable filler. */
+.pi-code-line { min-height: 1.5em; }
+/* Prism token palette, scoped to file output; syntax never changes text content. */
+.pi-read-output .token.pi-token-comment, .pi-read-output .token.pi-token-prolog { color: #a0a1a7; }
+.pi-read-output .token.pi-token-keyword, .pi-read-output .token.pi-token-boolean { color: #a626a4; }
+.pi-read-output .token.pi-token-string, .pi-read-output .token.pi-token-attr-value { color: #50a14f; }
+.pi-read-output .token.pi-token-number, .pi-read-output .token.pi-token-function { color: #986801; }
+.pi-read-output .token.pi-token-property, .pi-read-output .token.pi-token-tag { color: #4078f2; }
+[data-theme="dark"] .pi-read-output .token.pi-token-comment { color: #5c6370; }
+[data-theme="dark"] .pi-read-output .token.pi-token-keyword, [data-theme="dark"] .pi-read-output .token.pi-token-boolean { color: #c678dd; }
+[data-theme="dark"] .pi-read-output .token.pi-token-string, [data-theme="dark"] .pi-read-output .token.pi-token-attr-value { color: #98c379; }
+[data-theme="dark"] .pi-read-output .token.pi-token-number, [data-theme="dark"] .pi-read-output .token.pi-token-function { color: #d19a66; }
+[data-theme="dark"] .pi-read-output .token.pi-token-property, [data-theme="dark"] .pi-read-output .token.pi-token-tag { color: #61afef; }
+/* Actual provisional Pi snapshots only. No local typing replay or fake progress. */
+.execution-transcript .pi-live-message:not(:has(.thinking-message)) > .message-body { position: relative; overflow: hidden; }
+.execution-transcript .pi-live-message:not(:has(.thinking-message)) > .message-body::after { content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; background: linear-gradient(100deg,transparent 20%,rgb(96 165 250 / 9%) 45%,rgb(96 165 250 / 15%) 50%,rgb(96 165 250 / 9%) 55%,transparent 80%); animation: pi-tool-sweep 1.6s linear infinite; }
+@media(prefers-reduced-motion:reduce) { .execution-transcript .pi-live-message > .message-body::after { animation:none; background:none; } }
+
+
+.pi-shell-command code { word-break: break-all; }
+.pi-tool-body .tool-part:first-child > h4 { display: none; }
+
+/* Native model phase, not simulated typing or an estimated token counter. */
+.pi-live-phase { display: flex; align-items: center; gap: 6px; margin: 8px 16px; font-size: 12px; color: var(--board-muted); }
+.pi-live-phase.phase-thinking { color: var(--board-muted); }
+.pi-live-phase-content { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
+.pi-live-spinner { flex: 0 0 auto; animation: pi-tool-spin 1.8s linear infinite; }
+@supports (background-clip: text) and (color: color-mix(in srgb, black, white)) {
+ @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .pi-live-phase.is-active > .pi-live-phase-content > .pi-live-phase-label {
+   background: linear-gradient(100deg, var(--board-muted) 37%, color-mix(in srgb, var(--board-text) 70%, var(--board-muted)) 50%, var(--board-muted) 63%) 130% 0 / 220% 100%;
+   background-clip: text;
+   color: transparent;
+   animation: pi-live-label-sweep 1.8s linear infinite;
+  }
+ }
+}
+@keyframes pi-live-label-sweep { from { background-position: 130% 0; } to { background-position: -30% 0; } }
+@media (forced-colors: active) { .pi-live-phase .pi-live-spinner { animation: none; } }
+.pi-live-elapsed { font-size: 10px; color: var(--board-muted); font-variant-numeric: tabular-nums; }
+.execution-transcript .pi-live-message > .message-body::after { content: none; }
+@media(prefers-reduced-motion:reduce) { .pi-live-spinner { animation: none; } }
+
+.pi-model-streaming .markdown > :last-child::after { content: ''; display: inline-block; width: 2px; height: 1em; margin-left: 3px; vertical-align: -.12em; background: currentColor; animation: pi-tool-opacity 1.2s ease-in-out infinite; }
+.pi-model-streaming:has(.thinking-message) .markdown { color: var(--board-text); }
+@media(prefers-reduced-motion:reduce) { .pi-model-streaming .markdown > :last-child::after { animation: none; } }
+
+/* Source labels distinguish system-admitted inputs from human messages. */
+.message-origin-label { color: var(--board-message-muted); font-size: 11px; font-weight: 500; line-height: 1.5; margin-bottom: 6px; }
+
+.scheduled-message-origin { display: flex; align-items: center; justify-content: flex-end; gap: 4px; margin: 0 2px 6px 0; color: var(--board-muted); font-size: 11px; line-height: 1.5; }
+.message.message-scheduled > .message-body { background: color-mix(in srgb, var(--board-message-user-bg) 48%, var(--board-panel)); }
+.message-scheduled .message-disclosure { margin-left: 0; margin-right: auto; padding-left: 0; color: var(--board-message-muted); }

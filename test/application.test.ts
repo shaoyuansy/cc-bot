@@ -28,14 +28,17 @@ const message = (messageId: string, text: string, replyTo?: string): InboundMess
   occurredAt: Date.now(), senderId: "operator", revision: "1", kind: "message"
 });
 
-async function fixture(t: import("node:test").TestContext, run: ApplicationOptions["run"]) {
+async function fixture(t: import("node:test").TestContext, run: ApplicationOptions["run"], readMessage?: ChannelAdapter["readMessage"],
+  onSend?: (intent: SendIntent, ledger: TaskLedger) => void) {
   const path = await mkdtemp(join(tmpdir(), "cc-app-"));
   const store = new ChannelStore(join(path, "channels.sqlite"));
   const ledger = new TaskLedger(join(path, "tasks.sqlite"));
   const sent: SendIntent[] = [];
   const adapter: ChannelAdapter = {
     id: "fixture",
+    readMessage,
     async send(intent) {
+      onSend?.(intent, ledger);
       sent.push(intent);
       if (intent.text === "Verified result") return {
         id: intent.id, channel: intent.channel, conversationId: intent.conversationId,
@@ -378,4 +381,202 @@ test("temporary review failure preserves Work and reaches Router without deliver
   assert.equal(await f.app.patrol(), undefined);
   assert.deepEqual(workRuns, [undefined]);
   assert.equal(reviewRuns, 1);
+});
+
+test("missing old Bot quote is read in its original room, used to find the continuation, and never enqueued", async t => {
+  const oldQuote = "Flow classification and metrology basis";
+  const reads: string[] = [];
+  let captured: { history?: string[]; evidence?: string[] } | undefined;
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "router") captured = turn;
+    return result("router", "", { action: "ignore" });
+  }, async ref => {
+    reads.push(ref.messageId);
+    const old = message(ref.messageId, oldQuote);
+    return ref.messageId === "other-room" ? { ...old, conversationId: "private-other-room" } : old;
+  });
+  f.ledger.createTask({ id: "old-flow", title: oldQuote + " follow-up check", source: {
+    channel: "web", conversationId: "primary", messageId: "previous-check"
+  } });
+  f.channels.receive(message("follow-old", "Continue the task", "old-original-not-in-inbox"));
+  await f.app.poll();
+  assert.deepEqual(reads, ["old-original-not-in-inbox"]);
+  assert.match(captured?.history?.join(" ") ?? "", /evidence only.*Flow classification and metrology basis/);
+  assert.match(captured?.evidence?.join(" ") ?? "", /old-flow/);
+  assert.equal(f.channels.store.message("fixture", "test-room", "old-original-not-in-inbox", true), undefined);
+
+  f.channels.receive(message("scope-check", "Continue the task", "other-room"));
+  await f.app.poll();
+  assert.doesNotMatch(captured?.history?.join(" ") ?? "", /Flow classification and metrology basis/);
+  f.channels.receive({ ...message("explicit-other-room", "Continue the task", "not-requested"), replyToConversationId: "other" });
+  await f.app.poll();
+  assert.deepEqual(reads, ["old-original-not-in-inbox", "other-room"]);
+  assert.equal(f.ledger.tasks().length, 1);
+});
+
+test("due work starts without another request and a self prerequisite remains on the ledger", async t => {
+  const now = new Date().toISOString();
+  const next = new Date(Date.now()+3600000).toISOString();
+  let workStarts=0;
+  const f=await fixture(t,async (options,turn)=>{
+    if(options.role==="work"){workStarts++;assert.match(turn.objective,/Verify current evidence/);return result("work-self-plan","Evidence is still missing.");}
+    if(options.role==="review")return result("review-self-plan","",{accepted:true,reason:"Evidence was checked"});
+    if(turn.objective.startsWith("Act on this due item"))return result("router-self-plan","",{action:"work",instruction:"Verify current evidence"});
+    if(turn.objective.includes("passed temporary review"))return result("router-self-plan","",{action:"follow_up",followUp:{
+      kind:"prerequisite",taskId:"actionable-now",nextStep:"Check external release evidence",assignee:"CC Bot",checkAt:next
+    }});
+    return result("router-self-plan","",{action:"ignore"});
+  });
+  const task=f.ledger.createTask({id:"actionable-now",title:"Actionable task"});
+  f.ledger.record(task.id,{kind:"follow-up",plan:{kind:"time",checkAt:now,nextStep:"Verify current evidence",assignee:"CC Bot"}});
+  await f.app.patrol(now);
+  await f.app.waitForWork();
+  assert.equal(workStarts,1);
+  assert.equal(f.ledger.task(task.id)?.review?.accepted,true);
+  assert.deepEqual(f.ledger.task(task.id)?.followUp?.plan,{kind:"time",checkAt:next,nextStep:"Check external release evidence",assignee:"CC Bot"});
+});
+
+test("approved interim evidence can advance the same Work without waiting for another user command", async t=>{
+  const seen: (string|undefined)[]=[];
+  const f=await fixture(t,async(o,turn)=>{
+    if(o.role==="work"){seen.push(o.resume);return result("work-auto","result-"+seen.length);}
+    if(o.role==="review")return result("review-auto-"+seen.length,"",{accepted:true,reason:"Verified"});
+    if(turn.objective.includes("passed temporary review")){
+      assert.ok(turn.currentFacts?.some(fact=>fact.includes("result-"+seen.length)));
+      return result("router-auto","",seen.length===1?{action:"work",instruction:"Now independently verify the remaining evidence"}:{action:"close",instruction:"Both authorized steps verified"});
+    }
+    return result("router-auto","",{action:"work",title:"Proactive continuation",instruction:"Collect first evidence"});
+  });
+  f.channels.receive(message("proactive-task","Do both evidence checks"));
+  await f.app.poll();
+  await f.app.waitForWork();
+  assert.deepEqual(seen,[undefined,"work-auto"]);
+  assert.equal(f.ledger.tasks().length,1);
+  assert.equal(f.ledger.tasks()[0]?.phase,"closed");
+});
+
+test("Router closes the requested import tasks instead of confirming a future check", async t => {
+  const request = "导入导出那几项任务先放一放，之后确定了再说";
+  const ids = ["fixture-basic-flow", "fixture-intermediate-flow"];
+  const f = await fixture(t, async (options, turn) => {
+    assert.equal(options.role, "router");
+    assert.equal(turn.message, request);
+    for (const id of ids) assert.ok(turn.evidence?.some(line => line.includes(id)));
+    return result("router", "", { action: "close", closeTaskIds: ids,
+      text: "好，这两项先关闭，确定了再接着做。" });
+  });
+  const source = { channel: "fixture", conversationId: "test-room", messageId: "original" };
+  for (const [id, title] of [[ids[0]!, "基础流导入导出"], [ids[1]!, "中间流导入导出"], ["unrelated", "其他任务"]]) {
+    f.ledger.createTask({id, title, source});
+    f.ledger.record(id, {kind:"follow-up",plan:{kind:"time",nextStep:"复查",assignee:"Bot",checkAt:"2030-01-01T06:00:00Z"}});
+  }
+  f.channels.receive(message("set-aside", request));
+  assert.equal(await f.app.poll(), 1);
+  for (const id of ids) {
+    const task=f.ledger.task(id)!;
+    assert.equal(task.phase, "closed");
+    assert.equal(task.closure?.reason, request);
+    assert.equal(task.followUp, undefined);
+    assert.equal(f.app.snapshot().tasks.find(x=>x.id===id)?.waiting, undefined);
+  }
+  assert.equal(f.ledger.task("unrelated")?.followUp?.plan.kind, "time");
+  assert.equal(f.ledger.nextDue("2030-01-01T06:00:01Z")?.taskId, "unrelated");
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0]?.replyTo, "set-aside");
+});
+
+test("patrol sends one due message and applies the decision after Control reports back", async t => {
+  const turns: string[] = [];
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "control") return result("control", "The original receipt is still missing.");
+    turns.push(turn.message);
+    if (turn.objective.startsWith("Act on this due item")) return result("router", "", {action:"control",instruction:"Check original receipt"});
+    assert.match(turn.objective,/^Use the completed Control lookup/);
+    assert.ok(turn.evidence?.includes("Control findings: The original receipt is still missing."));
+    assert.ok(turn.evidence?.some(line=>line.startsWith("Original due item: ") && line.includes("due-fixture")));
+    return result("router", "", {action:"follow_up",followUp:{kind:"time",checkAt:"2030-01-02T06:00:00Z",nextStep:"Verify receipt",assignee:"Bot"}});
+  });
+  const task=f.ledger.createTask({id:"due-fixture",title:"Check initial receipt"});
+  f.ledger.record(task.id,{kind:"follow-up",id:"first-due",plan:{kind:"time",checkAt:"2030-01-01T06:00:00Z",nextStep:"Check",assignee:"Bot"}});
+  const due=await f.app.patrol("2030-01-01T06:00:01Z");
+  assert.equal(due?.id,"follow-up:first-due");
+  assert.equal(turns.filter(msg=>msg.includes("follow-up:first-due")).length,1);
+  assert.equal(f.ledger.task(task.id)?.followUp?.plan.checkAt,"2030-01-02T06:00:00.000Z");
+  assert.equal(await f.app.patrol("2030-01-01T06:00:02Z"),undefined);
+});
+
+test("Router sends the screenshot acknowledgment before closing the selected tasks and never repeats a closure", async t => {
+  const ids = ["fixture-ilcd", "fixture-unlock"];
+  const line = "能看到了，我现在关闭这两个任务。";
+  const observed: (string | undefined)[][] = [];
+  const f = await fixture(t, async () => result("router", "", {action:"close",closeTaskIds:ids,beforeCloseText:line}),
+    undefined, (intent, ledger) => {
+      assert.equal(intent.text, line);
+      observed.push(ids.map(id => ledger.task(id)?.phase));
+    });
+  const source = {channel:"fixture",conversationId:"test-room",messageId:"original"};
+  for (const id of ids) {
+    f.ledger.createTask({id,title:id,source});
+    f.ledger.record(id,{kind:"follow-up",plan:{kind:"time",nextStep:"Check",assignee:"Bot",checkAt:"2030-01-01T06:00:00Z"}});
+  }
+  f.channels.receive(message("readable", "现在能看到截图了么"));
+  assert.equal(await f.app.poll(), 1);
+  assert.deepEqual(observed, [["queued","queued"]]);
+  const closureIds = ids.map(id => {
+    const t = f.ledger.task(id)!;
+    assert.equal(t.phase,"closed");
+    assert.equal(t.followUp,undefined);
+    return t.closure?.eventId;
+  });
+  f.channels.receive(message("again", "现在能看到截图了么"));
+  assert.equal(await f.app.poll(), 1);
+  assert.equal(f.sent.length,1);
+  assert.deepEqual(ids.map(id=>f.ledger.task(id)?.closure?.eventId),closureIds);
+});
+
+test("progress reports observed Work permission denials without repeating the denied action or treating them as approval requests", async t => {
+  let workRuns = 0;
+  let reviewRuns = 0;
+  const permissionDenials = [{ tool: "Bash", count: 1 }];
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "work") {
+      workRuns++;
+      assert.match(options.guidance ?? "", /continue safe independent read-only checks/i);
+      assert.match(options.guidance ?? "", /do not repeat a denied action/i);
+      return { ...result("original-work", "One independent repository read succeeded. A UAT check is blocked."), permissionDenials };
+    }
+    if (options.role === "review") {
+      reviewRuns++;
+      assert.ok(turn.evidence?.some(line => line.startsWith("Observed Work SDK permission denials (not approval requests): ")
+        && line.includes(JSON.stringify(permissionDenials))));
+      return result("review", "", { accepted: true, reason: "Partial evidence only; the underlying check is not complete." });
+    }
+    if (turn.objective.includes("passed temporary review")) {
+      assert.ok(turn.currentFacts?.some(line => line.startsWith("Confirmed Work SDK permission denials (not approval requests): ")));
+      return result("router", "", { action: "follow_up", followUp: {
+        kind: "time", checkAt: "2027-01-01T12:00:00.000Z", assignee: "Bot", nextStep: "Check whether authorized evidence became available."
+      } });
+    }
+    if (turn.message === "Start fixture inspection") return result("router", "", { action: "work", title: "Fixture inspection" });
+    assert.match(options.guidance ?? "", /never ask the requester to look for an approval screen or record/i);
+    const packet = turn.evidence?.filter(line => line.startsWith("{")).map(line => JSON.parse(line));
+    assert.deepEqual(packet?.find(row => row.title === "Fixture inspection")?.runtimePermissionDenials, permissionDenials);
+    return result("router", "", { action: "reply", text: "The repository read is complete. The UAT check is blocked; no approval is pending." });
+  });
+  f.channels.receive(message("start-inspect", "Start fixture inspection"));
+  await f.app.poll();
+  await f.app.waitForWork();
+  const [task] = f.ledger.tasks();
+  assert.deepEqual(task?.work?.permissionDenials, permissionDenials);
+  assert.equal(task?.phase, "completed");
+  f.channels.receive(message("status-inspect", "Fixture inspection progress?", "start-inspect"));
+  await f.app.poll();
+  await f.app.waitForControl();
+  await f.app.waitForWork();
+  assert.equal(workRuns, 1);
+  assert.equal(reviewRuns, 1);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0]?.replyTo, "status-inspect");
+  assert.equal(f.sent[0]?.text, "The repository read is complete. The UAT check is blocked; no approval is pending.");
+  assert.equal(f.ledger.task(task!.id)?.delivery, undefined);
 });

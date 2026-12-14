@@ -31,6 +31,14 @@ function currentMessageSequence(row: string): string {
     ORDER BY version.sequence DESC LIMIT 1`;
 }
 
+function uncheckedEcho(row: string): string {
+  return `${row}.acknowledged = 0 AND ${row}.handed_off_at IS NULL AND ${row}.kind = 'message'
+    AND json_extract(${row}.body, '$.origin') = 'live'
+    AND json_extract(${row}.body, '$.fromChannelAccount') = 1
+    AND json_extract(${row}.body, '$.echoChecked') IS NULL
+    AND NOT (${superseded(row)})`;
+}
+
 function entry(row: Row): InboxEntry {
   return {
     sequence: row.sequence,
@@ -59,6 +67,8 @@ export class ChannelStore {
         handed_off_at INTEGER, acknowledged INTEGER NOT NULL DEFAULT 0,
         UNIQUE (channel, conversation_id, message_id, kind, revision)
       );
+      CREATE INDEX IF NOT EXISTS channel_inbox_recent ON channel_inbox (channel, conversation_id, received_at);
+      CREATE INDEX IF NOT EXISTS channel_inbox_timeline ON channel_inbox (channel, conversation_id, sequence);
       CREATE INDEX IF NOT EXISTS channel_inbox_pending ON channel_inbox (sequence) WHERE acknowledged = 0;
       CREATE TABLE IF NOT EXISTS channel_control_lookup (
         sequence INTEGER PRIMARY KEY,
@@ -155,12 +165,59 @@ export class ChannelStore {
     });
   }
 
+
+  conversationSummaries() {
+    const rows = this.#db.prepare(`SELECT channel, conversation_id, max(received_at) updated_at
+      FROM channel_inbox GROUP BY channel, conversation_id ORDER BY updated_at DESC`).all() as
+      { channel: string; conversation_id: string; updated_at: number }[];
+    return rows.map(row => ({ channel: row.channel, conversationId: row.conversation_id, updatedAt: row.updated_at }));
+  }
+
+  conversationMessages(channel: string, conversationId: string, offset: number, limit: number, at?: number) {
+    const params = [channel, conversationId, at ?? Number.MAX_SAFE_INTEGER] as const;
+    const filter = `channel = ? AND conversation_id = ? AND sequence <= ? AND kind = 'message'
+      AND NOT (${superseded("inbox")})`;
+    const { total } = this.#db.prepare(`SELECT count(*) AS total FROM channel_inbox AS inbox WHERE ${filter}`).get(...params) as {total:number};
+    const { revision } = this.#db.prepare("SELECT coalesce(max(sequence), 0) AS revision FROM channel_inbox WHERE channel = ? AND conversation_id = ?")
+      .get(channel, conversationId) as {revision:number};
+    const rows = this.#db.prepare(`SELECT sequence, body, received_at, stored_at, handed_off_at, acknowledged
+      FROM channel_inbox AS inbox WHERE ${filter} ORDER BY sequence DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as Row[];
+    return { items: rows.map(entry), total, revision };
+  }
+
+  consoleInbox(offset: number, limit: number, status: string | null) {
+    const filter = `acknowledged = 0 AND NOT (${superseded("inbox")})`;
+    const counts = this.#db.prepare(`SELECT count(handed_off_at) processing,
+      count(*) - count(handed_off_at) waiting FROM channel_inbox AS inbox WHERE ${filter}`).get() as
+      {processing:number; waiting:number};
+    const state = status === "processing" ? " AND handed_off_at IS NOT NULL"
+      : status === "waiting" ? " AND handed_off_at IS NULL" : "";
+    const rows = this.#db.prepare(`SELECT sequence, body, received_at, stored_at, handed_off_at, acknowledged
+      FROM channel_inbox AS inbox WHERE ${filter}${state} ORDER BY sequence LIMIT ? OFFSET ?`)
+      .all(limit, offset) as Row[];
+    return { items: rows.map(entry), counts, total: status === "processing" ? counts.processing
+      : status === "waiting" ? counts.waiting : counts.processing + counts.waiting };
+  }
+
   pendingCount(): number {
     return (this.#db.prepare(`SELECT count(*) AS count FROM channel_inbox AS inbox
       WHERE acknowledged = 0 AND NOT (${superseded("inbox")})`).get() as { count: number }).count;
   }
 
-  nextBatch(limit: number): InboxEntry[] {
+  pendingEchoChecks(channels: readonly string[], active: readonly number[], limit: number): InboxEntry[] {
+    return (this.#db.prepare(`SELECT sequence, body, received_at, stored_at, handed_off_at, acknowledged
+      FROM channel_inbox AS inbox WHERE ${uncheckedEcho("inbox")}
+        AND channel IN (SELECT value FROM json_each(?)) AND sequence NOT IN (SELECT value FROM json_each(?))
+      ORDER BY sequence LIMIT ?`).all(JSON.stringify(channels), JSON.stringify(active), limit) as Row[]).map(entry);
+  }
+
+  finishEchoCheck(sequence: number, own: boolean): void {
+    this.#db.prepare(`UPDATE channel_inbox SET body = ${own ? "json_set(body, '$.own', json('true'))" : "json_set(body, '$.echoChecked', json('true'))"},
+      acknowledged = ? WHERE sequence = ? AND acknowledged = 0 AND handed_off_at IS NULL`).run(Number(own), sequence);
+  }
+
+  nextBatch(limit: number, echoChannels: readonly string[] = []): InboxEntry[] {
     if (!Number.isSafeInteger(limit) || limit < 1) return [];
     return this.#transaction(() => {
       const rows = this.#db.prepare(`WITH echo_checks AS MATERIALIZED (
@@ -174,6 +231,9 @@ export class ChannelStore {
           AND json_extract(receipt.body, '$.echoCheckUntil') > ?
           AND waiting.received_at >= json_extract(receipt.body, '$.echoCheckUntil') - ${echoReceiptWindowMs}
           AND trim(json_extract(receipt.body, '$.sentText')) = trim(json_extract(waiting.body, '$.text'))
+        UNION ALL
+        SELECT waiting.sequence, waiting.channel, waiting.conversation_id FROM channel_inbox AS waiting
+        WHERE ${uncheckedEcho("waiting")} AND waiting.channel IN (SELECT value FROM json_each(?))
       ) SELECT sequence, body, received_at, stored_at, handed_off_at
         FROM channel_inbox AS inbox
         WHERE acknowledged = 0 AND NOT (${superseded("inbox")})
@@ -193,7 +253,7 @@ export class ChannelStore {
           WHERE pending.channel = inbox.channel AND pending.conversation_id = inbox.conversation_id
             AND pending.sequence <= inbox.sequence
         )
-        ORDER BY sequence LIMIT ?`).all(Date.now(), limit) as Row[];
+        ORDER BY sequence LIMIT ?`).all(Date.now(), JSON.stringify(echoChannels), limit) as Row[];
       if (!rows.length) return [];
       const head = entry(rows[0]!).message;
       const stamp = Date.now();

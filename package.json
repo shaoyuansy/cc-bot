@@ -8,7 +8,7 @@
   },
   "scripts": {
     "check": "tsc --noEmit",
-    "build": "tsc",
+    "build": "tsc && node -e \"require('node:fs').cpSync('src/review/agents','dist/review/agents',{recursive:true})\"",
     "test": "node --disable-warning=ExperimentalWarning --test test/*.test.ts",
     "probe": "node src/cli.ts",
     "start": "node src/main.ts"

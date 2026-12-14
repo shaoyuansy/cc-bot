@@ -146,7 +146,8 @@ test("patrol hands Router the due predecessor facts and resumes the original Wor
       return { sessionId: "original-work", text: "Verified result", durationMs: 1 };
     }
     if (role === "review") return { ...decision({ accepted: true, reason: "Verified" }), sessionId: "review" };
-    if (!turn.objective.startsWith("Consider this due item")) return decision({ action: "close" });
+    // The notice is the protocol; the wording of the Router objective can change.
+    if (!turn.message.startsWith("{")) return decision({ action: "close" });
     const notice = JSON.parse(turn.message);
     observed++;
     if (notice.taskId === "timed") return decision({ action: "ignore" });

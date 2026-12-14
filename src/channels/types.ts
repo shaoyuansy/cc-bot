@@ -9,6 +9,8 @@ export interface Attachment {
   id: string;
   kind: "image" | "file" | "audio" | "video";
   name?: string;
+  mediaType?: string;
+  bytes?: number;
   resourceType?: "mediaId" | "fileId";
 }
 
@@ -22,6 +24,7 @@ export interface InboundMessage extends Destination {
   kind: "message" | "recall" | "reaction";
   replyTo?: string;
   replyToConversationId?: string;
+  operatorTaskInput?: { taskId: string; sessionId: string };
   origin?: "live" | "history";
   mentions?: string[];
   attachments?: Attachment[];
@@ -43,13 +46,17 @@ export interface InboxEntry {
 export type ControlTaskOperation = { action: "close"; reason?: string } | { action: "follow_up"; plan: FollowUp }
   | { action: "work"; instruction: string; resultDelivery?: ResultDelivery["kind"] } | { action: "delivered" };
 
+export type ControlCheck = "tasks" | "conversation" | "receipts";
+
 export interface ControlLookup {
   instruction: string;
+  checks?: ControlCheck[];
   routerSessionId?: string;
   candidates: { id: string; exact: boolean; quote: boolean }[];
   taskId?: string;
   operation?: ControlTaskOperation;
   outboundQuery?: string;
+  channelHistory?: { from: string; to: string };
 }
 
 export interface ControlLookupResult {
@@ -116,7 +123,9 @@ export interface ChannelAdapter {
   send(intent: SendIntent): Promise<DeliveryReceipt>;
   status?(receipt: DeliveryReceipt, signal?: AbortSignal): Promise<DeliveryReceipt>;
   recall?(receipt: DeliveryReceipt): Promise<DeliveryReceipt>;
+  readMessage?(source: Omit<ReceiveResource, "attachment">): Promise<InboundMessage | undefined>;
   history?(conversationId: string, from: number, to: number): Promise<InboundMessage[]>;
+  verifyOwnMessage?(message: InboundMessage, signal?: AbortSignal): Promise<boolean>;
   discoverResources?(source: Omit<ReceiveResource, "attachment">): Promise<Attachment[]>;
   receiveResource?(resource: ReceiveResource): Promise<Uint8Array>;
 }

@@ -1,11 +1,16 @@
-import { mkdir } from "node:fs/promises";
+import { access, mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { CCApplication } from "./application.ts";
 import { ChannelGateway, ChannelStore } from "./channels/index.ts";
 import type { ChannelAdapter } from "./channels/index.ts";
+import type { DingTalkSubscriptionConfig } from "./channels/dingtalk-subscriptions.ts";
 import { TaskLedger } from "./ledger/index.ts";
+import { openModelSettings } from "./console/model-settings.ts";
 import { openKnowledge } from "./knowledge/index.ts";
 import { startConsole } from "./console/index.ts";
+import { consoleAssets } from "./console/web.ts";
+import { createWorkLog } from "./console/work-log.ts";
+import { createWebAPI, createWebChannel } from "./console/web-api.ts";
 import { ConsoleHistory } from "./console/history.ts";
 import { openRoleRunner, RoleRunError } from "./role-runner.ts";
 import type { ApplicationOptions } from "./application.ts";
@@ -14,8 +19,12 @@ export interface ServiceOptions {
   dataDir: string;
   workspace: string;
   adapters: readonly ChannelAdapter[];
+  dingtalkSubscriptions?: DingTalkSubscriptionConfig;
   env?: NodeJS.ProcessEnv;
   model?: string;
+  channelStatus?: (channel: string) => { connected: boolean; degraded: boolean } | undefined;
+  conversationName?: (channel: string, conversationId: string) => string | undefined;
+  conversationConnected?: (channel: string, conversationId: string) => boolean | undefined;
   console?: { host?: string; port?: number; token?: string };
   run?: ApplicationOptions["run"];
 }
@@ -26,28 +35,39 @@ export async function startService(options: ServiceOptions) {
   await mkdir(workspace, { recursive: true });
   await mkdir(dataDir, { recursive: true });
   const knowledge = await openKnowledge(dataDir);
+  const modelSettings = openModelSettings(dataDir, options.env, options.model);
   const inbox = new ChannelStore(join(dataDir, "channels.sqlite"));
-  const channels = new ChannelGateway({ store: inbox, adapters: options.adapters, onInboxAdded: wakeRouter });
+  const hasLegacyAssets = options.console && await access(new URL("index.html", consoleAssets)).then(() => true, () => false);
+  const adapters = hasLegacyAssets && !options.adapters.some(adapter => adapter.id === "web")
+    ? [...options.adapters, createWebChannel(inbox, dataDir)] : options.adapters;
+  const stop = new AbortController();
+  const channels = new ChannelGateway({ store: inbox, adapters, onInboxAdded: wakeRouter, signal: stop.signal });
   const ledger = new TaskLedger(join(dataDir, "tasks.sqlite"));
+  const workLog = await createWorkLog(dataDir, ledger);
   for (const task of ledger.tasks()) if (task.phase === "running" && !task.interruption) {
     const sessionId = task.sessions.work;
     ledger.record(task.id, { kind: "interrupted", sessionId, reason: sessionId ? "unknown-effect" : "disconnected" });
   }
-  const stop = new AbortController();
   const eventHistory = options.console ? new ConsoleHistory(join(dataDir, "console.sqlite")) : undefined;
   const app = new CCApplication({
-    dataDir, workspace, channels, ledger, abortController: stop, model: options.model, env: options.env, run: options.run, eventHistory,
+    dataDir, workspace, channels, ledger, abortController: stop, model: options.model, env: options.env, run: options.run, eventHistory, modelForRole: modelSettings.forRole,
     stageRouterMemory: knowledge.stageRouterMemory,
     resources: async role => {
       const { indexPaths, guidance, hooks, ...sdk } = knowledge.session(role);
+      const custom = role === "router" || role === "work"
+        ? (await knowledge.operatorPrinciples.read(role === "router" ? "router" : "execution")).text : undefined;
+      const [principles, contactIndex] = await Promise.all([knowledge.readPrinciples(), role === "router" ? knowledge.readContactsIndex() : ""]);
       return {
-        sdk, indexes: [guidance, ...indexPaths.map(path => "Use SDK Read when needed for this index: " + path)],
-        hooks, principles: await knowledge.readPrinciples()
+        sdk, indexes: [guidance, ...indexPaths.filter(path => path !== knowledge.contactsIndexPath).map(path => "Use SDK Read when needed for this index: " + path),
+          ...(contactIndex ? ["Current private contacts index, one lookup entry per person. Use it directly; do not reread the index or quote it in a reply. Resolve profile links under " + knowledge.contactsDir + " and open only the relevant profile if needed.\n" + contactIndex] : [])],
+        hooks, memoryDirectory: knowledge.memoryDir, operatorPrinciples: role === "router" ? custom : undefined,
+        principles: role === "work" && custom?.trim() ? [...principles, { text: custom, roles: ["work"] as const }] : principles
       };
     }
   });
   const web = options.console && eventHistory && await startConsole({
     ...options.console, snapshot: () => app.snapshot(),
+    legacy: hasLegacyAssets ? createWebAPI({ app, channels, ledger, knowledge, history: eventHistory, options, adapters, dataDir, workspace, workLog, modelSettings }) : undefined,
     history: (before, _, traceId) => eventHistory.page(before, traceId),
     reviews: (taskId, before, limit) => ledger.reviewHistory(taskId, before, limit)
   });
@@ -73,6 +93,7 @@ export async function startService(options: ServiceOptions) {
   const tick = (inboxOnly = false) => {
     if (stop.signal.aborted) return;
     if (!inboxOnly) {
+      void workLog.tick().catch(() => console.error("Daily Work Log check failed"));
       activeReplies ??= app.reconcileReplies().catch(() => {
         if (!stop.signal.aborted) console.error("Ordinary reply receipt check failed");
       }).finally(() => { activeReplies = undefined; });
@@ -93,7 +114,7 @@ export async function startService(options: ServiceOptions) {
         if (inboxOnly || stop.signal.aborted || now < nextProbe) return;
         nextProbe = now + 60000;
         const probe = new AbortController();
-        const probeOptions = { role: "control" as const, dataDir, workspace, model: options.model, env: options.env,
+        const probeOptions = { role: "control" as const, dataDir, workspace, ...modelSettings.forRole("router"),
           abortController: probe, maxTurns: 1 };
         const turn = { objective: "Verify the model is responding. Reply with OK.", message: "Service health probe." };
         const runner = options.run ? undefined : openRoleRunner(probeOptions);
@@ -149,6 +170,7 @@ export async function startService(options: ServiceOptions) {
       await web?.close();
       eventHistory?.close();
       inbox.close();
+      await workLog.close();
       ledger.close();
     }
   };

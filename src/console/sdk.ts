@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { ConsoleEvent } from "./index.ts";
+import { nativeToolResultId, type createSdkFailureDiagnostics } from "./failures.ts";
 
 type EventContext = Pick<ConsoleEvent, "at" | "role" | "taskId" | "requestId" | "traceId">;
 
@@ -20,7 +21,7 @@ export function summarizeSdkEvent(message: SDKMessage, context: EventContext): C
   }];
   if (message.type === "user" && Array.isArray(message.message.content)) {
     return message.message.content.flatMap(block => block.type === "tool_result" ? [{
-      ...context, id: "result:" + block.tool_use_id, kind: "tool.result", label: "工具结果",
+      ...context, id: message.session_id ? nativeToolResultId(message.session_id, block.tool_use_id) : "result:" + block.tool_use_id, kind: "tool.result", label: "工具结果",
       callId: block.tool_use_id, state: block.is_error ? "failed" as const : "completed" as const
     }] : []);
   }
@@ -114,7 +115,7 @@ function responseIdentifier(value: unknown, invalid: RegExp): string | undefined
     !invalid.test(value) && !/^sk[-_]/iu.test(value) ? value : undefined;
 }
 
-export function observeSdkEvents(scope: Pick<EventContext, "role" | "taskId" | "traceId">) {
+export function observeSdkEvents(scope: Pick<EventContext, "role" | "taskId" | "traceId">, diagnostics?: ReturnType<typeof createSdkFailureDiagnostics>) {
   const streams = new Map<string, {
     id: string; started: number; firstContent?: true; depth: number; ambiguous?: true; finalDelta?: true;
     apiMessageId?: string; upstreamRequestId?: string; responseModel?: string;
@@ -127,9 +128,19 @@ export function observeSdkEvents(scope: Pick<EventContext, "role" | "taskId" | "
     if (message.type === "result") {
       const requestId = unfinishedMain.get(message.session_id);
       unfinishedMain.delete(message.session_id);
+      const failure = diagnostics?.takeModel(message.session_id);
       return summarizeSdkEvent(message, message.terminal_reason === "aborted_streaming" && requestId
-        ? { ...context, requestId } : context);
+        ? { ...context, requestId } : context).map(row => failure && row.kind === "session.result" && row.state === "failed"
+        ? { ...row, code: row.code === "refusal" ? row.code : failure.code ?? row.code, failure } : row);
     }
+    if (message.type === "user") return summarizeSdkEvent(message, context).map(row => {
+      if (row.kind !== "tool.result" || !row.callId || !message.session_id) return row;
+      const detail = diagnostics?.takeTool(message.session_id, row.callId);
+      if (!detail || row.state !== "failed") return row;
+      const { durationMs, toolName, reason, code } = detail;
+      return { ...row, label: toolName, failure: { reason, code, toolName },
+        ...(durationMs !== undefined && { timingMs: durationMs, timingSource: "sdk" as const }) };
+    });
     if (message.type !== "stream_event" && message.type !== "assistant") return summarizeSdkEvent(message, context);
 
     const { session_id, parent_tool_use_id } = message;

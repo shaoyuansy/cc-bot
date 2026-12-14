@@ -189,32 +189,20 @@ test("resident SDK runner serves two turns without reopening the process", { tim
   assert.match(JSON.stringify(f.requests[1].messages), /First turn/);
 });
 
-test("saved Control result uses native messaging after restart rather than rechecking or mixing requests", { timeout: 65000 }, async t => {
+test("saved read-only Control result resumes on Router after restart without a second Control turn or mixed requests", { timeout: 65000 }, async t => {
   const { setTimeout: delay } = await import("node:timers/promises");
   const releaseLookup = Promise.withResolvers<void>(), releaseOrdinary = Promise.withResolvers<void>();
   const fact = "Original Control checked unique finding.";
-  let lookups = 0, publishers = 0, received = 0, ordinaryRequests = 0;
+  let lookups = 0, received = 0, ordinaryRequests = 0;
   const f = await fixture(t, request => {
-    const system = JSON.stringify(request.system), all = JSON.stringify(request.messages);
-    const current = JSON.stringify(request.messages.at(-1));
+    const system = JSON.stringify(request.system), current = JSON.stringify(request.messages.at(-1));
     if (system.includes("You are Control")) {
-      if (!all.includes("Relay the already recorded Control lookup result")) {
-        assert.match(current, /Check original release evidence/);
-        lookups++;
-        return { type: "text", text: fact, wait: releaseLookup.promise };
-      }
-      if (all.includes('"tool_use_id":"toolu_relay_control_result"'))
-        return { type: "text", text: "The result was sent" };
-      assert.doesNotMatch(all, /Original Control checked unique finding/);
-      const to = current.match(/Send to (cc-[a-f0-9]+)\./)?.[1];
-      const reference = current.match(/control-handoff:[a-f0-9-]+/)?.[0];
-      assert.ok(to && reference);
-      publishers++;
-      return { type: "tool_use", id: "toolu_relay_control_result", name: "SendMessage",
-        input: { to, message: reference + " wrong placeholder", summary: "Original Control result" } };
+      assert.match(current, /Check original release evidence/);
+      lookups++;
+      return { type: "text", text: fact, wait: releaseLookup.promise };
     }
     if (current.includes("Use the completed Control lookup")) {
-      assert.match(current, /control-handoff:/);
+      assert.doesNotMatch(current, /control-handoff:/);
       assert.match(current, /Original Control checked unique finding/);
       assert.doesNotMatch(current, /wrong placeholder|Unrelated ordinary chat/);
       received++;
@@ -265,7 +253,7 @@ test("saved Control result uses native messaging after restart rather than reche
     await until(() => !!store.pendingControl(1, [])[0]?.result?.sessionId);
     const savedControl = store.pendingControl(1, [])[0]?.result;
     assert.equal(savedControl?.text, fact);
-    assert.deepEqual([publishers, received, sent.length], [0, 0, 0]);
+    assert.deepEqual([lookups, received, sent.length], [1, 0, 0]);
     const routerSession = join(f.dataDir, "router-session");
     const originalRouterId = await readFile(routerSession, "utf8");
     originalController.abort();
@@ -277,7 +265,7 @@ test("saved Control result uses native messaging after restart rather than reche
     await restored.poll();
     await restored.waitForControl();
     assert.equal(await readFile(routerSession, "utf8"), originalRouterId);
-    assert.deepEqual([lookups, publishers, received], [1, 1, 1]);
+    assert.deepEqual([lookups, received], [1, 1]);
     assert.deepEqual(sent.sort((a,b) => a[0]!.localeCompare(b[0]!)), [
       ["original-room", "first-request", "Original finding, verified"],
       ["other-room", "other-request", "Unrelated answer"]
@@ -447,10 +435,11 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     await app.waitForControl();
     assert.deepEqual(delivered, ["Verified fixture", "B verified first.", "The fixture was verified and delivered."]);
     assert.deepEqual(replyTargets, ["fixture-original", "fixture-b", "fixture-progress"]);
-    const progressTrace = history.page().events.find(event => event.kind === "peer.received" && event.role === "router")?.traceId;
+    const progressTrace = history.page().events.find(event => event.kind === "control.result.ready" && event.role === "control")?.traceId;
     assert.ok(progressTrace && progressTrace !== deliveredStage.traceId);
     const progressEvents = history.page(undefined, progressTrace).events;
     assert.ok(progressEvents.some(event => event.kind === "control.handoff"));
+    assert.ok(!progressEvents.some(event => event.kind === "peer.relay"), "read-only result returns without a separate model relay");
     assert.ok(progressEvents.some(event => event.kind === "role.complete" && event.role === "control"));
     assert.ok(progressEvents.some(event => event.kind === "channel.reply" && event.state === "completed"));
     assert.doesNotMatch(JSON.stringify(progressEvents), /fixture-progress|fixture-room|Control found/);
@@ -470,6 +459,52 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     finally { await app.close(); }
   }
 });
+test("Router gets the index, but not profile bodies, in the first model request and after restart", { timeout: 60000 }, async t => {
+  const f = await fixture(t, () => ({ type: "tool_use", id: "toolu_contacts_reply", name: "StructuredOutput",
+    input: { action: "reply", text: "Fixture reply" } }));
+  const { openKnowledge } = await import("../src/knowledge/index.ts");
+  const { startService } = await import("../src/service.ts");
+  const knowledge = await openKnowledge(f.dataDir);
+  const summary = "alias-for-contact-index-fixture";
+  const fullBody = "full-profile-body-must-not-be-injected";
+  await writeFile(join(knowledge.contactsEntriesDir, "contact-fixture.md"), "# Person Fixture\n\n> " + summary + "\n\n" + fullBody);
+  let deliveredCount = 0;
+  const adapter: import("../src/channels/index.ts").ChannelAdapter = {
+    id: "fixture",
+    async send(intent) {deliveredCount++; return { id: intent.id, state: "sent", messageId: "reply-" + intent.id, channel: intent.channel, conversationId: intent.conversationId };}
+  };
+  const start = () => startService({ ...f, adapters: [adapter], console: { port: 0 } });
+  let service = await start();
+  const send = async (id: string) => {
+    const expected = deliveredCount + 1;
+    service.channels.receive({ channel: "fixture", conversationId: "index-fixture", messageId: id,
+      senderId: "person", kind: "message", text: "Who coordinates reviews?", occurredAt: Date.now(), revision: "1" });
+    for (let i = 0; i < 110 && (deliveredCount < expected || service.channels.store.pendingCount()); i++) await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(deliveredCount, expected);
+  };
+  try {
+    await send("initial-request");
+    for (let i = 0; i < 50 && !service.app.snapshot().events?.some(event => event.contextWindow); i++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const ordinaryWindow = service.app.snapshot().events?.find(event => event.contextWindow)?.contextWindow;
+    assert.ok(ordinaryWindow && ordinaryWindow.estimatedTokens > 0 && ordinaryWindow.maxTokens > 0,
+      "an ordinary Router turn records a window without waiting for compaction");
+    await service.close();
+    service = await start();
+    await send("resumed-request");
+    const requests = f.requests.filter(request => JSON.stringify(request.system).includes("You are Router"));
+    assert.equal(requests.length, 2);
+    for (const request of requests) {
+      const system = JSON.stringify(request.system);
+      assert.match(system, /alias-for-contact-index-fixture/);
+      assert.match(system, /do not reread the index/);
+      assert.doesNotMatch(system, /for this index: [^"]*contacts[^"]*index\.md/);
+      assert.ok(!system.includes(fullBody));
+    }
+  } finally { await service.close(); }
+});
+
 test("Router continues an open task through native foreground compaction and service restart", { timeout: 60000 }, async t => {
   const task = "fixture-release-R42";
   const decision = "defer publishing until smoke passes";
@@ -482,7 +517,6 @@ test("Router continues an open task through native foreground compaction and ser
     ({ type: "tool_use", id, name: "Read", input: { file_path } });
   const last = (request: any) => JSON.stringify(request.messages.at(-1)?.content ?? "");
   const isSummary = (request: any) => last(request).includes("create a detailed summary of the conversation");
-  let contactIndex: string;
   let memoryIndex: string;
   let contactFile: string;
   const f = await fixture(t, request => {
@@ -491,8 +525,7 @@ test("Router continues an open task through native foreground compaction and ser
     if (input.includes(retired)) return compose("Old work acknowledged.", "toolu_retired");
     if (input.includes("Record the current handoff:")) return compose("Handoff noted.", "toolu_handoff", 194000);
     if (input.includes("Continue after restart.")) return lookup(contactFile, "toolu_latest_contact");
-    if (input.includes("What is the next action?")) return lookup(contactIndex, "toolu_contact_index");
-    if (input.includes("toolu_contact_index")) return lookup(memoryIndex, "toolu_memory_index");
+    if (input.includes("What is the next action?")) return lookup(memoryIndex, "toolu_memory_index");
     if (input.includes("toolu_latest_contact")) return compose(next + " using fixture-new-contact.", "toolu_restarted");
     if (input.includes("toolu_memory_index")) return compose(next + ".", "toolu_compacted");
     return compose("Unexpected fixture request.", "toolu_unexpected");
@@ -514,7 +547,6 @@ test("Router continues an open task through native foreground compaction and ser
   const start = () => startService({ ...f, adapters: [adapter], console: { port: 0 } });
   const { openKnowledge } = await import("../src/knowledge/index.ts");
   const knowledge = await openKnowledge(f.dataDir);
-  contactIndex = knowledge.contactsIndexPath;
   memoryIndex = knowledge.memoryIndexPath;
   contactFile = join(knowledge.contactsEntriesDir, "casey-fixture.md");
   const profile = "# Casey Fixture\n\n> Coordinates test reviews.\n\n";
@@ -563,8 +595,8 @@ test("Router continues an open task through native foreground compaction and ser
     for (const request of [summarizing[0], ...after]) {
       const instructions = JSON.stringify(request.system).replaceAll("\\\\", "\\");
       assert.ok(instructions.includes("Ask Control for facts") && instructions.includes("give business work to Work"));
-      assert.ok(instructions.includes("the latest decision and why") && instructions.includes(contactIndex) &&
-        instructions.includes(memoryIndex));
+      assert.ok(instructions.includes("the latest decision and why") && instructions.includes("do not reread the index") &&
+        !instructions.includes(knowledge.contactsIndexPath) && instructions.includes(memoryIndex));
     }
     for (const request of [after[0], after.find(r => last(r).includes("Continue after restart."))]) {
       const history = JSON.stringify(request.messages);
@@ -687,4 +719,23 @@ test("temporary review returns to original Work by SDK input and leaves a busy R
 
 
 });
+});
+
+test("saved model role reaches the official SDK on the next service start", {timeout:60000}, async t => {
+  const f=await fixture(t,()=>({type:"tool_use",id:"toolu_model_settings",name:"StructuredOutput",input:{action:"reply",text:"Fixture response"}}));
+  const {openModelSettings}=await import("../src/console/model-settings.ts");
+  const {startService}=await import("../src/service.ts");
+  const cfg=openModelSettings(f.dataDir,f.env,f.model);
+  const version=()=>cfg.project().modelVersion;
+  await cfg.saveCatalog({provider:"claude",action:"add",model:"fixture-saved-model",expectedVersion:version()});
+  await cfg.saveRole({role:"router",provider:"claude",model:"fixture-saved-model",expectedVersion:version()});
+  let sent=0;
+  const service=await startService({...f,adapters:[{id:"fixture",async send(i){sent++;return {id:i.id,state:"sent",channel:i.channel,conversationId:i.conversationId,messageId:"fixture-ack"};}}]});
+  try{
+    service.channels.receive({channel:"fixture",conversationId:"fixture-room",messageId:"model-settings-input",senderId:"fixture-author",kind:"message",revision:"1",text:"Test the role model selection.",occurredAt:Date.now()});
+    for(let i=0;i<100&&!sent;i++)await new Promise(r=>setTimeout(r,100));
+    assert.equal(sent,1);
+    const req=f.requests.find(r=>JSON.stringify(r.system).includes("You are Router"));
+    assert.equal((req as any)?.model,"fixture-saved-model");
+  }finally{await service.close();}
 });
