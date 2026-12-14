@@ -666,12 +666,19 @@ export class CCApplication {
     }
     const prerequisite = notice.kind === "follow-up" && notice.plan.kind === "prerequisite"
       ? this.ledger.task(notice.plan.taskId) : undefined;
+    const assistanceGap = notice.kind === "interruption" && (notice.reason === "assistance-unconfirmed" || notice.reason === "assistance-failed")
+      ? task?.interruption : undefined;
+    const assistanceReceipt = assistanceGap ? this.ledger.receipt(assistanceGap.eventId.replace(/^assistance-(?:audit|failure):/, "")) : undefined;
     const turn: Turn = {
-      objective: notice.kind === "interruption" && notice.reason === "refused"
+      objective: assistanceGap
+        ? "The minute ledger audit found an assistance breakpoint. Verify both a successful channel receipt addressed to the named person and an actual deadline. Pending or unknown is not sent; do not resend an unconfirmed request, say the person was notified, or start a person wait without both facts. Read the existing receipt with Control if needed. Resolve the breakpoint: if confirmed and a deadline exists, use the recorded state; if it cannot be delivered or the deadline cannot be established, return close with blockedReport to notify the original requester and settle. A reply saying checked, ignore, or setting another timer does not resolve the breakpoint."
+        : notice.kind === "interruption" && notice.reason === "refused"
         ? "Keep this task and its verified results. Do not retry, resume, or delegate the refused step. Choose Work only for a specifically identified, independently authorized step unrelated to the refusal. Otherwise communicate what is blocked or record the next follow-up."
         : "Act on this due item. If any step can be executed or checked now, delegate it to Work or Control now. Wait only for a specific remaining dependency or time; if the facts are unchanged after checking, record the next check.",
       message: JSON.stringify(notice),
       evidence: [...(task ? [describe(task), ...this.#recipientEvidence(task.sources)] : []),
+        ...(assistanceGap?.detail ? ["Assistance audit finding: " + assistanceGap.detail] : []),
+        ...(assistanceReceipt ? ["Recorded assistance receipt: " + JSON.stringify(this.#receiptEvidence(assistanceReceipt))] : []),
         ...(prerequisite ? ["Prerequisite: " + describe(prerequisite)] : [])]
     };
     let decision: Decision;
@@ -702,11 +709,28 @@ export class CCApplication {
       }
     } catch (error) {
       if (!requestStopped(error)) throw error;
-      this.ledger.acknowledgeDue(notice);
+      if (!assistanceGap) this.ledger.acknowledgeDue(notice);
       const refused = wasRefused(error);
       this.#event(refused ? "patrol.refused" : "patrol.failed",
         refused ? "Provider refused this due notice; task retained" : "Model request failed with HTTP 400; due notice retained",
         "router", task?.id, undefined, { state: "failed" });
+      return notice;
+    }
+    if (assistanceGap && task) {
+      if (this.ledger.task(task.id)?.interruption?.eventId !== assistanceGap.eventId) {
+        this.ledger.acknowledgeDue(notice);
+        return notice;
+      }
+      if (decision.action === "close" && decision.blockedReport?.trim()) {
+        await this.#reportAssistanceBlocker(task, decision.blockedReport, notice.id, undefined, decision.instruction);
+        this.ledger.acknowledgeDue(notice);
+        return notice;
+      }
+      if (decision.action === "assist" && assistanceReceipt?.outcome === "failed" && task.source && decision.assistance) {
+        await this.#assist(task, task.source, decision.assistance, notice.id + ":assistance");
+        if (this.ledger.task(task.id)?.interruption?.eventId !== assistanceGap.eventId) this.ledger.acknowledgeDue(notice);
+      }
+      // Acknowledging, rescheduling, or requesting a resend does not settle an unknown receipt.
       return notice;
     }
     if (decision.action === "control") return;
@@ -1423,10 +1447,12 @@ export class CCApplication {
       return;
     }
     const existing = this.ledger.receipt(operation);
-    const deadline = existing?.assistance?.checkAt ?? new Date(checkAt).toISOString();
+    const requestedDeadline = Date.parse(checkAt);
+    const deadline = existing?.assistance?.checkAt ??
+      (Number.isFinite(requestedDeadline) ? new Date(requestedDeadline).toISOString() : "");
     const owner = ownerRef && task.sources.some(scope => inConversation(scope, ownerRef)) && this.#observedRecipient(ownerRef);
     const pending = this.ledger.recordReceipt({
-      id: operation, taskId: task.id, source, outcome: "unknown", purpose: "assistance", recipientId,
+      id: operation, taskId: task.id, source, outcome: deadline ? "unknown" : "failed", purpose: "assistance", recipientId,
       assistance: existing?.assistance ?? { channel, conversationId, nextStep: nextStep.trim(), checkAt: deadline,
         requestedAt: new Date().toISOString(), ...(owner && {ownerRef}) }
     });

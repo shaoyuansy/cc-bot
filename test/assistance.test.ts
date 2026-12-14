@@ -292,3 +292,39 @@ test("patrol hands Router the due predecessor facts and resumes the original Wor
   assert.equal(await app.patrol(date(22)), undefined);
   assert.equal(observed, 3);
 });
+
+test("Router saying checked does not resolve an assistance breakpoint; explicit reporting and closure do", async t => {
+  const dir=await mkdtemp(join(tmpdir(),"cc-assist-audit-"));
+  const ledger=new TaskLedger(join(dir,"tasks.sqlite"));
+  const store=new ChannelStore(join(dir,"channels.sqlite"));
+  const sends: SendIntent[]=[];
+  const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(intent){
+    sends.push(intent);
+    return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"blocker-receipt"};
+  }}]});
+  t.after(async()=>{store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
+  ledger.createTask({id:"assistance-audit",title:"Check receipt",source,at:date(0)});
+  ledger.recordReceipt({id:"unknown-audit-help",taskId:"assistance-audit",source,purpose:"assistance",outcome:"unknown",recipientId:"helper",
+    assistance:{channel:source.channel,conversationId:source.conversationId,nextStep:"Read help",checkAt:date(30),requestedAt:date(1)},at:date(1)});
+  let pass=0;
+  const app=new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:async ({role},turn)=>{
+    assert.equal(role,"router");
+    assert.match(turn.objective,/minute ledger audit/);
+    assert.ok(turn.evidence?.some(line=>line.includes("No confirmed delivery")));
+    assert.ok(turn.evidence?.some(line=>line.includes("unknown-audit-help")));
+    if(++pass===1) return decision({action:"reply",text:"I checked"});
+    if(pass===2) return decision({action:"follow_up",followUp:{kind:"time",assignee:"Bot",checkAt:date(40),nextStep:"Wait indefinitely"}});
+    return decision({action:"close",blockedReport:"Could not verify delivery to the helper. The task remains blocked."});
+  }});
+  assert.equal(ledger.auditAssistance(date(2)),1);
+  const notice=(await app.patrol(date(2)))!;
+  assert.equal((await app.patrol(date(3)))?.id,notice.id);
+  assert.equal(sends.length,0);
+  assert.equal(ledger.task("assistance-audit")?.interruption?.reason,"assistance-unconfirmed");
+  assert.equal(ledger.task("assistance-audit")?.followUp,undefined);
+  assert.equal((await app.patrol(date(4)))?.id,notice.id);
+  assert.equal(sends.length,1);
+  assert.equal(sends[0]?.conversationId,source.conversationId);
+  assert.equal(ledger.task("assistance-audit")?.phase,"closed");
+  assert.equal(await app.patrol(date(5)),undefined);
+});

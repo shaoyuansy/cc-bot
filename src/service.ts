@@ -81,6 +81,7 @@ export async function startService(options: ServiceOptions) {
   let nextProbe = 0;
   let lastProblem: string | undefined;
   const wakePatrol = () => { nextPatrol = 0; };
+  let nextAssistanceLedgerCheck = 0;
 
   function wakeRouter() {
     if (stop.signal.aborted || active || routerWake || ledger.modelAvailability() !== "available") return;
@@ -93,6 +94,12 @@ export async function startService(options: ServiceOptions) {
   const tick = (inboxOnly = false) => {
     if (stop.signal.aborted) return;
     if (!inboxOnly) {
+      const now = Date.now();
+      if (now >= nextAssistanceLedgerCheck) {
+        nextAssistanceLedgerCheck = now + 60000;
+        try { if (ledger.auditAssistance(new Date(now).toISOString())) wakePatrol(); }
+        catch { if (!stop.signal.aborted) console.error("Assistance ledger audit failed"); }
+      }
       void workLog.tick().catch(() => console.error("Daily Work Log check failed"));
       activeReplies ??= app.reconcileReplies().catch(() => {
         if (!stop.signal.aborted) console.error("Ordinary reply receipt check failed");
