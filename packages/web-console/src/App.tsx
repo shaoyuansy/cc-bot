@@ -87,7 +87,14 @@ function Workspace({ session, onLogout, drafts }: { session: Session; onLogout: 
   const currentChats = historyOffset ? olderChats : recent;
   const title = section === 'tasks' ? id ? '任务详情' : '任务' : section === 'channels' ? id ? conversations.data?.items.find(item => item.id === id)?.name || '渠道会话' : '渠道' : section === 'router' && !id ? 'Router' : section === 'schedules' && !id ? '定时任务' : section === 'feedback' && !id ? '报错反馈' : section === 'settings' && !id ? '设置' : section === 'evolution' && !id ? '自进化' : section === 'chat' ? chats.data?.items.find(item => item.id === id)?.title || '与 Bot 对话' : '页面不存在';
   useEffect(() => { document.title = `${title} — ${brand.name}`; }, [title,brand.name]);
-  useEffect(() => { if (section !== 'chat') titleRef.current?.focus(); drawer.current?.close(); }, [route.pathname, section]);
+  const previousPath = useRef(route.pathname);
+  useEffect(() => {
+    const navigated = previousPath.current !== route.pathname;
+    previousPath.current = route.pathname;
+    // Announce real in-app navigation without stealing focus on load or refresh.
+    if (navigated && section !== 'chat') titleRef.current?.focus({preventScroll:true});
+    drawer.current?.close();
+  }, [route.pathname, section]);
   const toggleTheme = () => {
     const next = theme === 'light' ? 'dark' : 'light'; document.documentElement.dataset.theme = next; setTheme(next);
     try { localStorage.setItem('night-theme', next); } catch { /* 主题仍可在当前页面使用。 */ }
