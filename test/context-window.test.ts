@@ -23,6 +23,8 @@ test("Context uses SDK session estimates, or actual provider input without inven
       status: "ready", basis: "sdk-session-estimate", tokens: 30, contextWindow: 100, categories: window.categories,
       requestAt: base.at, providerInput: {tokens: 27, at: base.at, sameRequest: false}
     });
+    assert.equal(projectContextWindow(store.contextEvents("router"), undefined, "70").contextWindow, 70);
+    assert.equal(projectContextWindow([provider], undefined, "472000").contextWindow, 472000);
     store.append([{ ...provider, id: "work-provider", role: "work", taskId: "task-a" }]);
     assert.equal(projectContextWindow(store.contextEvents("work", "task-a")).status, "ready");
     assert.equal(projectContextWindow(store.contextEvents("work", "task-b")).status, "unavailable");

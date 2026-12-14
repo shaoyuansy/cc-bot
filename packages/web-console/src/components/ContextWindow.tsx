@@ -14,7 +14,7 @@ export function ContextWindow({snapshot, loading, task = false}: {snapshot?: Con
   const total = snapshot?.tokens, window = snapshot?.contextWindow;
   const request = snapshot?.basis === 'router-request-estimate' || snapshot?.basis === 'work-request-estimate';
   const provider = snapshot?.providerInput;
-  const sdk = snapshot?.basis === 'sdk-session-estimate';
+  const sdk = snapshot?.basis === "last-provider-input" || snapshot?.basis === 'sdk-session-estimate';
   const providerOnly = snapshot?.basis === 'last-provider-input' && Number.isSafeInteger(total) && total! > 0;
   const clock = (iso: string) => new Date(iso).toLocaleTimeString('zh-CN', {timeZone: 'Asia/Shanghai', hour12: false});
   const committed = task && snapshot?.basis === 'pi-committed-context-estimate';

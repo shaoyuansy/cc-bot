@@ -185,7 +185,8 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
   const operator = options.env?.CC_BOT_CONSOLE_OPERATOR || "Operator";
   const taskAt = (id: string) => ledger.task(decodeURIComponent(id)) ?? webError(404, "TASK_NOT_FOUND");
   const contexts = (scope: "router" | "work", task?: Task) => {
-    return projectContextWindow(history.contextEvents(scope, task?.id), task && !task.sessions.work ? "task-not-started" : undefined);
+    return projectContextWindow(history.contextEvents(scope, task?.id), task && !task.sessions.work ? "task-not-started" : undefined,
+      (options.env ?? process.env).CLAUDE_CODE_AUTO_COMPACT_WINDOW);
   };
   const webapi: WebAPI = async request => {
     const { path, query, method, body, sessionId } = request;

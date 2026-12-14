@@ -18,7 +18,8 @@ export function windowCategories(usage: SDKControlGetContextUsageResponse) {
   return sum <= usage.totalTokens ? [...counts].map(([key, tokens]) => ({key, tokens})) : [];
 }
 
-export function projectContextWindow(events: readonly ConsoleEvent[], reason?: "task-not-started") {
+export function projectContextWindow(events: readonly ConsoleEvent[], reason?: "task-not-started", configuredLimit?: string) {
+  const limit = Number(configuredLimit);
   const sample = events.find(event => positive(event.contextWindow?.estimatedTokens) && positive(event.contextWindow?.maxTokens));
   const input = events.flatMap(event => {
     const u = event.usage;
@@ -29,9 +30,11 @@ export function projectContextWindow(events: readonly ConsoleEvent[], reason?: "
   })[0];
   if (sample?.contextWindow) return {
     status: "ready", basis: "sdk-session-estimate", tokens: sample.contextWindow.estimatedTokens,
-    contextWindow: sample.contextWindow.maxTokens, requestAt: sample.at, categories: sample.contextWindow.categories,
+    contextWindow: positive(limit) ? Math.min(limit, sample.contextWindow.maxTokens) : sample.contextWindow.maxTokens,
+    requestAt: sample.at, categories: sample.contextWindow.categories,
     ...(input && {providerInput: {...input, sameRequest: false}})
   };
-  if (input) return {status: "ready", basis: "last-provider-input", tokens: input.tokens, requestAt: input.at};
+  if (input) return {status: "ready", basis: "last-provider-input", tokens: input.tokens, requestAt: input.at,
+    ...(positive(limit) && {contextWindow: limit})};
   return {status: "unavailable", reason};
 }
