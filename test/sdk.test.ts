@@ -426,10 +426,11 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     await app.waitForControl();
     assert.deepEqual(delivered, ["Verified fixture", "B verified first.", "The fixture was verified and delivered."]);
     assert.deepEqual(replyTargets, ["fixture-original", "fixture-b", "fixture-progress"]);
-    const progressTrace = history.page().events.find(event => event.kind === "peer.received" && event.role === "router")?.traceId;
+    const progressTrace = history.page().events.find(event => event.kind === "control.result.ready" && event.role === "control")?.traceId;
     assert.ok(progressTrace && progressTrace !== deliveredStage.traceId);
     const progressEvents = history.page(undefined, progressTrace).events;
     assert.ok(progressEvents.some(event => event.kind === "control.handoff"));
+    assert.ok(!progressEvents.some(event => event.kind === "peer.relay"), "read-only result returns without a separate model relay");
     assert.ok(progressEvents.some(event => event.kind === "role.complete" && event.role === "control"));
     assert.ok(progressEvents.some(event => event.kind === "channel.reply" && event.state === "completed"));
     assert.doesNotMatch(JSON.stringify(progressEvents), /fixture-progress|fixture-room|Control found/);

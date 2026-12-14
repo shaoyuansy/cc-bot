@@ -41,6 +41,7 @@ export interface ConsoleEvent {
   sdkRunId?: string;
   state?: "running" | "completed" | "failed" | "stopped" | "unknown";
   code?: string;
+  failure?: { reason: string; code?: string; toolName?: string };
   usage?: ConsoleUsage;
   compact?: { trigger: "auto" | "manual"; beforeTokens: number; afterTokens?: number };
   contextWindow?: { compactId: string; estimatedTokens: number; maxTokens: number; thresholdTokens?: number; autoCompactEnabled: boolean };
@@ -82,10 +83,11 @@ export interface ConsoleOptions {
 }
 
 export function projectEvent({
-  id, kind, label, at, timingMs, timingSource, role, taskId, requestId, traceId, callId, sdkTaskId, sdkRunId, state, code, usage, compact, contextWindow, channelOrigin, sharedRouterTraceId, upstreamRequestId, responseModel
+  id, kind, label, at, timingMs, timingSource, role, taskId, requestId, traceId, callId, sdkTaskId, sdkRunId, state, code, failure, usage, compact, contextWindow, channelOrigin, sharedRouterTraceId, upstreamRequestId, responseModel
 }: ConsoleEvent): ConsoleEvent {
   return {
     id, kind, label, at, timingMs, timingSource, role, taskId, requestId, traceId, callId, sdkTaskId, sdkRunId, state, code,
+    ...(failure && { failure: { reason: failure.reason, code: failure.code, toolName: failure.toolName } }),
     ...(kind === "model.end" && upstreamRequestId && { upstreamRequestId }),
     ...(kind === "model.end" && responseModel && { responseModel }),
     channelOrigin: kind === "channel.received" && (channelOrigin === "live" || channelOrigin === "history") ? channelOrigin : undefined,

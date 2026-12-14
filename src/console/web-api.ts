@@ -1,3 +1,4 @@
+import { nativeToolResultId } from "./failures.ts";
 
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -87,7 +88,8 @@ function projectEvent(event: ConsoleEvent) {
   const compaction = event.compact;
   return { id: event.id, createdAt: event.at, text: event.label, role: "assistant", kind: compaction ? "compaction" : "sdk-event",
     ...(compaction ? { compaction: { mode: "foreground", tokensBefore: compaction.beforeTokens, tokensAfter: compaction.afterTokens } } : {}),
-    ...(event.callId ? { callId: event.callId } : {}) };
+    ...(event.callId ? { callId: event.callId } : {}),
+    ...(event.failure && { failure: event.failure, status: "failed" }) };
 }
 
 const number = (input: string | null, fallback: number) => input !== null && /^\d{1,9}$/.test(input) ? Number(input) : fallback;
@@ -507,7 +509,12 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const secrets = Object.entries(options.env ?? {}).flatMap(([key, value]) =>
         /token|password|secret|api[_-]?key/i.test(key) && value ? [value] : []);
       const native = await nativeSessionPage({ dataDir, sessionId, query, active, role: scope, secrets });
-      if (native) return native;
+      if (native) return { ...native, items: native.items.map(item => {
+        if (item.kind !== "tool-result" || !item.isError || !item.callId) return item;
+        const event = history.event(nativeToolResultId(native.sessionId, item.callId));
+        return event?.failure ? { ...item, ...(item.detailState !== "withheld" && { failure: event.failure }), toolName: item.toolName || event.failure.toolName,
+          ...(event.timingMs !== undefined && { timing: { durationMs: event.timingMs } }) } : item;
+      }) };
       const { events: rows, nextCursor, cursorUnavailable } = history.pageScope(scope, { taskId: task?.id, before: query.get("before") ?? undefined, limit });
       if (cursorUnavailable) return webError(409, "SESSION_PAGE_STALE");
       return { items: [...rows].reverse().map(projectEvent), total: rows.length, before: nextCursor, status: "ready",

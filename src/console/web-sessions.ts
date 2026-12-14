@@ -24,7 +24,7 @@ const safeText = (s: string) => s
   .trim().slice(0, 12000);
 const names = (key: string) => key.slice(0, 80).replace(/[^A-Za-z0-9_:. -]/g, "");
 const toolLimit = 96 * 1024;
-function visibleToolBody(value: string, secrets: readonly string[]) {
+export function visibleToolBody(value: string, secrets: readonly string[]) {
   let text = value.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "")
     .replace(/-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z]+ )?PRIVATE KEY-----/g, "[已隐藏密钥]")
     .replace(/\b(?:sk-ant-|sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}\b/g, "[已隐藏密钥]")
@@ -45,7 +45,7 @@ function toolResultBody(content: unknown): { text: string; detailState?: Detail[
   });
   return { text: parts.join("\n"), ...(!parts.length && { detailState: content.length ? "not-recorded" as const : "empty" as const }) };
 }
-function protectedToolPath(input: unknown): boolean {
+export function protectedToolPath(input: unknown): boolean {
   if (!input || typeof input !== "object") return false;
   const path = (input as { file_path?: unknown }).file_path;
   return typeof path === "string" && /(?:^|[/\\])(?:\.env(?:[./\\]|$)|\.ssh(?:[/\\]|$)|\.credentials[^/\\]*|(?:credentials|auth|kubeconfig)(?:[.-][^/\\]*)?(?:[/\\]|$))/i.test(path);

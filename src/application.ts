@@ -9,6 +9,7 @@ import type { DueNotice, FollowUp, Receipt, RecordedReceipt, SourceRef, Task, Ta
 import { deliveryFulfillsRequest, type ResultDelivery } from "./ledger/types.ts";
 import { RoleRunError, roleInterruption, openRoleRunner, runRole } from "./role-runner.ts";
 import { observeSdkEvents } from "./console/index.ts";
+import { createSdkFailureDiagnostics } from "./console/failures.ts";
 import type { ConsoleEvent, ConsoleSnapshot } from "./console/index.ts";
 import type { ConsoleHistory } from "./console/history.ts";
 import type { PeerPublisherProgress, RoleRunOptions, RoleResult } from "./role-runner.ts";
@@ -1562,6 +1563,8 @@ export class CCApplication {
     } catch { return; }
   }
 
+  #failureDiagnostics?: ReturnType<typeof createSdkFailureDiagnostics>;
+
   async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; workSource?: SourceRef; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}) {
     const preparingAt = role === "router" && input.traceId && this.#options.resources ? performance.now() : undefined;
     const resources = await this.#options.resources?.(role);
@@ -1612,6 +1615,7 @@ export class CCApplication {
           }
           return { hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: payload } };
         }] }] } : resources?.hooks;
+      const diagnostics = this.#failureDiagnostics ??= createSdkFailureDiagnostics(env ?? process.env);
       const options: RoleRunOptions = {
         role, workspace, dataDir, model, env, abortController, resume: input.resume, sessionName,
         relayOnly: !!input.relay, resources: input.relay ? undefined : resources?.sdk,
@@ -1636,10 +1640,15 @@ export class CCApplication {
           } } };
         }] }] } : relayHooks
       };
+      options.hooks = {
+        ...options.hooks,
+        PostToolUseFailure: [...(options.hooks?.PostToolUseFailure ?? []), ...diagnostics.hooks.PostToolUseFailure],
+        StopFailure: [...(options.hooks?.StopFailure ?? []), ...diagnostics.hooks.StopFailure]
+      };
       const handoff = !this.#options.run && input.handoff;
       const fixedReviewInput = handoff && handoff.from !== "control";
       const reviewInputId = fixedReviewInput ? randomUUID() : undefined;
-      const project = observeSdkEvents({ role, taskId: input.taskId, ...scope });
+      const project = observeSdkEvents({ role, taskId: input.taskId, ...scope }, diagnostics);
       const observe: NonNullable<Parameters<typeof runRole>[2]> = (event, readContext) => {
         this.#recordEvents(project(event));
         if (memoryDirectory && event.type === "assistant" && !event.error) {

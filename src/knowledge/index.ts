@@ -232,14 +232,23 @@ export async function openKnowledge(dataDir: string): Promise<Knowledge> {
               } } : {};
             }] }]
           }),
-          PostToolUse: [{ matcher: "^(Write|Edit)$", hooks: [async event => {
-            if (event.hook_event_name !== "PostToolUse") return {};
-            const input = event.tool_input as { file_path?: unknown } | undefined;
-            if (typeof input?.file_path !== "string") return {};
-            const file = resolve(event.cwd, input.file_path);
-            const update = isEntry(memoryEntriesDir, file) ? refreshMemory
-              : router && isEntry(contactsEntriesDir, file) ? refreshContacts : undefined;
-            if (update) await update().catch(() => console.error("Knowledge index refresh failed"));
+          PostToolBatch: [{ hooks: [async event => {
+            if (event.hook_event_name !== "PostToolBatch") return {};
+            let memoryChanged = false;
+            let contactsChanged = false;
+            for (const call of event.tool_calls) {
+              if (call.tool_name !== "Write" && call.tool_name !== "Edit") continue;
+              const input = call.tool_input as { file_path?: unknown } | undefined;
+              if (typeof input?.file_path !== "string") continue;
+              const file = resolve(event.cwd, input.file_path);
+              if (isEntry(memoryEntriesDir, file)) memoryChanged = true;
+              else if (router && isEntry(contactsEntriesDir, file)) contactsChanged = true;
+            }
+            const updates = await Promise.allSettled([
+              ...(memoryChanged ? [refreshMemory()] : []),
+              ...(contactsChanged ? [refreshContacts()] : [])
+            ]);
+            if (updates.some(update => update.status === "rejected")) console.error("Knowledge index refresh failed");
             return {};
           }] }]
         },
