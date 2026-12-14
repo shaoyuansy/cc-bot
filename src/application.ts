@@ -288,12 +288,16 @@ type ControlActionResult = { outcome: "applied" | "recorded" | "not-executed"; t
 type TraceEvent = Pick<ConsoleEvent, "id" | "state" | "traceId" | "channelOrigin" | "sharedRouterTraceId" | "code"> & { at: string | number };
 type ResidentRelay = { payload: PeerRelay; beginSend: () => boolean; toolUseId?: string; sent?: boolean };
 
+type LiveExecutionPhase = "waiting" | "processing" | "thinking" | "text" | "tool" | "compaction";
+type LiveExecutionState = { phase: LiveExecutionPhase; phaseStartedAt: string };
+
 export class CCApplication {
   readonly #options: ApplicationOptions;
   readonly #inFlight = new Map<string, Promise<void>>();
   readonly #controlInFlight = new Map<number, Promise<void>>();
   readonly #lastEvents: ConsoleEvent[] = [];
   readonly #activeRoles = new Map<Role, number>();
+  readonly #liveExecution = new Map<string, LiveExecutionState>();
   readonly #workObservations = new Map<string, WorkObservation>();
   readonly #liveWork = new Map<string, { name: string; runner: ReturnType<typeof openRoleRunner>; onSupplement?: (entry: InboxEntry) => void }>();
   #residentRelay?: ResidentRelay;
@@ -860,6 +864,10 @@ export class CCApplication {
       quotesConfirmedBotMessage: quoted?.message.own === true,
       enteredOnExistingTask: !!message.operatorTaskInput
     }) + ". These are clues, not a reply rule; read the message to decide whether the request is for you.";
+  }
+
+  liveExecution(role: "router" | "work", taskId?: string): LiveExecutionState | undefined {
+    return this.#liveExecution.get(role === "router" ? role : "work:" + taskId);
   }
 
   #routeContext(entry: InboxEntry, quotedHistory: string[] = [], attachments: string[] = []): RouteContext {
@@ -1905,6 +1913,12 @@ export class CCApplication {
     this.#event(input.relay ? "peer.relay" : "role.start", input.relay ? "Native handoff sender started" : "SDK role turn started",
       role, input.taskId, undefined, scope);
     const workTaskId = role === "work" && !input.relay ? input.taskId : undefined;
+    const liveKey = input.relay ? undefined : role === "router" ? "router" : workTaskId ? "work:" + workTaskId : undefined;
+    const phase = (value: LiveExecutionPhase) => {
+      if (liveKey && this.#liveExecution.get(liveKey)?.phase !== value)
+        this.#liveExecution.set(liveKey, { phase: value, phaseStartedAt: new Date().toISOString() });
+    };
+    phase("waiting");
     const memoryReadCalls = new Map<string, string>();
     const confirmedMemoryReads = new Set<string>();
     const memoryDirectory = workTaskId && resources?.memoryDirectory;
@@ -1963,6 +1977,7 @@ export class CCApplication {
       };
       options.hooks = {
         ...options.hooks,
+        ...(liveKey && { PreCompact: [{ hooks: [async () => { phase("compaction"); return {}; }] }, ...(options.hooks?.PreCompact ?? [])] }),
         PostToolUseFailure: [...(options.hooks?.PostToolUseFailure ?? []), ...diagnostics.hooks.PostToolUseFailure],
         StopFailure: [...(options.hooks?.StopFailure ?? []), ...diagnostics.hooks.StopFailure]
       };
@@ -1972,6 +1987,22 @@ export class CCApplication {
       const project = observeSdkEvents({ role, taskId: input.taskId, ...scope }, diagnostics);
       const observe: NonNullable<Parameters<typeof runRole>[2]> = (event, readContext) => {
         this.#recordEvents(project(event));
+        if (liveKey) {
+          const compacting = this.#liveExecution.get(liveKey)?.phase === "compaction";
+          if (event.type === "system" && event.subtype === "status") {
+            if (event.status === "compacting") phase("compaction");
+            else if (event.compact_result || (event.status === "requesting" && !compacting)) phase("waiting");
+          } else if (event.type === "system" && event.subtype === "compact_boundary") phase("waiting");
+          else if (!compacting && event.type === "stream_event" && !event.parent_tool_use_id) {
+            const stream = event.event;
+            if (stream.type === "message_start") phase("processing");
+            if (stream.type === "content_block_start") {
+              if (stream.content_block.type === "thinking") phase("thinking");
+              else if (stream.content_block.type === "text") phase("text");
+              else if (stream.content_block.type === "tool_use") phase("tool");
+            }
+          } else if (!compacting && event.type === "assistant" && !event.parent_tool_use_id && event.message.content.some(block => block.type === "tool_use")) phase("tool");
+        }
         if (memoryDirectory && event.type === "assistant" && !event.error) {
           for (const block of event.message.content) {
             if (block.type !== "tool_use" || block.name !== "Read") continue;
@@ -2097,6 +2128,7 @@ export class CCApplication {
         this.#liveWork.delete(input.taskId);
         this.#workObservations.delete(input.taskId);
       }
+      if (liveKey) this.#liveExecution.delete(liveKey);
       this.#activeRoles.set(role, (this.#activeRoles.get(role) ?? 1) - 1);
     }
   }
