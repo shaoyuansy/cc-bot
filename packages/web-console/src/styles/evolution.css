@@ -38,7 +38,7 @@
 .evolution-item-icon { display: flex; flex: 0 0 18px; color: var(--board-muted); }
 .evolution-item-copy { display: block; min-width: 0; flex: 1; }
 .evolution-item-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 22px; font-weight: 500; }
-.evolution-item-summary { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--board-muted); font-size: 12px; line-height: 18px; margin-top: 2px; }
+.evolution-item-description { display: block; white-space: normal; overflow-wrap: anywhere; font-size: 14px; line-height: 22px; }
 .evolution-item-arrow { color: var(--board-muted); flex: 0 0 17px; }
 .evolution-table .evolution-action-cell { padding: 4px 8px 4px 0; text-align: right; }
 .evolution-table .evolution-entry-action { width: 36px; min-height: 36px; padding: 0; }
