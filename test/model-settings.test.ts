@@ -60,3 +60,26 @@ test("adds a text and image model with custom effort from both catalog forms", a
   }
   assert.equal(store.forRole("router").model,"cortex-cowork");
 });
+
+test("context window is saved per model and becomes the selected role's effective SDK window on restart", async t => {
+  const dataDir=await mkdtemp(join(tmpdir(),"cc-model-context-window-"));
+  t.after(()=>rm(dataDir,{recursive:true,force:true}));
+  const env={CC_BOT_MODEL:"default-router",CLAUDE_CODE_AUTO_COMPACT_WINDOW:"472000"};
+  const store=openModelSettings(dataDir,env);
+  const edit=(fields:Record<string,unknown>)=>store.saveCatalog({provider:"claude",expectedVersion:store.catalog().version,...fields});
+  await edit({action:"add",model:"other-model",contextWindow:100000});
+  await store.saveRole({role:"control",provider:"claude",model:"other-model",expectedVersion:store.catalog().version});
+  await edit({action:"edit",id:"default-router",model:"default-router",contextWindow:272000});
+  assert.equal(store.catalog().providers[0]?.models.find(m=>m.id==="default-router")?.configuredContextWindow,272000);
+  assert.equal(store.project().model.contextWindow,472000);
+  assert.equal(store.project().restartRequired,true);
+  await assert.rejects(edit({action:"edit",id:"default-router",model:"default-router",contextWindow:0}),/SETTINGS_INPUT_INVALID/);
+  assert.equal(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW,"472000");
+  const reopened=openModelSettings(dataDir,env);
+  assert.equal(reopened.project().model.contextWindow,272000);
+  assert.equal(reopened.forRole("router").env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW,"272000");
+  assert.equal(reopened.forRole("control").env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW,"100000");
+  assert.equal(reopened.project().restartRequired,false);
+  await reopened.saveCatalog({action:"edit",provider:"claude",id:"default-router",model:"default-router",contextWindow:null,expectedVersion:reopened.catalog().version});
+  assert.equal(openModelSettings(dataDir,env).project().model.contextWindow,472000);
+});

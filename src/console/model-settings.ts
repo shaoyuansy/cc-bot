@@ -10,7 +10,7 @@ type RoleName = keyof typeof roles;
 const supported = ["low", "medium", "high", "xhigh", "max"] as const;
 type Effort = typeof supported[number];
 type Selection = { provider: string; model: string; reasoningEffort?: Effort };
-type Model = { id: string; name: string | null; input: ("text" | "image")[] | null; efforts: false | Record<string,string | null> | null };
+type Model = { id: string; name: string | null; input: ("text" | "image")[] | null; contextWindow?: number | null; efforts: false | Record<string,string | null> | null };
 type Provider = { id: string; endpoint: string; secret?: string | null; models: Model[] };
 type Config = { version: string; providers: Provider[]; roles: Partial<Record<RoleName, Selection>> };
 
@@ -58,8 +58,10 @@ export function openModelSettings(dataDir: string, env: NodeJS.ProcessEnv = proc
     config.roles[role] ?? {provider: "claude", model: defaultModel};
   const runtime = (config: Config, role: RoleName): Pick<SessionOptions,"env" | "model" | "effort"> => {
     const s = selection(config,role), p = getProvider(config,s.provider)!;
-    if (p.id==="claude" && p.endpoint===defaultEndpoint && p.secret===undefined) return {env,model:s.model || undefined,effort:s.reasoningEffort};
-    const e = {...env};
+    const modelWindow = p.models.find(m=>m.id===s.model)?.contextWindow;
+    const runtimeEnv = modelWindow == null ? env : {...env, CLAUDE_CODE_AUTO_COMPACT_WINDOW:String(modelWindow)};
+    if (p.id==="claude" && p.endpoint===defaultEndpoint && p.secret===undefined) return {env:runtimeEnv,model:s.model || undefined,effort:s.reasoningEffort};
+    const e = {...runtimeEnv};
     for (const key of ["ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_BASE_URL","ANTHROPIC_CUSTOM_HEADERS","ANTHROPIC_MODEL",
       "ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_SMALL_FAST_MODEL"]) delete e[key];
     // Preserve the existing route's deployment headers only on its original origin.
@@ -80,14 +82,14 @@ export function openModelSettings(dataDir: string, env: NodeJS.ProcessEnv = proc
   const entries = (config: Config) => config.providers.map(p=>({provider:p.id,name:p.id==="claude"?"Claude Agent SDK":p.id,
     api:"anthropic-messages",baseURL:p.endpoint,baseURLConfigured:!!p.endpoint,secret:secretState(p),
     models:p.models.map(m=>({id:m.id,name:m.name??m.id,configuredName:m.name,configuredInput:m.input,input:m.input??[],
-      configuredReasoningEfforts:m.efforts,reasoningEfforts:m.efforts?Object.keys(m.efforts).filter(x=>effortSet.has(x)):[],
+      configuredContextWindow:m.contextWindow??null,configuredReasoningEfforts:m.efforts,reasoningEfforts:m.efforts?Object.keys(m.efforts).filter(x=>effortSet.has(x)):[],
       references:references(config,p.id,m.id)}))}));
   const role = (r: RoleName) => ({role:r,editable:true,saved:selection(saved,r),savedExplicit:!!saved.roles[r],
     running:selection(running,r),nextStart:selection(saved,r),environmentOverrides:[],restartRequired:affects(r)});
   const catalog = () => ({version:saved.version,editable:true,providers:entries(saved)});
   function project() {
     const route=selection(running,"router"), provider=getProvider(running,route.provider)!;
-    const limit=Number(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW);
+    const limit=Number(runtime(running,"router").env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW);
     return { modelVersion:saved.version, model:{...route,api:"anthropic-messages",baseURL:provider.endpoint,
       contextWindow:Number.isSafeInteger(limit)&&limit>0?limit:null},
       roleModels:{catalog:entries(saved),roles:(Object.keys(roles) as RoleName[]).map(role)},
@@ -150,6 +152,11 @@ export function openModelSettings(dataDir: string, env: NodeJS.ProcessEnv = proc
       if(b.input!==undefined) {
         if(b.input!==null&&(!Array.isArray(b.input)||!b.input.every(x=>x==="text"||x==="image"))) return invalid();
         m.input=b.input as Model["input"];
+      }
+      if(b.contextWindow!==undefined) {
+        const value=b.contextWindow;
+        if(value!==null&&(typeof value!=="number"||!Number.isSafeInteger(value)||value<=0))return invalid();
+        m.contextWindow=value as number|null;
       }
       if(b.reasoningEfforts!==undefined) {
         const e=b.reasoningEfforts;
