@@ -89,7 +89,7 @@ test("Router asks before Work, records only confirmed assistance and associates 
   assert.equal(sends.length, 5);
   assert.equal(sends[0].conversationId, source.conversationId);
   assert.deepEqual(sends[0].mentions, ["helper"]);
-  assert.match(sends[0].text,/预计协助截止：2027.+18:30（北京时间）/);
+  assert.match(sends[0].text,/麻烦在 2027.+18:30（北京时间） 前回复/);
   assert.equal(sends[0].replyTo, undefined);
   assert.equal(sends[1].conversationId, crossRef.conversationId);
   assert.deepEqual(sends[1].mentions, ["helper"]);
@@ -100,7 +100,8 @@ test("Router asks before Work, records only confirmed assistance and associates 
     assert.equal(rejected.interruption, undefined);
     const report = sends.find(send=>send.replyTo===rejected.source?.messageId);
     assert.equal(report?.conversationId,source.conversationId);
-    assert.match(report?.text??"",/协助请求没有发出/);
+    assert.match(report?.text??"",/麻烦告诉我负责人是谁.*核对后就能继续跟进/);
+    assert.doesNotMatch(report?.text??"",/外部协助|协助请求|本轮先收尾/);
     assert.equal(report?.mentions?.length??0,0);
   }
   assert.equal(task.work, undefined);
@@ -147,7 +148,7 @@ test("a reviewed blocker without a named contact reports to the original request
     if(role==="review")return {...decision({accepted:true,reason:"Verified partial findings"}),sessionId:"review"};
     assert.match(guidance??"",/External help requires an identified, reachable person/);
     if (turn.objective.includes("passed temporary review")) {
-      assert.match(turn.objective,/choose close with blockedReport/);
+      assert.match(turn.objective,/choose close with blockedSummary/);
       return decision({action:"close",blockedReport:report,instruction:"No confirmed external contact"});
     }
     return decision({action:"work",title:"Blocked fixture",instruction:"Check available sources"});
@@ -240,7 +241,7 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
     assert.equal(sends[0]?.conversationId,ownerRef.conversationId);
     assert.equal(sends[0]?.replyTo,ownerRef.messageId);
     assert.deepEqual(sends[0]?.mentions,["owner"]);
-    assert.match(sends[0]?.text??"",/截止时间.+已到/);
+    assert.match(sends[0]?.text??"",/约好的时间.+到了/);
   }
 });
 

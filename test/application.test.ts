@@ -834,7 +834,7 @@ test("a direct recheck reports the reviewed interim result to that request and k
     }
     if (turn.objective.includes("passed temporary review")) {
       assert.match(turn.objective, /If a genuine dependency will change and a wait is appropriate, include the current findings/);
-      assert.match(turn.objective, /If waiting has no concrete condition, report the blocker via blockedReport and close/);
+      assert.match(turn.objective, /If waiting has no concrete condition, report the blocker via blockedSummary and close/);
       assert.ok(turn.evidence?.some(line => line.startsWith("Direct request that triggered this Work: ") && line.includes('"messageId":"recheck-now"')));
       assert.ok(turn.currentFacts?.includes("Latest Work report: " + partial));
       return result("router", "", { action: "follow_up", text: partial, followUp: next });
@@ -962,7 +962,7 @@ for (const knownOwner of [false, true]) test("patrol reports and closes when no 
     if (options.role === "control") return result("control", "No new evidence source or reachable helper.");
     if (turn.objective.startsWith("Act on this due item")) {
       assert.match(turn.objective, /unchanged facts.*does not justify another check/);
-      assert.match(turn.objective, /choose close with blockedReport/);
+      assert.match(turn.objective, /choose close with blockedSummary/);
       assert.ok(turn.evidence?.includes("Latest Work findings: Partial findings verified."));
       assert.ok(turn.evidence?.includes("Latest Review scope: Partial findings only."));
       return result("router", "", {action:"control",instruction:"Check whether a source for the missing record exists."});
@@ -1139,4 +1139,37 @@ test("patrol checks only a delivered promise, asks original Lead once and does n
   assert.match(f.sent[0]!.text,/final comparison is still pending/);
   assert.equal(f.ledger.task(task.id)?.phase,"queued");
   assert.equal(f.ledger.nextEstimateDue(),undefined);
+});
+
+
+test("a Lead blocking on verified authorized account access sends a concrete request, not its Control transcript", async t => {
+  const noisy = "CLI help succeeded on isolated source, PATH configuration checked, installers checked, startup flags and session history recorded.";
+  let lookedUp = false;
+  const f = await fixture(t, async ({role,readOnlyProgress},turn) => {
+    if (role === "router") return result("router","",{action:"work",title:"Check CLI access",instruction:"Verify that the CLI is usable"});
+    if (role === "work" && !readOnlyProgress) return result("lead",noisy);
+    if (role === "review") return result("review","",{accepted:true,finalApproved:false,reason:"Verification is blocked"});
+    if (role === "control") {
+      lookedUp = true;
+      return result("control",noisy + " The authorized account operator is not identified.");
+    }
+    if (!lookedUp) return result("lead","",{action:"control",instruction:"Check who can authorize the account"});
+    assert.match(turn.objective,/exact help needed/u);
+    return result("lead","",{action:"close",instruction:"Authorization incomplete",blockedReport:noisy,
+      blockedSummary:{blocker:"The CLI starts, but authorization is incomplete.",
+        ask:"Please identify the operator who can authorize the Bot's account.",
+        nextStep:"Once authorized, I can verify read access."}});
+  });
+  f.channels.receive(message("access-source","Check CLI access"));
+  await f.app.poll();
+  await f.app.waitForWork();
+  assert.equal(lookedUp,true);
+  const reports=f.sent.filter(x=>x.id.endsWith(":blocked-report"));
+  assert.equal(reports.length,1);
+  assert.equal(reports[0]!.replyTo,"access-source");
+  assert.equal(reports[0]!.text,["The CLI starts, but authorization is incomplete.",
+    "Please identify the operator who can authorize the Bot's account.",
+    "Once authorized, I can verify read access."].join("\n"));
+  assert.equal(f.ledger.tasks()[0]?.phase,"closed");
+  assert.match(f.ledger.tasks()[0]?.work?.result ?? "",/startup flags/u);
 });
