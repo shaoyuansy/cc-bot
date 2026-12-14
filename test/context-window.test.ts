@@ -18,13 +18,22 @@ test("Context uses SDK session estimates, or actual provider input without inven
     });
     const window = { compactId: "sample", estimatedTokens: 30, maxTokens: 100, autoCompactEnabled: true,
       categories: [{key: "messages", tokens: 11}] };
-    store.append([{ ...base, id: "w", kind: "session.context", label: "SDK", contextWindow: window }]);
+    store.append([
+      {...base, id: "auto", kind: "session.compact", label: "Automatic", compact: {trigger: "auto", beforeTokens: 68, afterTokens: 14}},
+      {...base, id: "manual", kind: "session.compact", label: "Manual", compact: {trigger: "manual", beforeTokens: 20}},
+      { ...base, id: "w", kind: "session.context", label: "SDK", contextWindow: window }
+    ]);
     assert.deepEqual(projectContextWindow(store.contextEvents("router")), {
-      status: "ready", basis: "sdk-session-estimate", tokens: 30, contextWindow: 100, categories: window.categories,
+      status: "ready", basis: "sdk-session-estimate", tokens: 30, sdkWindow: 100, categories: window.categories,
+      lastAutoCompact: {at: base.at, beforeTokens: 68, afterTokens: 14},
       requestAt: base.at, providerInput: {tokens: 27, at: base.at, sameRequest: false}
     });
-    assert.equal(projectContextWindow(store.contextEvents("router"), undefined, "70").contextWindow, 70);
-    assert.equal(projectContextWindow([provider], undefined, "472000").contextWindow, 472000);
+    assert.equal(projectContextWindow(store.contextEvents("router"), undefined, "70").configuredSdkWindow, 70);
+    const withoutSample = projectContextWindow([provider], undefined, "472000");
+    assert.equal(withoutSample.configuredSdkWindow, 472000);
+    assert.equal("contextWindow" in withoutSample, false);
+    store.append(Array.from({length: 70}, (_, i) => ({ ...provider, id: "usage-" + i })));
+    assert.equal(projectContextWindow(store.contextEvents("router")).lastAutoCompact?.beforeTokens, 68);
     store.append([{ ...provider, id: "work-provider", role: "work", taskId: "task-a" }]);
     assert.equal(projectContextWindow(store.contextEvents("work", "task-a")).status, "ready");
     assert.equal(projectContextWindow(store.contextEvents("work", "task-b")).status, "unavailable");

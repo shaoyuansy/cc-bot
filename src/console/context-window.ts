@@ -28,13 +28,21 @@ export function projectContextWindow(events: readonly ConsoleEvent[], reason?: "
     const tokens = u.inputTokens! + u.cacheReadTokens! + u.cacheWriteTokens!;
     return positive(tokens) ? [{tokens, at: event.at}] : [];
   })[0];
+  const compact = events.find(event => event.compact?.trigger === "auto" && positive(event.compact.beforeTokens));
+  const diagnostics = {
+    ...(positive(limit) && {configuredSdkWindow: limit}),
+    ...(sample?.contextWindow && {sdkWindow: sample.contextWindow.maxTokens,
+      ...(positive(sample.contextWindow.thresholdTokens) && {sdkCompactThreshold: sample.contextWindow.thresholdTokens})}),
+    ...(compact?.compact && {lastAutoCompact: {at: compact.at, beforeTokens: compact.compact.beforeTokens,
+      ...(positive(compact.compact.afterTokens) && {afterTokens: compact.compact.afterTokens})}})
+  };
   if (sample?.contextWindow) return {
     status: "ready", basis: "sdk-session-estimate", tokens: sample.contextWindow.estimatedTokens,
-    contextWindow: positive(limit) ? Math.min(limit, sample.contextWindow.maxTokens) : sample.contextWindow.maxTokens,
+    ...diagnostics,
     requestAt: sample.at, categories: sample.contextWindow.categories,
     ...(input && {providerInput: {...input, sameRequest: false}})
   };
   if (input) return {status: "ready", basis: "last-provider-input", tokens: input.tokens, requestAt: input.at,
-    ...(positive(limit) && {contextWindow: limit})};
-  return {status: "unavailable", reason};
+    ...diagnostics};
+  return {status: "unavailable", reason, ...diagnostics};
 }

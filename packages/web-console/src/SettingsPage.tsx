@@ -82,7 +82,7 @@ export default function SettingsPage({onClose,registerClose}:{onClose?:()=>void;
     </div></aside>
     <div className="settings-panels" ref={panels}>
      <div role="tabpanel" id="settings-panel-models" aria-labelledby="settings-tab-models" hidden={section!=='models'} tabIndex={0}><ReadErrorVisibility active={section==='models'}>
-      {query.data.model.contextWindow != null && <p className="muted">当前上下文上限：{query.data.model.contextWindow.toLocaleString('zh-CN')} tokens</p>}
+      {query.data.model.contextWindow != null && <p className="muted">SDK 配置窗口（不是供应商上限）：{query.data.model.contextWindow.toLocaleString('zh-CN')} tokens</p>}
       <ModelCatalogEditor key={`catalog-${refreshKey}`} settingsVersion={query.data.modelVersion??query.data.version} defaultProvider={query.data.model.provider} onSaved={query.refresh} onStateChange={onRoleState}/>
      </ReadErrorVisibility></div>
      <div role="tabpanel" id="settings-panel-roles" aria-labelledby="settings-tab-roles" hidden={section!=='roles'} tabIndex={0}><ReadErrorVisibility active={section==='roles'}>
