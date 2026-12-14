@@ -3,7 +3,7 @@ import type { Task, TaskFollowUpPlan } from '../api';
 import { Badge } from './BoardPrimitives';
 
 export const taskStates = {
-  running: {label: '推进中', icon: RiPulseLine},
+  running: {label: '执行中', icon: RiPulseLine},
   review: {label: '待复核', icon: RiCheckboxCircleLine},
   'follow-up': {label: '待跟进', icon: RiCheckboxCircleLine},
   'peer-wait': {label: '内部协作', icon: RiGroupLine},

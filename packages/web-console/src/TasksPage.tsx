@@ -17,7 +17,7 @@ import type {TaskInputDrafts} from './task-input-drafts';
 import { taskPresentation, TaskLifecycleStatus, TaskLifecycleGlyph } from './components/TaskState';
 
 const taskListFilters = [
-  ['', '全部'], ['progressing', '推进中'], ['follow-up', '待跟进'], ['finished', '已完成'],
+  ['', '全部'], ['progressing', '执行中'], ['follow-up', '待跟进'], ['finished', '已完成'],
 ] as const;
 const legacyTaskFilters = new Map([['running', 'progressing'], ['queued', 'not-running'], ['interrupted', 'follow-up'], ['attention', 'follow-up'], ['delivered', 'finished'], ['closed', 'finished']]);
 
