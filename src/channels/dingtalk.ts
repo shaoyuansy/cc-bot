@@ -56,7 +56,14 @@ function processTransport(binary: string, profile?: string): DingTalkTransport {
       const transportPrefix = "[event] transport ";
       let reconnectCount: number | undefined;
       let awaitingConnection = false;
+      let failureHint: string | undefined;
       diagnostics.on("line", row => {
+        if (!row.startsWith(transportPrefix)) {
+          const http = row.match(/\b(?:HTTP(?:\/[\d.]+)?|status(?:_code)?)\s*[:= ]\s*(401|403|409|429|500|502|503|504)\b/i);
+          if (http) failureHint = "HTTP " + http[1];
+          else if (/\b(?:ECONNREFUSED|ETIMEDOUT|EADDRINUSE|ENOTFOUND|ECONNRESET)\b/.test(row))
+            failureHint = row.match(/\b(?:ECONNREFUSED|ETIMEDOUT|EADDRINUSE|ENOTFOUND|ECONNRESET)\b/)?.[0];
+        }
         if (/^\[event\] ready (?:event_key|event_count)=/.test(row)) ready();
         if (!row.startsWith(transportPrefix)) return;
         let status: Record<string, unknown>;
@@ -81,7 +88,7 @@ function processTransport(binary: string, profile?: string): DingTalkTransport {
           try { yield JSON.parse(row) as unknown; } catch { throw new Error("DingTalk event stream returned invalid NDJSON"); }
         }
         const status = await exit;
-        if (!signal?.aborted && (failed || status !== 0)) throw new Error("DingTalk event connection closed");
+        if (!signal?.aborted && (failed || status !== 0)) throw new Error("DingTalk event connection closed: " + (failureHint ?? (failed ? "spawn failed" : "exit " + status)));
       } finally {
         lines.close();
         diagnostics.close();

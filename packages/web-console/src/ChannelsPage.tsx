@@ -354,16 +354,21 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
     {!channels.data && channels.loading ? <Loading /> : !channels.data && channels.error ? null : null}
     <div className="channel-cards">{channels.data?.items.map(item => {
       if (item === sharedDingTalk) return subscriptions.map(room =>
-        <a key={room.id} href={`#/channels/${encodeURIComponent(room.id)}`} className="channel-card" data-channel-subscription="dingtalk">
-          <span className="channel-card-select">
+        <div key={room.id} className="channel-card" data-channel-subscription="dingtalk">
+          <a href={'#/channels/' + encodeURIComponent(room.id)} className="channel-card-select">
             <span className="channel-card-heading">
               <span className="channel-symbol dingtalk" aria-hidden="true">{room.type === 'chat-room' ? <RiGroupLine size={21} /> : <RiChat3Line size={21} />}</span>
               <span className="channel-card-identity"><strong>{room.name || '未命名会话'}</strong><span>钉钉 · {conversationType(room.type)}</span></span>
               <Badge tone={room.subscriptionState === 'ready' ? 'success' : room.subscriptionState === 'paused' ? 'warning' : 'neutral'}>{room.subscriptionState === 'ready' ? '已连接' : room.subscriptionState === 'paused' ? '已暂停接收' : room.subscriptionState === 'reconnecting' ? '正在重连' : '已订阅'}</Badge>
             </span>
-            <span className="channel-card-bottom"><span className="channel-card-health">查看会话</span><RiArrowRightLine size={16} aria-hidden="true" /></span>
-          </span>
-        </a>);
+            <span className="channel-card-bottom"><span className="channel-card-health">查看会话</span></span>
+          </a>
+          <div className="channel-card-actions">
+            <ActionMenu label={'渠道操作：' + room.name} actions={[{
+              label: '编辑会话名称', onSelect: trigger => { if (trigger) setRename({ item: room, trigger }); }
+            }]} />
+          </div>
+        </div>);
       const isWeb = item.type === 'web-console', current = currentWeb.data;
       const webTarget = isWeb && current?.channelId === item.channelId ? current : undefined;
       const name = webTarget?.customName || item.name || item.channelId;

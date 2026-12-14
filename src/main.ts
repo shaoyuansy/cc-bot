@@ -69,6 +69,14 @@ if (feishu && env.CC_FEISHU_WEBHOOK_PORT) {
   callback.listen(Number(env.CC_FEISHU_WEBHOOK_PORT), env.CC_FEISHU_WEBHOOK_HOST ?? "127.0.0.1");
 }
 
+function loadDingTalkName(id: string) {
+  if (!ding || service.signal.aborted || conversationNames.has(id) || loadingNames.has(id)) return;
+  loadingNames.add(id);
+  void ding.adapter.conversationName(id, service.signal).then(name => {
+    if (name) conversationNames.set(id, name);
+  }).catch(() => {}).finally(() => loadingNames.delete(id));
+}
+
 if (ding) for (const subscription of ding.subscriptions) {
   const recoverFrom = "conversationId" in subscription ? subscription.recoverFrom : undefined;
   const since = recoverFrom === undefined ? Date.now() : Date.parse(recoverFrom);
@@ -79,17 +87,15 @@ if (ding) for (const subscription of ding.subscriptions) {
     recover, signal: service.signal,
     onConnection: connected => {
       connection.set(subscription, connected);
-      if (!connected || !("conversationId" in subscription)) return;
-      const id = subscription.conversationId;
-      if (conversationNames.has(id) || loadingNames.has(id)) return;
-      loadingNames.add(id);
-      void ding.adapter.conversationName(id, service.signal).then(name => {
-        if (name) conversationNames.set(id, name);
-      }).catch(() => {}).finally(() => loadingNames.delete(id));
+      if (connected && "conversationId" in subscription) loadDingTalkName(subscription.conversationId);
     },
-    onDisconnect: () => console.error("DingTalk stream disconnected"),
+    onDisconnect: error => {
+      const detail = error instanceof Error && error.message.match(/^DingTalk event connection closed: (HTTP [45]\d\d|E[A-Z]+|spawn failed|exit (?:null|\d+))$/)?.[1];
+      console.error("DingTalk stream disconnected" + (detail ? " (" + detail + ")" : ""));
+    },
     onRecoveryError: () => console.error("DingTalk history recovery failed")
   }).catch(() => { if (!service.signal.aborted) console.error("DingTalk stream stopped"); });
+  if ("conversationId" in subscription) loadDingTalkName(subscription.conversationId);
 }
 
 console.log("CC Bot running at", service.consoleUrl);
