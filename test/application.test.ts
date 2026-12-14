@@ -561,7 +561,7 @@ test("progress reports observed Work permission denials without repeating the de
     assert.match(options.guidance ?? "", /never ask the requester to look for an approval screen or record/i);
     assert.match(options.guidance ?? "", /past denial cannot prove present access/i);
     assert.match(options.guidance ?? "", /distinct, harmless operation/i);
-    assert.ok(turn.evidence?.some(line => line.startsWith("CC Bot Work runtime:") && line.includes("acceptEdits")));
+    assert.ok(turn.evidence?.some(line => line.startsWith("CC Bot Work runtime:") && line.includes("bypassPermissions")));
     const packet = turn.evidence?.filter(line => line.startsWith("{")).map(line => JSON.parse(line));
     assert.deepEqual(packet?.find(row => row.title === "Fixture inspection")?.runtimePermissionDenials, permissionDenials);
     return result("router", "", { action: "reply", text: "The repository read is complete. The UAT check is blocked; no approval is pending." });
