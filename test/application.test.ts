@@ -482,3 +482,23 @@ test("Router closes the requested import tasks instead of confirming a future ch
   assert.equal(f.sent.length, 1);
   assert.equal(f.sent[0]?.replyTo, "set-aside");
 });
+
+test("patrol sends one due message and applies the decision after Control reports back", async t => {
+  const turns: string[] = [];
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "control") return result("control", "The original receipt is still missing.");
+    turns.push(turn.message);
+    if (turn.objective.startsWith("Act on this due item")) return result("router", "", {action:"control",instruction:"Check original receipt"});
+    assert.match(turn.objective,/^Use the completed Control lookup/);
+    assert.ok(turn.evidence?.includes("Control findings: The original receipt is still missing."));
+    assert.ok(turn.evidence?.some(line=>line.startsWith("Original due item: ") && line.includes("due-fixture")));
+    return result("router", "", {action:"follow_up",followUp:{kind:"time",checkAt:"2030-01-02T06:00:00Z",nextStep:"Verify receipt",assignee:"Bot"}});
+  });
+  const task=f.ledger.createTask({id:"due-fixture",title:"Check initial receipt"});
+  f.ledger.record(task.id,{kind:"follow-up",id:"first-due",plan:{kind:"time",checkAt:"2030-01-01T06:00:00Z",nextStep:"Check",assignee:"Bot"}});
+  const due=await f.app.patrol("2030-01-01T06:00:01Z");
+  assert.equal(due?.id,"follow-up:first-due");
+  assert.equal(turns.filter(msg=>msg.includes("follow-up:first-due")).length,1);
+  assert.equal(f.ledger.task(task.id)?.followUp?.plan.checkAt,"2030-01-02T06:00:00.000Z");
+  assert.equal(await f.app.patrol("2030-01-01T06:00:02Z"),undefined);
+});

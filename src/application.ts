@@ -622,7 +622,13 @@ export class CCApplication {
             ...(original && !original.disposition ? ["Original request text: " + original.message.text] : [])],
           citations: original && !original.disposition ? [requestReference(original)] : source ? [JSON.stringify(source)] : []
         }, { taskId: task.id });
-        decision = await this.#askRouter({ ...turn, evidence: [...(turn.evidence ?? []), facts.text] });
+        decision = await this.#askRouter({
+          ...turn,
+          objective: "Use the completed Control lookup to decide the next action for this same due item. This is a continuation, not a new reminder. Apply the original due-item instructions.",
+          message: "Decide the next action from Control's recorded findings.",
+          evidence: [...(turn.evidence ?? []), "Original due-item instruction: " + turn.objective,
+            "Original due item: " + turn.message, "Control findings: " + facts.text]
+        }, undefined, { taskId: task.id, traceId: notice.id });
       }
     } catch (error) {
       if (!requestStopped(error)) throw error;

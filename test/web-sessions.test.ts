@@ -69,6 +69,9 @@ test("Router history labels each message from its own trusted envelope", async t
     {objective:"Act on this due item. Choose work.",message:due("schedule")},
     {objective:"Consider this due item. Decide what remains.",message:due("interruption")},
     {objective:"Act on this due item. Choose work.",message:due("follow-up")},
+    {objective:"Act on this due item. Choose work.",message:due("follow-up"),evidence:["Facts returned by Control"]},
+    {objective:"Use the completed Control lookup to decide the next action for this same due item.",message:"Decide the next action from Control's recorded findings."},
+    {objective:"Act on this due item. Choose work.",message:due("follow-up").replace("due-1","due-2")},
     {objective:"Unknown source",message:"Still readable"}
   ];
   await writeFile(join(work,sessionId+".jsonl"),cases.map((action,i)=>JSON.stringify({
@@ -82,7 +85,7 @@ test("Router history labels each message from its own trusted envelope", async t
   const page=await nativeSessionPage({dataDir:dir,sessionId,query:new URLSearchParams(),active:false,role:"router",
     resolveOrigin:origin=>routerOriginLabel(origin,names)});
   assert.deepEqual(page?.items.map(x=>x.originLabel),[
-    "钉钉群聊 · 发布协作群","钉钉群聊 · 发布协作群","钉钉私聊 · 同事","Web","定时任务 · 构建检查","账本断点提醒 · 原任务","账本跟进提醒 · 原任务","来源未记录"
+    "钉钉群聊 · 发布协作群","钉钉群聊 · 发布协作群","钉钉私聊 · 同事","Web","定时任务 · 构建检查","账本断点提醒 · 原任务","账本跟进提醒 · 原任务","账本跟进提醒 · 原任务","来源未记录"
   ]);
   assert.equal(page?.items[0]?.text,"Group original <tag>");
   assert.equal(page?.items[3]?.requestId,web.messageId);

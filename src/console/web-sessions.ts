@@ -105,7 +105,10 @@ function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls:
     const ref = source?.kind === "channel" ? source.source : undefined;
     const requestId = ref?.channel === "web" && uuid.test(ref.messageId) ? ref.messageId : undefined;
     const origin = source ?? (payload ? noticeOrigin(objective, entity(payload)) : undefined);
-    return text ? [{ id: row.uuid, role: "user", text, createdAt, ...originLabel(origin), ...(requestId && { requestId }) }] : [];
+    const id = role === "router" && origin && origin.kind !== "channel"
+      ? "notice:" + createHash("sha256").update(row.sessionId + ":" + origin.kind + ":" + origin.noticeId).digest("hex")
+      : row.uuid;
+    return text ? [{ id, role: "user", text, createdAt, ...originLabel(origin), ...(requestId && { requestId }) }] : [];
   }
   if (!Array.isArray(content)) return [];
   return content.flatMap((block, number): Detail[] => {
@@ -160,6 +163,7 @@ export async function nativeSessionPage({ dataDir, sessionId, query, active, rol
     const readEnd = at < first ? first : at + 1;
     let consumed = first;
     const toolCalls = new Map<string, {name: string; protected: boolean}>();
+    const seenNotices = new Set<string>();
     const rows: { at: number; values: Detail[] }[] = [];
     for (const line of lines.subarray(first, readEnd).toString("utf8").split("\n")) {
       const rowAt = consumed;
@@ -168,7 +172,12 @@ export async function nativeSessionPage({ dataDir, sessionId, query, active, rol
       try {
         const row = JSON.parse(line) as NativeRow;
         if (row.sessionId !== sessionId || (row.type !== "user" && row.type !== "assistant")) continue;
-        const values = project(row, role, toolCalls, secrets, resolveOrigin);
+        const values = project(row, role, toolCalls, secrets, resolveOrigin).filter(value => {
+          if (!value.id.startsWith("notice:")) return true;
+          if (seenNotices.has(value.id)) return false;
+          seenNotices.add(value.id);
+          return true;
+        });
         if (values.length && (!forward || start + rowAt >= checkpoint)) rows.push({ at: start + rowAt, values });
       } catch {}
     }

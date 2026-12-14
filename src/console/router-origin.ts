@@ -2,7 +2,7 @@ import type { SourceRef } from "../ledger/types.ts";
 
 export type RouterOrigin =
   | {kind:"channel"; source: SourceRef}
-  | {kind:"schedule" | "follow-up" | "interruption"; scheduleId?: string; taskId?: string};
+  | {kind:"schedule" | "follow-up" | "interruption"; noticeId: string; scheduleId?: string; taskId?: string};
 
 export const channelOrigin = (value: unknown): RouterOrigin | undefined => {
   if (!value || typeof value !== "object") return;
@@ -18,7 +18,7 @@ export function noticeOrigin(objective: string, payload: string): RouterOrigin |
     const v = JSON.parse(payload);
     if (!v || typeof v.id !== "string" || typeof v.dueAt !== "string" ||
         !["schedule","follow-up","interruption"].includes(v.kind)) return;
-    return {kind:v.kind,...(typeof v.scheduleId==="string" && {scheduleId:v.scheduleId}),
+    return {kind:v.kind,noticeId:v.id,...(typeof v.scheduleId==="string" && {scheduleId:v.scheduleId}),
       ...(typeof v.taskId==="string" && {taskId:v.taskId})};
   } catch { return; }
 }
