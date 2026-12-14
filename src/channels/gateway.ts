@@ -3,7 +3,7 @@ import { attachmentKey, hasMaterial, writeMaterial } from "./material.ts";
 import { echoReceiptWindowMs, type ChannelStore } from "./store.ts";
 import { localReplyTo } from "./values.ts";
 import type {
-  AttachmentReceipt, AttachmentSource, ChannelAdapter, DeliveryReceipt, Destination,
+  AssistanceRecipient, AttachmentReceipt, AttachmentSource, ChannelAdapter, DeliveryReceipt, Destination,
   InboxEntry, InboundMessage, ReceivedAttachment, ReceiveResource, SendIntent
 } from "./types.ts";
 
@@ -116,6 +116,11 @@ export class ChannelGateway {
     const receipt = { ...prior, ...result };
     this.store.record(receipt);
     return receipt;
+  }
+
+  async resolveDirectAssistanceRecipient(channel: string, name: string): Promise<AssistanceRecipient | undefined> {
+    const target = await this.#adapters.get(channel)?.resolveDirectAssistanceRecipient?.(name, this.#signal);
+    return target?.channel === channel && target.conversationId.trim() && target.recipientId.trim() ? target : undefined;
   }
 
   async readMessage(ref: Destination & {messageId: string}): Promise<InboundMessage | undefined> {

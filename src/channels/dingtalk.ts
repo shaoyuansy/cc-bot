@@ -227,22 +227,39 @@ export class DingTalkChannel implements ChannelAdapter {
   readonly #self: string;
   readonly #peers: Map<string, string>;
   readonly #receiveOnly = new Set<string>();
+  readonly #outboundDirectPeers: Set<string>;
 
   constructor(options: DingTalkOptions) {
     this.id = options.id ?? "dingtalk";
     this.#self = options.selfSenderId;
     this.#peers = new Map(Object.entries(options.directPeers ?? {}));
+    this.#outboundDirectPeers = new Set(this.#peers.keys());
     this.#transport = options.transport ?? processTransport(options.binary ?? "dws", options.profile);
   }
 
   setOutboundAuthorization(conversationId: string, authorized: boolean): void {
-    if (authorized) this.#receiveOnly.delete(conversationId);
-    else this.#receiveOnly.add(conversationId);
+    if (authorized) {
+      this.#receiveOnly.delete(conversationId);
+      if (this.#peers.has(conversationId)) this.#outboundDirectPeers.add(conversationId);
+    } else {
+      this.#receiveOnly.add(conversationId);
+      this.#outboundDirectPeers.delete(conversationId);
+    }
   }
 
   registerReceiveOnly(subscription: ScopedDingTalkSubscription): void {
     this.setOutboundAuthorization(subscription.conversationId, false);
     if (subscription.kind === "direct") this.#peers.set(subscription.conversationId, subscription.peerId);
+  }
+
+  async resolveDirectAssistanceRecipient(name: string, signal?: AbortSignal) {
+    if (!this.#outboundDirectPeers.size) return;
+    const { subscription } = await this.resolveSubscription("chat", "name", name, signal);
+    if (subscription.kind !== "direct") return;
+    const { conversationId, peerId } = subscription;
+    if (!this.#outboundDirectPeers.has(conversationId) || this.#receiveOnly.has(conversationId) ||
+        this.#peers.get(conversationId) !== peerId || peerId === this.#self) return;
+    return { channel: this.id, conversationId, recipientId: peerId };
   }
 
   async resolveSubscription(type: "chat" | "chat-room", targetKind: "id" | "name", target: string,

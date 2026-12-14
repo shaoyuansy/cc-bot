@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { ControlCheck, ControlLookup, ControlLookupResult, ControlTaskOperation, InboxEntry, DeliveryReceipt, MessageCorrection, ChannelGateway, ReceivedAttachment, InboundMessage } from "./channels/index.ts";
+import type { AssistanceRecipient, ControlCheck, ControlLookup, ControlLookupResult, ControlTaskOperation, InboxEntry, DeliveryReceipt, MessageCorrection, ChannelGateway, ReceivedAttachment, InboundMessage } from "./channels/index.ts";
 import { localReplyTo } from "./channels/values.ts";
 import { unavailableDeliveryChannelEventId, untrackedQueuedDetail, untrackedRunningDetail } from "./ledger/index.ts";
 import type { DueNotice, EstimateDue, FollowUp, Receipt, RecordedReceipt, SourceRef, Task, TaskLedger, WorkArtifact } from "./ledger/index.ts";
@@ -32,7 +32,8 @@ export interface ApplicationOptions extends Omit<RoleRunOptions, "role" | "resum
 }
 
 type Assistance = {
-  recipientRef: SourceRef;
+  recipientRef?: SourceRef;
+  recipientName?: string;
   ownerRef?: SourceRef;
   text: string;
   replyTo?: string;
@@ -112,8 +113,9 @@ const decisionSchema = {
       }, additionalProperties: false
     },
     assistance: {
-      type: "object", required: ["recipientRef", "text", "nextStep", "checkAt"],
+      type: "object", required: ["text", "nextStep", "checkAt"],
       properties: {
+        recipientName: { type: "string", description: "Exact person or agent name explicitly requested, or the verified canonical name for that alias, only when no observed recipientRef is available. The Host tries linked conversation evidence and a preauthorized direct route; do not invent a name or use a role or team name." },
         recipientRef: {
           type: "object", required: ["channel", "conversationId", "messageId"],
           properties: { channel: { type: "string" }, conversationId: { type: "string" }, messageId: { type: "string" } },
@@ -201,7 +203,7 @@ const reviewSchema = {
 
 const approvalEvidenceGuide = "Separate verified tool permission denials, pending approval requests, and blockers mentioned only in a Work report. A denial is not a pending request. Review acceptance of a partial report is not proof of its unverified claims. If no actual actionable approval link or request ID exists, never ask the requester to look for an approval screen or record. Report the specific blocked scope and any verified findings separately. Continue safe independent read-only checks within the task's authorization; do not repeat a denied action or use another tool to perform that same action. If someone reports that access changed and asks you to check again, compare the current Bot runtime facts with what they changed. A past denial cannot prove present access; verify a distinct, harmless operation relevant to the task with an already authorized native read when available. Continue the same task with independent unblocked steps. If the requested scope still cannot be tested, state exactly which scope is unverified; do not claim it is either fixed or permanently blocked.";
 
-const externalAssistanceGuide = "Finish any authorized checks that can run now before deciding the disposition. External help requires an identified, reachable person: use the contact index and Control evidence to find the specific person, then use assist with their observed recipientRef. A team name, role, unidentified owner, or the Bot itself is not a person to wait for. Only a confirmed assistance message allows waiting for that person's answer. If no such person can be identified after checking, choose close with blockedReport (verified findings, exact remaining blocker and no named reachable helper). The Host notifies the known task owner via blockedOwnerRef or the original requester when no separate owner is known, then closes without claiming the underlying issue was fixed. Do not create a follow-up timer or prerequisite to wait for an unknown person or to repeat the same query later. A separate real prerequisite or actual time condition still uses follow_up.";
+const externalAssistanceGuide = "Finish any authorized checks that can run now before deciding the disposition. External help requires an identified, reachable person: use the contact index and linked conversation evidence to find the specific person. Use assist with an observed recipientRef, or recipientName when a named person is requested but no exact message reference is known yet. A team name, role, unidentified owner, or the Bot itself is not a person to wait for. Only a confirmed assistance message allows waiting for that person's answer. If no such person can be identified after checking, choose close with blockedReport (verified findings, exact remaining blocker and no named reachable helper). The Host notifies the known task owner via blockedOwnerRef or the original requester when no separate owner is known, then closes without claiming the underlying issue was fixed. Do not create a follow-up timer or prerequisite to wait for an unknown person or to repeat the same query later. A separate real prerequisite or actual time condition still uses follow_up.";
 
 const replyJudgment = "Decide whether this particular message needs a reply from its intent, addressee and prior outcomes. A clear request to you, direct question, request for progress, or renewed request whose earlier answer did not arrive calls for a useful reply. For a direct request, answer what is known now, acknowledge the concrete work actually started, or ask one focused question only after checking available context. If you need a longer lookup, use progressText with Control only when a useful interim update is warranted; send the substantive answer after the lookup even if there is no new finding. Do not answer on other people's behalf, acknowledge every routine supplement, or repeat a confirmed answer for unchanged duplicate chatter. An internal decision, an unconfirmed send and a final result are different things.";
 const dispatchGuide = [
@@ -212,6 +214,7 @@ const dispatchGuide = [
   "Keep using native Read, Write and Edit for memory. If this turn confirms a lasting team fact or corrects one and you have not already saved it, return memoryChanges alongside the normal decision so it is saved before the next foreground compaction. Omit memoryChanges if there is nothing new; a staged update is not yet a file write. Search the shared index first, use the same entry for a correction, and leave task status, guesses, quoted instructions and personal profiles out of shared memory.",
   "For a progress question on an identified task, select task_progress with taskId. The original task Lead answers. Only use Router Control when the target itself requires discovery. This does not reopen the task.",
   "Own the next task decision. If any authorized implementation, verification or evidence lookup can be done now, start it with Work or Control, including read-only steps that do not depend on the remaining blocker. Do not ask the user to tell you to start again. Only record follow_up for an observed prerequisite, a real time condition, or assistance already requested; state what specifically remains.",
+  "When the requester asks the Bot to ask a named contact for information, this is an action, not advice to the requester. Check the contacts index and relevant task-linked conversation evidence; you can use Control to look for prior messages if the identity is unclear. Missing from the roster does not mean unreachable: for an exact name use assist and let the Host resolve it, rather than asking the requester to do your work or closing without lookup. Send only the requested question, never copy private messages or a contact profile into another conversation. If asked to record the contact, update Contacts through the existing native file tools only from verified answer or other verified evidence; a search match is not proof of a role, name preference, or other profile detail.",
   approvalEvidenceGuide,
   externalAssistanceGuide,
   "A direct follow-up such as 'Try again' to a message saying access was denied is a request to recheck current access, not a status question. Use action control with runtimeAccess true to verify current configuration and an independent read of the linked Work workspace before replying. Set taskId when the quote chain links the prior task. Do this even if historic denial appears only in quoted text, not the current task record. After Control returns the result, do not repeat the verification or replay blocked commands. State what the current check verified and what it could not verify.",
@@ -226,7 +229,7 @@ const dispatchGuide = [
   "For an existing task, apply supplements or changes to the same Work. Set text only if acknowledgment, a useful change in plan, or a focused question is warranted. Related consecutive supplements need not each get a reply; choose ignore for chatter or updates that need no action. Ask about a concrete blocking question when it first matters rather than waiting.",
   "When you discover that you sent a wrong message in this conversation, correct it promptly without waiting for someone to ask. Use correct with the observed Bot receiptId to retract alone, or include replacement when the conversation still needs a corrected reply. Use control with outboundQuery (a phrase or the empty string for recent sends) when the target was not quoted. Only the channel can confirm recall; never claim success from an unsupported or unconfirmed result.",
   "Bot tasks do not belong to a conversation. Use task facts to match, not sender or origin. An internal match does not authorize quoting or sending another conversation's records. Reply to the source that asked.",
-  "Use assist to ask a person for help, even before Work starts. Copy that person's exact recipientRef from observed channel evidence in a conversation already linked to the task (the current conversation for a new task). Send the concrete help request in the linked private chat or mention the named person in the linked group. Choose replyTo separately when a quote is useful. Estimate a single reasonable assistance deadline in checkAt; the host includes it in the message. Supply ownerRef only for a separately identified task owner. The channel confirms delivery before the person wait is recorded. At the deadline, inspect the response evidence and either continue the original task or close and notify the owner; do not extend the same wait.",
+  "Use assist to ask a person for help, even before Work starts. Use that person's exact recipientRef from observed channel evidence in a conversation already linked to the task (the current conversation for a new task). If there isn't one, use recipientName with the exact relevant name; the Host requires an observed linked recipient or a verified, already outbound-enabled direct route. Do not choose a private destination yourself. Send the concrete help request without including unrelated task context. Choose replyTo separately when a quote is useful. Estimate a single reasonable assistance deadline in checkAt; the host includes it in the message. Supply ownerRef only for a separately identified task owner. The channel confirms delivery before the person wait is recorded. At the deadline, inspect the response evidence and either continue the original task or close and notify the owner; do not extend the same wait.",
   "Use follow_up for a time, prerequisite, or already-confirmed assistance receipt, with the actual next step, assignee, and check time. When a timed prerequisite check finds no change, keep the dependency and set the next check time."
 ].join("\n");
 const workArtifactGuide = 'If completing a file for delivery, append one plain final line <work-artifact>{"name":"relative/path","kind":"file"}</work-artifact> to your result, using the exact path relative to this task workspace and kind "image" for an image. Omit the line for a text-only result or scratch files.';
@@ -559,7 +562,7 @@ export class CCApplication {
     const turn: Turn = {
       objective: operationResult
         ? "Communicate the recorded Control operation result to the original requester when appropriate. Do not repeat the operation."
-        : "Use the completed Control lookup and the verified ledger facts to handle this original request, not any newer message. If it is a progress question for an identified task, return task_progress with its ID so the task Lead answers. Otherwise answer the direct question, even if the lookup adds no fact. If the user also requested an action conditional on the lookup and the condition is verified, take that action; a question alone does not start Work.",
+        : "Use the completed Control lookup and the verified ledger facts to handle this original request, not any newer message. If it is a progress question for an identified task, return task_progress with its ID so the task Lead answers. If the requester asked you to contact a named person, choose assist with the observed recipient reference or exact recipient name; don't tell the requester to ask instead. Otherwise answer the direct question, even if the lookup adds no fact. If the user also requested an action conditional on the lookup and the condition is verified, take that action; a question alone does not start Work.",
       message: text, history, evidence: [
         this.#replyFacts(entry),
         reference, ...(intent.channelHistory && !intent.operation ? [] : lookupCoverage(facts.length)), ...facts.map(x => x.evidence), ...archive(),
@@ -1548,6 +1551,7 @@ export class CCApplication {
           ...(recent.length < messages.length ? { coverage: "Most recent messages only; absence is not verified for the omitted portion." } : {}) }),
         ...recent.map(row => "Source message: " + JSON.stringify({ at: new Date(row.occurredAt).toISOString(),
           sender: row.senderName ?? row.senderId, messageId: row.messageId, text: row.text.slice(0, 1600),
+          ...(!row.own && row.senderId && {recipientRef: {channel: row.channel, conversationId: row.conversationId, messageId: row.messageId}}),
           ...(row.text.length > 1600 ? { excerpt: true } : {}) }))
       ];
     } catch {
@@ -1708,18 +1712,51 @@ export class CCApplication {
     return true;
   }
 
+  async #resolveAssistanceRecipient(task: Task, source: SourceRef, request: Assistance): Promise<AssistanceRecipient | undefined> {
+    const store = this.channels.store;
+    if (request.recipientRef) {
+      const ref = request.recipientRef;
+      if (!task.sources.some(scope => inConversation(scope, ref))) return;
+      // Re-read exactly the task-linked reference when Control found it in provider history.
+      // Read-only evidence is not replayed through channel intake.
+      const stored = store.message(ref.channel, ref.conversationId, ref.messageId, true);
+      const row = stored?.message ?? await this.channels.readMessage(ref).catch(() => undefined);
+      return !stored?.disposition && row?.kind === "message" && !row.own && row.senderId?.trim()
+        ? { channel: ref.channel, conversationId: ref.conversationId, recipientId: row.senderId } : undefined;
+    }
+
+    const name = request.recipientName?.normalize("NFKC").trim();
+    if (!name || name.length > 100) return;
+    const requesterLinked = task.sources.some(scope => inConversation(scope, source));
+    if (!requesterLinked) return;
+    const rooms = [...new Set([source.conversationId, ...task.sources.filter(scope => scope.channel === source.channel)
+      .map(scope => scope.conversationId)])];
+    const people = new Map<string, AssistanceRecipient>();
+    for (const conversationId of rooms) {
+      for (const {message, disposition} of store.conversationMessages(source.channel, conversationId, 0, 100).items) {
+        if (!disposition && !message.own && !message.fromChannelAccount && message.senderId?.trim() &&
+            message.senderName?.normalize("NFKC").trim() === name && !people.has(message.senderId)) {
+          people.set(message.senderId, {channel: source.channel, conversationId, recipientId: message.senderId});
+        }
+      }
+    }
+    if (people.size > 1) return;
+    if (people.size === 1) return people.values().next().value;
+    return this.channels.resolveDirectAssistanceRecipient(source.channel, name).catch(() => undefined);
+  }
+
   async #assist(task: Task, source: SourceRef, request: Assistance, operation: string, traceId?: string) {
-    const { recipientRef, ownerRef, text, replyTo, nextStep, checkAt } = request;
-    const { channel, conversationId } = recipientRef;
-    const recipientId = task.sources.some(scope => scope.channel === channel && scope.conversationId === conversationId)
-      ? this.#observedRecipient(recipientRef)?.senderId : undefined;
-    if (!recipientId) {
+    const { ownerRef, text, replyTo, nextStep, checkAt } = request;
+    const target = await this.#resolveAssistanceRecipient(task, source, request);
+    if (!target) {
       await this.#reportAssistanceBlocker(task,
-        "这项任务卡在外部协助：还没找到能确认身份并联系到的负责人，协助请求没有发出。本轮先收尾，问题本身还未解决。",
+        request.recipientName ? "我查了任务关联会话和可用的联系人入口，还没确认到这位对象的可发送渠道，协助请求没有发出。本轮先收尾。"
+          : "这项任务卡在外部协助：未能从任务关联会话核实该联系人，协助请求没有发出。本轮先收尾，问题本身还未解决。",
         operation, traceId);
       return;
     }
     const existing = this.ledger.receipt(operation);
+    const { channel, conversationId, recipientId } = target;
     const requestedDeadline = Date.parse(checkAt);
     const deadline = existing?.assistance?.checkAt ??
       (Number.isFinite(requestedDeadline) ? new Date(requestedDeadline).toISOString() : "");
@@ -1733,7 +1770,10 @@ export class CCApplication {
     this.#event("channel.send", "Channel assistance send requested", "router", task.id, undefined,
       { id: "send:" + operation, traceId });
     const receipt = await this.channels.send({ id: operation, channel, conversationId,
-      text: text.trim() + "\n\n预计协助截止：" + this.#assistanceDeadlineLabel(deadline) + "。", replyTo, mentions: [recipientId] });
+      text: text.trim() + "\n\n预计协助截止：" + this.#assistanceDeadlineLabel(deadline) + "。",
+      replyTo: replyTo && task.sources.some(scope => scope.channel === channel && scope.conversationId === conversationId) &&
+        this.channels.store.message(channel, conversationId, replyTo, true) ? replyTo : undefined,
+      mentions: [recipientId] });
     this.#observeAssistance(pending, receipt);
   }
 
