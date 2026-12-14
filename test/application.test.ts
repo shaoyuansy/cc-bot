@@ -942,3 +942,40 @@ test("Router status shows foreground compaction, then model processing, then cle
   } finally { transition.resolve(); finish.resolve(); await poll; }
   assert.equal(f.app.liveExecution("router"),undefined);
 });
+
+for (const knownOwner of [false, true]) test("patrol reports and closes when no new evidence source exists, knownOwner=" + knownOwner, async t => {
+  const report = "Partial findings verified. The missing historical record has no reachable source. Closing as blocked.";
+  const original = { channel:"fixture", conversationId:"test-room", messageId:"original" };
+  const owner = { ...original, messageId:"owner" };
+  const phases: (string | undefined)[] = [];
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "control") return result("control", "No new evidence source or reachable helper.");
+    if (turn.objective.startsWith("Act on this due item")) {
+      assert.match(turn.objective, /unchanged facts.*does not justify another check/);
+      assert.match(turn.objective, /choose close with blockedReport/);
+      assert.ok(turn.evidence?.includes("Latest Work findings: Partial findings verified."));
+      assert.ok(turn.evidence?.includes("Latest Review scope: Partial findings only."));
+      return result("router", "", {action:"control",instruction:"Check whether a source for the missing record exists."});
+    }
+    assert.ok(turn.evidence?.includes("Control findings: No new evidence source or reachable helper."));
+    return result("router", "", {action:"close",blockedReport:report,instruction:"Evidence missing",
+      ...(knownOwner ? {blockedOwnerRef:owner} : {})});
+  }, undefined, (_intent, ledger) => phases.push(ledger.task("blocked-fixture")?.phase));
+  f.channels.receive(message("original", "Please check the fixture."));
+  f.channels.receive({ ...message("owner", "I own this task"), senderId:"task-owner" });
+  const task = f.ledger.createTask({id:"blocked-fixture",title:"Fixture evidence check",source:original});
+  f.ledger.record(task.id,{kind:"start"});
+  f.ledger.record(task.id,{kind:"work-complete",sessionId:"work",result:"Partial findings verified."});
+  f.ledger.record(task.id,{kind:"review",sessionId:"review",accepted:true,reason:"Partial findings only."});
+  f.ledger.record(task.id,{kind:"follow-up",plan:{kind:"time",nextStep:"Check historical record",checkAt:"2030-01-01T06:00:00Z",assignee:"Bot"}});
+  await f.app.patrol("2030-01-01T06:00:01Z");
+  await f.app.patrol("2030-01-01T06:01:00Z");
+  assert.deepEqual(phases,["completed"]);
+  assert.equal(f.sent.length,1);
+  assert.equal(f.sent[0]?.replyTo,knownOwner ? "owner" : "original");
+  assert.equal(f.sent[0]?.text,report);
+  assert.equal(f.ledger.task(task.id)?.phase,"closed");
+  assert.equal(f.ledger.task(task.id)?.closure?.reason,"Evidence missing");
+  assert.equal(f.ledger.task(task.id)?.followUp,undefined);
+  assert.equal(f.ledger.task(task.id)?.delivery,undefined);
+});
