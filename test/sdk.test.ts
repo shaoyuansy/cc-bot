@@ -3,9 +3,34 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { describe } from "node:test";
-import { startSession } from "../src/runtime.ts";
+import { buildSessionOptions, startSession } from "../src/runtime.ts";
 import { openConversation } from "../src/conversation.ts";
 import { fixture } from "./sdk-fixture.ts";
+
+test("all four roles use native SDK bypass without widening their tool lists", () => {
+  const workspace = tmpdir();
+  for (const role of ["router", "control", "review", "work"] as const) {
+    const options = buildSessionOptions({ role, workspace, dataDir: workspace, env: {} });
+    assert.equal(options.permissionMode, "bypassPermissions");
+    assert.equal(options.allowDangerouslySkipPermissions, true);
+    assert.equal(Array.isArray(options.tools) && options.tools.includes("Bash"), role === "work");
+  }
+});
+
+test("official SDK executes the Work Bash call with no interactive approvals", { timeout: 60000 }, async (t) => {
+  const f = await fixture(t, (_, n) => n === 1
+    ? { type: "tool_use", id: "toolu_fixture_bash", name: "Bash", input: {
+        command: "node -e \"process.stdout.write(Buffer.from('63632d626f742d776f726b2d626173682d6f6b','hex'))\"",
+        description: "Run a harmless local Node fixture command"
+      } }
+    : { type: "text", text: "Work checked its result" });
+  let result: string | undefined;
+  for await (const event of startSession({ ...f, role: "work", input: "Run the requested fixture command", maxTurns: 4 })) {
+    if (event.type === "result" && event.subtype === "success") result = event.result;
+  }
+  assert.equal(result, "Work checked its result");
+  assert.match(JSON.stringify(f.requests[1].messages), /cc-bot-work-bash-ok/);
+});
 
 describe("Native SDK scenarios", { concurrency: 2 }, () => {
 describe("Native protocol, resident session and Control resumption", () => {

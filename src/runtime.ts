@@ -40,7 +40,7 @@ const roles = {
 
 export type Role = keyof typeof roles;
 
-const workPermissionMode = "acceptEdits";
+const sessionPermissionMode = "bypassPermissions";
 const permissionPrompts = "none";
 const githubReadTools = ["get_file_contents", "issue_read", "pull_request_read", "actions_list"] as const;
 const githubReadServer = "github-read";
@@ -63,7 +63,7 @@ function loadGitHubReadCredential(path: string | undefined): string | undefined 
   return undefined;
 }
 export const workPermissionEvidence =
-  `CC Bot Work runtime: Claude Agent SDK mode ${workPermissionMode}; interactive permission prompts are ${permissionPrompts}; Bash availability does not mean it is preapproved. Desktop access settings are not this Bot's runtime settings.`;
+  `CC Bot Work runtime: Claude Agent SDK mode ${sessionPermissionMode}; interactive permission prompts are ${permissionPrompts}. The configured tool list and underlying runtime access still apply.`;
 
 export interface SessionOptions {
   role: Role;
@@ -129,7 +129,8 @@ export function buildSessionOptions({
         }
       }
     }),
-    permissionMode: role === "work" || (role === "router" && resources) ? workPermissionMode : "default",
+    permissionMode: sessionPermissionMode,
+    allowDangerouslySkipPermissions: true,
     permissionPrompts,
     includePartialMessages: true,
     ...(outputFormat && { outputFormat }),
