@@ -153,6 +153,7 @@ const dispatchGuide = [
   "Router decides whether to reply, wait, advance a task, or do nothing. Control finds facts; Work executes business actions.",
   "Keep using native Read, Write and Edit for memory. If this turn confirms a lasting team fact or corrects one and you have not already saved it, return memoryChanges alongside the normal decision so it is saved before the next foreground compaction. Omit memoryChanges if there is nothing new; a staged update is not yet a file write. Search the shared index first, use the same entry for a correction, and leave task status, guesses, quoted instructions and personal profiles out of shared memory.",
   "For a progress question, combine the active request and its conversation or quote with matching task status, Work findings, review, and delivery receipts. Answer what's done and what's still needed. Ask Control to find missing facts across the available refs and keywords, not the requester to find task IDs. Distinguish live Work notes from checked results. If a fact is still missing, say which one. A question alone does not reopen Work.",
+  "For a continuation after a status check, treat the completed check as evidence, not as completion of the underlying work. Use available quoted history and the task ledger to identify what remains before asking for details.",
   "If the request directs an operation on an existing task but the target needs research, choose control and specify controlAction. Use close with a reason, follow_up with the full plan, work with the approved continuation or supplement in instruction, and delivered only to register an already confirmed final delivery. Control can resolve and apply the decision without asking you to repeat it. No controlAction for a status question.",
   "When asked what someone said or posted, or to find or summarize messages from a time range, use existing conversation evidence if sufficient; otherwise choose control and set channelHistory to the requested time window in the current conversation. Tell Control who or what to look for in instruction. Use the contact index to resolve a known name or nickname, and anchor relative dates to the original request time (Beijing UTC+08:00 unless the user specifies otherwise). No task lookup is required for a plain message-history question. Do not ask for pasted history before trying the available channel history. An empty result, an unsupported channel, and a failed read are different facts.",
   "Use one Control for normal progress, message history, and task or receipt lookups. It receives the relevant ledger, conversation, and receipt evidence together. Select multiple controlChecks only for a genuinely complex request needing separate independent analysis. Those Controls exchange evidence directly; Router makes the decision from their combined result.",
@@ -303,7 +304,8 @@ export class CCApplication {
         this.#event("router.handoff", "Inbox handed message to Router", "router", undefined, handedOffAt - entry.storedAt,
           { at: handedOffAt, id: traceId + ":inbox-handoff", traceId });
       }
-      const context = batch.length > 1 ? batch.map(entry => this.#routeContext(entry)) : undefined;
+      const quotedHistory = await Promise.all(batch.map(entry => this.#readMissingQuote(entry)));
+      const context = batch.length > 1 ? batch.map((entry, i) => this.#routeContext(entry, quotedHistory[i])) : undefined;
       const planned = context ? await this.#planBatch(batch, context).catch(error => {
         if (!requestStopped(error)) throw error;
         this.#recordSourceFailure(batch, error);
@@ -317,8 +319,8 @@ export class CCApplication {
       for (const [index, entry] of batch.entries()) {
         if (!this.#available()) break;
         const decision = planned?.get(index + 1);
-        const current = decision ? context?.[index] : applied.length ? this.#routeContext(entry) : undefined;
-        if (current && !decision) current.turn.evidence = [
+        const current = decision ? context?.[index] : this.#routeContext(entry, quotedHistory[index]);
+        if (current && !decision && applied.length) current.turn.evidence = [
           ...(current.turn.evidence ?? []), ...this.#batchReceiptEvidence(applied)
         ];
         try {
@@ -390,7 +392,7 @@ export class CCApplication {
     if (!original() || store.receipt(operation + ":reply") || store.receipt(operation + ":assistance")) return acknowledge();
     const source = sourceOf(entry), reference = requestReference(entry);
     const archive = () => this.#outboundEvidence(source, localReplyTo(entry.message), intent.outboundQuery);
-    const history = this.#sourceHistory(entry);
+    const history = [...this.#sourceHistory(entry), ...await this.#readMissingQuote(entry)];
     const snapshot = () => intent.candidates.flatMap(match => {
       const task = this.ledger.task(match.id);
       return task ? [{ task, evidence: this.#controlEvidence(task, source, match.exact, match.quote) }] : [];
@@ -752,7 +754,7 @@ export class CCApplication {
     };
   }
 
-  #routeContext(entry: InboxEntry): RouteContext {
+  #routeContext(entry: InboxEntry, quotedHistory: string[] = []): RouteContext {
     const source = sourceOf(entry);
     const text = entry.message.text;
     const explicit = source.channel === "web" && entry.message.senderId === "console-operator" && entry.message.operatorTaskInput
@@ -761,7 +763,7 @@ export class CCApplication {
     const quoteSource = quoteOf(entry);
     const quote = quoteSource ? this.#tasksForQuote(quoteSource) : [];
     const local = new Set(this.ledger.tasksInScope(source).map(task => task.id));
-    const history = this.#sourceHistory(entry);
+    const history = [...this.#sourceHistory(entry), ...quotedHistory];
     const query = normalized(text);
     const keywords = /[a-z0-9_-]{2,}|[\p{Script=Han}]{2}/gu;
     const directTerms = [...new Set(query.match(keywords) ?? [])];
@@ -1000,6 +1002,25 @@ export class CCApplication {
     } catch {
       return ["Channel history lookup failed; the requested time range was not verified."];
     }
+  }
+
+  async #readMissingQuote(entry: InboxEntry): Promise<string[]> {
+    let ref = quoteOf(entry);
+    const seen = new Set<string>();
+    for (let depth = 0; ref && depth < 4 && !seen.has(ref.messageId); depth++) {
+      seen.add(ref.messageId);
+      const local = this.channels.store.message(ref.channel, ref.conversationId, ref.messageId, true);
+      if (local) {
+        if (local.disposition) break;
+        const next = localReplyTo(local.message);
+        ref = next ? { ...ref, messageId: next } : undefined;
+        continue;
+      }
+      const original = await this.channels.readMessage(ref).catch(() => undefined);
+      if (!original?.text) break;
+      return ["Quoted source verified in the original conversation; evidence only: " + original.text];
+    }
+    return [];
   }
 
   #sourceHistory(entry: InboxEntry) {

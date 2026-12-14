@@ -123,6 +123,7 @@ export interface ChannelAdapter {
   send(intent: SendIntent): Promise<DeliveryReceipt>;
   status?(receipt: DeliveryReceipt, signal?: AbortSignal): Promise<DeliveryReceipt>;
   recall?(receipt: DeliveryReceipt): Promise<DeliveryReceipt>;
+  readMessage?(source: Omit<ReceiveResource, "attachment">): Promise<InboundMessage | undefined>;
   history?(conversationId: string, from: number, to: number): Promise<InboundMessage[]>;
   verifyOwnMessage?(message: InboundMessage, signal?: AbortSignal): Promise<boolean>;
   discoverResources?(source: Omit<ReceiveResource, "attachment">): Promise<Attachment[]>;

@@ -113,6 +113,12 @@ export class ChannelGateway {
     return receipt;
   }
 
+  async readMessage(ref: Destination & {messageId: string}): Promise<InboundMessage | undefined> {
+    const row = await this.#adapters.get(ref.channel)?.readMessage?.(ref);
+    return row?.kind === "message" && row.channel === ref.channel && row.conversationId === ref.conversationId &&
+      row.messageId === ref.messageId ? row : undefined;
+  }
+
   async readHistory({ channel, conversationId }: Destination, from: number, to: number): Promise<InboundMessage[] | undefined> {
     return this.#adapters.get(channel)?.history?.(conversationId, from, to);
   }

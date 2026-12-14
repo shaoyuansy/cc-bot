@@ -28,13 +28,14 @@ const message = (messageId: string, text: string, replyTo?: string): InboundMess
   occurredAt: Date.now(), senderId: "operator", revision: "1", kind: "message"
 });
 
-async function fixture(t: import("node:test").TestContext, run: ApplicationOptions["run"]) {
+async function fixture(t: import("node:test").TestContext, run: ApplicationOptions["run"], readMessage?: ChannelAdapter["readMessage"]) {
   const path = await mkdtemp(join(tmpdir(), "cc-app-"));
   const store = new ChannelStore(join(path, "channels.sqlite"));
   const ledger = new TaskLedger(join(path, "tasks.sqlite"));
   const sent: SendIntent[] = [];
   const adapter: ChannelAdapter = {
     id: "fixture",
+    readMessage,
     async send(intent) {
       sent.push(intent);
       if (intent.text === "Verified result") return {
@@ -378,4 +379,35 @@ test("temporary review failure preserves Work and reaches Router without deliver
   assert.equal(await f.app.patrol(), undefined);
   assert.deepEqual(workRuns, [undefined]);
   assert.equal(reviewRuns, 1);
+});
+
+test("missing old Bot quote is read in its original room, used to find the continuation, and never enqueued", async t => {
+  const oldQuote = "Flow classification and metrology basis";
+  const reads: string[] = [];
+  let captured: { history?: string[]; evidence?: string[] } | undefined;
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "router") captured = turn;
+    return result("router", "", { action: "ignore" });
+  }, async ref => {
+    reads.push(ref.messageId);
+    const old = message(ref.messageId, oldQuote);
+    return ref.messageId === "other-room" ? { ...old, conversationId: "private-other-room" } : old;
+  });
+  f.ledger.createTask({ id: "old-flow", title: oldQuote + " follow-up check", source: {
+    channel: "web", conversationId: "primary", messageId: "previous-check"
+  } });
+  f.channels.receive(message("follow-old", "Continue the task", "old-original-not-in-inbox"));
+  await f.app.poll();
+  assert.deepEqual(reads, ["old-original-not-in-inbox"]);
+  assert.match(captured?.history?.join(" ") ?? "", /evidence only.*Flow classification and metrology basis/);
+  assert.match(captured?.evidence?.join(" ") ?? "", /old-flow/);
+  assert.equal(f.channels.store.message("fixture", "test-room", "old-original-not-in-inbox", true), undefined);
+
+  f.channels.receive(message("scope-check", "Continue the task", "other-room"));
+  await f.app.poll();
+  assert.doesNotMatch(captured?.history?.join(" ") ?? "", /Flow classification and metrology basis/);
+  f.channels.receive({ ...message("explicit-other-room", "Continue the task", "not-requested"), replyToConversationId: "other" });
+  await f.app.poll();
+  assert.deepEqual(reads, ["old-original-not-in-inbox", "other-room"]);
+  assert.equal(f.ledger.tasks().length, 1);
 });
