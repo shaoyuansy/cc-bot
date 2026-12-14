@@ -483,8 +483,8 @@ export class DingTalkChannel implements ChannelAdapter {
     return message && { ...message, origin: "history" };
   }
 
-  async discoverResources({ conversationId, messageId }: Omit<ReceiveResource, "attachment">): Promise<Attachment[]> {
-    return (await this.readMessage({ conversationId, messageId }))?.attachments ?? [];
+  async discoverResources(source: Omit<ReceiveResource, "attachment">): Promise<Attachment[]> {
+    return (await this.readMessage(source))?.attachments ?? [];
   }
 
   receiveResource({ conversationId, messageId, attachment }: ReceiveResource): Promise<Uint8Array> {
