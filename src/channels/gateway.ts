@@ -162,9 +162,9 @@ export class ChannelGateway {
       })));
   }
 
-  async prepareResources(source: Destination & { messageId: string }): Promise<ReceivedAttachment[]> {
+  async prepareResources(source: Destination & { messageId: string }, discover = (_message: InboundMessage) => true): Promise<ReceivedAttachment[]> {
     await Promise.all(this.#resourceEntries(source).map(async ({ sequence, message }) => {
-      if (message.origin !== "live" || message.attachments?.length) return;
+      if (message.origin !== "live" || message.attachments?.length || !discover(message)) return;
       const adapter = this.#adapters.get(message.channel);
       if (!adapter?.discoverResources) return;
       const attachments = await adapter.discoverResources(message).catch(() => []);
