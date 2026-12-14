@@ -5,6 +5,7 @@ import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import type { Role } from "../runtime.ts";
 import type { RolePrinciple } from "../turn.ts";
 import { openOperatorPrinciples } from "./operator-principles.ts";
+import type { MemoryUsage, MemoryUsageStore } from "./memory-usage.ts";
 
 export type RouterMemoryChange = { entry: string; text: string; replace?: string };
 
@@ -25,6 +26,7 @@ export interface Knowledge {
   operatorPrinciples: ReturnType<typeof openOperatorPrinciples>;
   readPrinciples(): Promise<readonly RolePrinciple[]>;
   readContactsIndex(): Promise<string>;
+  readMemoryUsage(): MemoryUsage | undefined;
   observeContactSenders(senders: readonly { channel: string; id: string; name: string }[]): Promise<void>;
   refreshIndexes(): Promise<void>;
   stageRouterMemory(changes: readonly RouterMemoryChange[]): Promise<void>;
@@ -45,7 +47,7 @@ export function contactFactsForTurn(index: string, message: string): string[] {
     const name = label.normalize("NFKC").trim().toLowerCase();
     if (name.length < 2 || !query.includes(name)) continue;
     if (/^[a-z0-9_. -]+$/.test(name)) {
-      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\const escapeLabel = ");
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, part => "\\" + part);
       if (!new RegExp("(^|[^a-z0-9_])" + escaped + "($|[^a-z0-9_])").test(query)) continue;
     }
     const record = matches.get(name) ?? { label, observedChannels: new Set<string>(), entries: 0 };
@@ -156,7 +158,7 @@ async function readPrinciples(path: string): Promise<RolePrinciple[]> {
   return principles;
 }
 
-export async function openKnowledge(dataDir: string): Promise<Knowledge> {
+export async function openKnowledge(dataDir: string, usage?: MemoryUsageStore): Promise<Knowledge> {
   const root = resolve(dataDir, "knowledge");
   const memoryDir = join(root, "memory");
   const memoryEntriesDir = join(memoryDir, "entries");
@@ -275,6 +277,7 @@ export async function openKnowledge(dataDir: string): Promise<Knowledge> {
   return {
     memoryDir, memoryEntriesDir, memoryIndexPath, contactsDir, contactsEntriesDir, contactsIndexPath,
     skillsDir, refreshIndexes, stageRouterMemory, readContactsIndex, observeContactSenders, readPrinciples: () => readPrinciples(principlesPath),
+    readMemoryUsage: () => usage?.snapshot(),
     operatorPrinciples: openOperatorPrinciples(dataDir),
     session(role) {
       const router = role === "router";
@@ -284,6 +287,10 @@ export async function openKnowledge(dataDir: string): Promise<Knowledge> {
         guidance: [memoryReadGuidance, ...(router || role === "work" ? [memoryWriteGuidance] : []),
           ...(router ? [contactGuidance] : [])].join("\n"),
         hooks: {
+          ...(usage && { PostToolUse: [{ matcher: "^(Read|Grep)$", hooks: [async event => {
+            if (event.hook_event_name === "PostToolUse") await usage.observe(memoryDir, event);
+            return {};
+          }] }] }),
           ...(router && {
             PreCompact: [{ hooks: [async () => {
               if (await writeStagedMemory()) await refreshMemory().catch(() => console.error("Knowledge index refresh failed"));

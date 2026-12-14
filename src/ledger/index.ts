@@ -705,6 +705,7 @@ export class TaskLedger {
           (task.requirementSources ??= []).push(event.source);
         }
         if (event.resultDelivery) task.resultDelivery = event.resultDelivery;
+        if (event.requirement && event.updatedTitle) task.title = event.updatedTitle;
         return;
       case "link-session":
         task.sessions[event.role] = event.sessionId;
@@ -737,7 +738,8 @@ export class TaskLedger {
         this.#sameSession(task, "review", event.sessionId);
         task.review = { sessionId: event.sessionId, accepted: event.accepted, reason: event.reason,
           ...(event.accepted && event.artifact && { artifact: event.artifact }),
-          ...(event.accepted && event.finalApproved !== undefined && { finalApproved: event.finalApproved }), at };
+          ...(event.accepted && event.finalApproved !== undefined && { finalApproved: event.finalApproved }),
+          ...(event.accepted && event.finalApproved && event.requesterReply && { requesterReply: event.requesterReply }), at };
         if (task.interruption?.reason === "unreviewed-result") task.interruption = undefined;
         return;
       case "interrupted":

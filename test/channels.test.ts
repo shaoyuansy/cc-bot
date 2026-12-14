@@ -403,3 +403,27 @@ test("DingTalk preserves a bounded send diagnostic without copying provider erro
   assert.equal(status.reason, "dingtalk-send:provider_timeout");
   assert.equal(JSON.stringify(status).includes("private provider diagnostic"), false);
 });
+
+
+test("historical DingTalk quote can confirm its unique own formatted echo without changing facts", () => {
+  const store = new ChannelStore(":memory:");
+  try {
+    const sentAt = Date.now() - 60_000;
+    const original = { id:"formatted-final", channel:"dingtalk", conversationId:"room", state:"unknown" as const, originalReplyTo:"request" };
+    const expected = "已更新 " + String.fromCharCode(96) + "联系人资料" + String.fromCharCode(96) + "：\n• 称呼：示例";
+    const display = "已更新 **联系人资料** ： • 称呼： 示例";
+    assert.ok(store.reserve(original));
+    const echo=(id:string,text:string,extra={})=>({...msg(id,"room"),channel:"dingtalk",replyTo:"request",text,...extra});
+    store.receive(echo("human",display,{fromChannelAccount:true}),sentAt+400);
+    store.receive(echo("wrong-quote",display,{own:true,replyTo:"other"}),sentAt+500);
+    store.receive(echo("changed-fact",display.replace("示例","另一个人"),{own:true}),sentAt+550);
+    store.receive(echo("old-echo",display,{own:true}),sentAt-10);
+    assert.equal(store.confirmObservedReply(original.id,expected,sentAt),undefined);
+    store.receive(echo("own-echo",display,{own:true}),sentAt+600);
+    assert.equal(store.confirmObservedReply(original.id,expected,sentAt)?.messageId,"own-echo");
+    assert.equal(store.receipt(original.id)?.sentText,expected);
+    assert.ok(store.reserve({...original,id:"second"}));
+    store.receive(echo("duplicate-echo",display,{own:true}),sentAt+700);
+    assert.equal(store.confirmObservedReply("second",expected,sentAt),undefined);
+  } finally { store.close(); }
+});

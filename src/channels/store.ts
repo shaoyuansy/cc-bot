@@ -3,6 +3,16 @@ import type { AttachmentReceipt, ControlLookup, ControlLookupResult, DeliveryRec
 
 type Row = { sequence: number; body: string; received_at: number; stored_at: number; handed_off_at: number | null; acknowledged?: number };
 export const echoReceiptWindowMs = 15_000;
+
+function matchesDingTalkReply(expected: string, observed: string): boolean {
+  if (observed.trim() === expected.trim()) return true;
+  // DingTalk can return flattened whitespace and bold in place of inline code in its own quoted echo.
+  // Apply only to provider-verified own messages that pass the same-room, exact-quote and time checks.
+  if (!/\x60[^\x60\r\n]+\x60/u.test(expected) || !/\*\*[^*\r\n]+\*\*/u.test(observed)) return false;
+  const content = (value: string) => value.replace(/[\x60*\s]/gu, "");
+  const text = content(expected);
+  return !!text && content(observed) === text;
+}
 const refused = -1;
 const failed = -2;
 
@@ -431,15 +441,17 @@ export class ChannelStore {
     const prior = this.receipt(id);
     if (!prior || prior.channel !== "dingtalk" || prior.state !== "unknown" || prior.messageId || prior.providerId ||
         !prior.originalReplyTo || !text.trim() || !Number.isSafeInteger(sentAt)) return;
-    const candidates = this.#db.prepare(`SELECT inbox.message_id FROM channel_inbox AS inbox
+    const candidates = this.#db.prepare(`SELECT inbox.message_id, json_extract(inbox.body, '$.text') text FROM channel_inbox AS inbox
       WHERE channel = ? AND conversation_id = ? AND kind = 'message' AND NOT (${superseded("inbox")})
         AND received_at >= ? AND received_at <= ? AND json_extract(body, '$.own') = 1
         AND json_extract(body, '$.replyTo') = ?
         AND coalesce(json_extract(body, '$.replyToConversationId'), conversation_id) = conversation_id
-        AND trim(json_extract(body, '$.text')) = ? LIMIT 2`).all(
-      prior.channel, prior.conversationId, sentAt, sentAt + echoReceiptWindowMs, prior.originalReplyTo, text.trim()
-    ) as { message_id: string }[];
-    const messageId = candidates.length === 1 ? candidates[0]?.message_id : undefined;
+        LIMIT 201`).all(
+      prior.channel, prior.conversationId, sentAt, sentAt + echoReceiptWindowMs, prior.originalReplyTo
+    ) as { message_id: string; text: string | null }[];
+    if (candidates.length > 200) return;
+    const matching = candidates.filter(candidate => candidate.text && matchesDingTalkReply(text, candidate.text));
+    const messageId = matching.length === 1 ? matching[0]?.message_id : undefined;
     if (!messageId || this.#ownMessage({ channel: prior.channel, conversationId: prior.conversationId, messageId })) return;
     const { echoCheckUntil: _expires, ...retained } = prior;
     const confirmed: DeliveryReceipt = { ...retained, state: "sent", messageId, sentText: text };

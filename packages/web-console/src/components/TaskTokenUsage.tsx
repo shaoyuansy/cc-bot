@@ -12,9 +12,9 @@ export const TaskTokenUsage = memo(function TaskTokenUsage({usage,error,stale,on
   const segments=complete && data.total! > 0 ? metrics.map(([key])=>{const share=data[key]!/data.total!*100;const segment={key,...tokenArc(share,offset)};offset+=share;return segment;}).filter(segment=>segment.share>0) : [];
   const description=metrics.map(([key,label])=>`${label} ${format(data?.[key])} Tokens`).join('，');
   return <section className="detail-section task-token-card" aria-label="消耗 Tokens">
-    <h3>消耗 Tokens</h3>
+    <h3 title="仅统计本任务执行会话中已记录的实际用量">消耗 Tokens</h3>
     <div className="task-token-overview">
-      <svg className="task-token-ring" viewBox="0 0 100 100" role="img" aria-label={`${description}；总量 ${format(data?.total)} Tokens，仅已提交原生记录${segments.some(segment=>segment.tiny) ? '；外缘短线仅定位极小非零份额，不表示比例' : ''}`}>
+      <svg className="task-token-ring" viewBox="0 0 100 100" role="img" aria-label={`${description}；总量 ${format(data?.total)} Tokens，仅统计本任务执行会话中已记录的实际用量${segments.some(segment=>segment.tiny) ? '；外缘短线仅定位极小非零份额，不表示比例' : ''}`}>
         <circle className="token-ring-track" cx="50" cy="50" r="41" />
         <g transform="rotate(-90 50 50)">{segments.map(segment=><g key={segment.key}>
           {segment.full ? <circle className={`token-ring-segment token-${segment.key}`} data-share={segment.share} cx="50" cy="50" r="41" /> : <path className={`token-ring-segment token-${segment.key}`} data-share={segment.share} d={segment.d} strokeWidth={segment.width} strokeLinecap="round" />}
