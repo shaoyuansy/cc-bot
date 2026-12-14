@@ -121,6 +121,8 @@ export async function startService(options: ServiceOptions) {
         patrolWake = setImmediate(() => {
           patrolWake = undefined;
           if (stop.signal.aborted) return;
+          try { app.auditUntrackedTasks(); }
+          catch { if (!stop.signal.aborted) console.error("Untracked task ledger audit failed"); }
           try { app.dispatchPatrol(); }
           catch { if (!stop.signal.aborted) console.error("Ledger patrol dispatch failed"); }
         });

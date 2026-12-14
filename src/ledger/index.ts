@@ -14,6 +14,16 @@ export const unavailableDeliveryChannelEventId = (workEventId: string) => workEv
 
 type BodyRow = { body: string };
 type TaskDue = Exclude<DueNotice, {kind: "schedule"}>;
+const untrackedGraceMs = 60_000;
+const untrackedPageSize = 80;
+const untrackedCandidateFilter = `
+  json_extract(body, '$.followUp') IS NULL AND json_extract(body, '$.interruption') IS NULL
+  AND (json_extract(body, '$.phase') IN ('queued','running') OR
+      (json_extract(body, '$.phase')='completed' AND json_extract(body, '$.work.eventId') IS NOT NULL
+       AND json_extract(body, '$.review') IS NULL))
+`;
+export const untrackedQueuedDetail = "Ledger audit: the queued task has no active dispatch, pending source, or schedule.";
+export const untrackedRunningDetail = "Ledger audit: the task was running without a live owner. Verify the prior operation's result; do not replay an unconfirmed operation.";
 export type EstimateDue = { id: string; taskId: string; expectedAt: string; promiseReceiptId: string };
 const bodyOf = <T>(row: BodyRow | undefined): T | undefined =>
   row ? JSON.parse(row.body) as T : undefined;
@@ -35,6 +45,7 @@ const assistanceDeadline = (at: unknown) => typeof at === "string" &&
 
 export class TaskLedger {
   readonly #db: DatabaseSync;
+  #untrackedCursor = "";
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
@@ -43,6 +54,7 @@ export class TaskLedger {
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 1000;
       CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS untracked_task_candidates ON tasks(id) WHERE ${untrackedCandidateFilter};
       CREATE TABLE IF NOT EXISTS task_events (
         seq INTEGER PRIMARY KEY,
         id TEXT NOT NULL UNIQUE,
@@ -137,6 +149,44 @@ export class TaskLedger {
     const laterRequest = this.#db.prepare(`SELECT 1 FROM receipts WHERE rowid > (SELECT rowid FROM receipts WHERE id=?)
       AND json_extract(body,'$.taskId')=? AND json_extract(body,'$.assistance') IS NOT NULL LIMIT 1`).get(receipt.id, receipt.taskId);
     return !laterDecision && !laterRequest;
+  }
+
+  auditUntrackedTasks(isOwned: (task: Task) => boolean, at?: string): number {
+    const now = timestamp(at);
+    const before = new Date(Date.parse(now) - untrackedGraceMs).toISOString();
+    return this.#transaction(() => {
+      const candidates = this.#db.prepare(`
+        SELECT t.id, t.body FROM tasks t INDEXED BY untracked_task_candidates
+        WHERE t.id > ? AND json_extract(t.body, '$.updatedAt') <= ? AND (${untrackedCandidateFilter})
+          AND NOT EXISTS (
+            SELECT 1 FROM schedules s
+            WHERE json_extract(s.body, '$.enabled')=1 AND json_extract(s.body, '$.taskId')=t.id
+              AND NOT EXISTS (SELECT 1 FROM due_acknowledgements a
+                  WHERE a.id='schedule:' || json_extract(s.body, '$.revision'))
+          )
+        ORDER BY t.id LIMIT ?
+      `).all(this.#untrackedCursor, before, untrackedPageSize) as Array<BodyRow & {id:string}>;
+      let detected = 0;
+      const priorOutcome = this.#db.prepare(`
+        SELECT 1 FROM receipts
+        WHERE json_extract(body,'$.taskId')=? AND json_extract(body,'$.workEventId')=?
+          AND json_extract(body,'$.final')=1 AND json_extract(body,'$.outcome') IN ('unknown','sent')
+        LIMIT 1
+      `);
+      for (const row of candidates) {
+        const task = bodyOf<Task>(row)!;
+        if (isOwned(task) || task.work && priorOutcome.get(task.id, task.work.eventId)) continue;
+        const next = task.phase === "queued"
+          ? {reason:"disconnected" as const, detail:untrackedQueuedDetail}
+          : task.phase === "running"
+            ? {reason:"unknown-effect" as const, detail:untrackedRunningDetail}
+            : {reason:"unreviewed-result" as const, detail:"Ledger audit: a saved result has no independent Review verdict. Review that result without rerunning the original work."};
+        this.#record(task, {kind:"interrupted", ...next, at:now});
+        detected++;
+      }
+      this.#untrackedCursor = candidates.length < untrackedPageSize ? "" : candidates.at(-1)!.id;
+      return detected;
+    });
   }
 
   auditAssistance(at?: string): number {
@@ -336,6 +386,17 @@ export class TaskLedger {
       this.#record(task, event);
       this.#acknowledgeDue(notice.id, timestamp());
       return true;
+    });
+  }
+
+  recordDueReview(notice: Extract<TaskDue, {kind:"interruption"}>, review: Extract<TaskEvent, {kind:"review"}>): Task | undefined {
+    return this.#transaction(() => {
+      const current = this.currentDueTask(notice);
+      if (current?.interruption?.reason !== "unreviewed-result" || current.phase !== "completed" ||
+          !current.work || current.work.eventId !== review.workEventId || current.review || current.followUp) return;
+      const judged = this.#record(current, review);
+      this.#acknowledgeDue(notice.id, timestamp());
+      return judged;
     });
   }
 
@@ -677,6 +738,7 @@ export class TaskLedger {
         task.review = { sessionId: event.sessionId, accepted: event.accepted, reason: event.reason,
           ...(event.accepted && event.artifact && { artifact: event.artifact }),
           ...(event.accepted && event.finalApproved !== undefined && { finalApproved: event.finalApproved }), at };
+        if (task.interruption?.reason === "unreviewed-result") task.interruption = undefined;
         return;
       case "interrupted":
         if (isTerminal(task)) throw new Error("Cannot interrupt a closed task");
@@ -735,7 +797,8 @@ export class TaskLedger {
           this.#requireTask(plan.taskId);
         }
         if (!isDeepStrictEqual(plan, task.followUp?.plan)) task.followUp = { eventId: event.id, plan };
-        if (task.interruption?.reason === "review-decision-missing") task.interruption = undefined;
+        if (task.interruption?.reason === "review-decision-missing" || task.interruption?.reason === "unreviewed-result")
+          task.interruption = undefined;
         return;
       }
     }

@@ -4,7 +4,7 @@ import { mkdir, lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ControlCheck, ControlLookup, ControlLookupResult, ControlTaskOperation, InboxEntry, DeliveryReceipt, MessageCorrection, ChannelGateway, ReceivedAttachment, InboundMessage } from "./channels/index.ts";
 import { localReplyTo } from "./channels/values.ts";
-import { unavailableDeliveryChannelEventId } from "./ledger/index.ts";
+import { unavailableDeliveryChannelEventId, untrackedQueuedDetail, untrackedRunningDetail } from "./ledger/index.ts";
 import type { DueNotice, EstimateDue, FollowUp, Receipt, RecordedReceipt, SourceRef, Task, TaskLedger, WorkArtifact } from "./ledger/index.ts";
 import { deliveryFulfillsRequest, type ResultDelivery, type WorkProgressRequest } from "./ledger/types.ts";
 import { RoleRunError, roleInterruption, openRoleRunner, runRole } from "./role-runner.ts";
@@ -42,7 +42,7 @@ type Assistance = {
 
 type Decision = {
   progressText?: string;
-  action: "reply" | "task_progress" | "work" | "control" | "close" | "follow_up" | "assist" | "correct" | "ignore";
+  action: "reply" | "task_progress" | "work" | "control" | "close" | "follow_up" | "assist" | "correct" | "ignore" | "review";
   text?: string;
   taskId?: string;
   closeTaskIds?: string[];
@@ -685,7 +685,14 @@ export class CCApplication {
     }
   }
 
-  async #askTaskLead(task: Task, turn: Turn, traceId: string): Promise<Decision | undefined> {
+  auditUntrackedTasks(at?: string): number {
+    return this.ledger.auditUntrackedTasks(task => this.#patrolTaskActive(task.id) || task.sources.some(source => {
+      const row = this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
+      return !!row && this.channels.store.currentControlSource(row.sequence);
+    }), at);
+  }
+
+  async #askTaskLead(task: Task, turn: Turn, traceId: string, savedResultNeedsReview = false): Promise<Decision | undefined> {
     let decision: Decision | undefined;
     let failure: unknown;
     await this.#trackWork(task.id, async () => {
@@ -696,10 +703,13 @@ export class CCApplication {
         const result = await this.#role("work", { ...turn, task: task.id }, {
           taskId: task.id, traceId, resume: current.sessions.work, readOnlyProgress: true,
           schema: { ...reviewDispositionSchema, properties: { ...reviewDispositionSchema.properties,
-            action: { enum: ["work", "control", "close", "follow_up", "assist"] } } },
+            action: { enum: savedResultNeedsReview ? ["review", "control", "close", "follow_up", "assist"]
+              : ["work", "control", "close", "follow_up", "assist"] } } },
           guidance: "You own this ledger breakpoint. Choose a concrete next execution step, a named assistance request, a real future dependency with owner and time, or closure with a truthful reason. Ask Control only for a missing fact needed to decide. A status reply or saying checked does not resolve a breakpoint. The Host applies the chosen action; do not perform side effects in this decision turn."
         });
-        decision = singleRouterDecision(result.output);
+        const output = result.output;
+        decision = savedResultNeedsReview && output && typeof output === "object" && "action" in output && output.action === "review"
+          ? {action:"review"} : singleRouterDecision(output);
       } catch (error) { failure = error; }
     }, true);
     if (failure) throw failure;
@@ -813,14 +823,26 @@ export class CCApplication {
     const assistanceGap = notice.kind === "interruption" && (notice.reason === "assistance-unconfirmed" || notice.reason === "assistance-failed")
       ? task?.interruption : undefined;
     const assistanceReceipt = assistanceGap ? this.ledger.receipt(assistanceGap.eventId.replace(/^assistance-(?:audit|failure):/, "")) : undefined;
+    const savedResultNeedsReview = notice.kind === "interruption" && notice.reason === "unreviewed-result";
+    const untrackedEffect = notice.kind === "interruption" && notice.reason === "unknown-effect"
+      && task?.interruption?.detail === untrackedRunningDetail;
+    const originalQueueSource = notice.kind === "interruption" && task?.interruption?.detail === untrackedQueuedDetail && task.source;
+    const originalQueueRequest = originalQueueSource && this.channels.store.message(
+      originalQueueSource.channel, originalQueueSource.conversationId, originalQueueSource.messageId, true);
     const turn: Turn = {
-      objective: assistanceGap
+      objective: savedResultNeedsReview
+        ? "There is an existing Work result with no independent Review verdict. Choose review to give that exact result to Review. Do not rerun Work, repeat prior effects, or deliver it on your own. If evidence is missing, ask Control, record a real dependency, or close with a truthful reason."
+        : assistanceGap
         ? "The minute ledger audit found an assistance breakpoint. Verify both a successful channel receipt addressed to the named person and an actual deadline. Pending or unknown is not sent; do not resend an unconfirmed request, say the person was notified, or start a person wait without both facts. Read the existing receipt with Control if needed. Resolve the breakpoint: if confirmed and a deadline exists, use the recorded state; if it cannot be delivered or the deadline cannot be established, return close with blockedReport to notify the original requester and settle. A reply saying checked, ignore, or setting another timer does not resolve the breakpoint."
+        : untrackedEffect
+        ? "The prior Work may already have had an effect. Verify its read-only evidence before deciding anything further; ask Control if needed. Do not start Work on this audit notice. Record a real dependency or a truthful closure when supported, otherwise leave the interruption visible. " + externalAssistanceGuide
         : notice.kind === "interruption" && notice.reason === "refused"
         ? "Keep this task and its verified results. Do not retry, resume, or delegate the refused step. Choose Work only for a specifically identified, independently authorized step unrelated to the refusal. If no independently authorized work remains, follow the external-assistance disposition: " + externalAssistanceGuide
         : "Act on this due item. If any step can be executed or checked now, delegate it to Work or Control now. Wait only for a concrete future event that can change the evidence or enable an action. A missing historical record, unchanged facts, or a later clock time alone does not justify another check. " + externalAssistanceGuide,
       message: JSON.stringify(notice),
       evidence: [...(task ? [describe(task), ...this.#recipientEvidence(task.sources)] : []),
+        ...(originalQueueRequest && !originalQueueRequest.disposition ?
+          ["Original request: " + JSON.stringify(originalQueueRequest.message.text.slice(0, 1600)), requestReference(originalQueueRequest)] : []),
         ...(assistanceGap?.detail ? ["Assistance audit finding: " + assistanceGap.detail] : []),
         ...(assistanceReceipt ? ["Recorded assistance receipt: " + JSON.stringify(this.#receiptEvidence(assistanceReceipt))] : []),
         ...(task?.work ? ["Latest Work findings: " + task.work.result] : []),
@@ -828,7 +850,7 @@ export class CCApplication {
         ...(prerequisite ? ["Prerequisite: " + describe(prerequisite)] : [])]
     };
     const owner = this.#leadForPatrol(notice, task);
-    const ask = (input: Turn) => owner ? this.#askTaskLead(owner, input, notice.id)
+    const ask = (input: Turn) => owner ? this.#askTaskLead(owner, input, notice.id, savedResultNeedsReview)
       : this.#askRouter<Decision>(input, undefined, { taskId: task?.id, traceId: notice.id });
     let decision: Decision | undefined;
     let dueControlFacts: string | undefined;
@@ -883,6 +905,22 @@ export class CCApplication {
       return notice;
     }
     if (decision.action === "control") return;
+    if (savedResultNeedsReview && notice.kind === "interruption") {
+      if (decision.action === "review") {
+        const pending = this.ledger.currentDueTask(notice);
+        if (pending?.work && !pending.review && !pending.followUp && !this.#inFlight.has(pending.id)) {
+          await this.#trackWork(pending.id, async () => {
+            const current = this.ledger.currentDueTask(notice);
+            if (current?.work?.eventId === pending.work!.eventId && !current.review && !current.followUp) {
+              await this.#finishWork(current, notice.id, notice);
+            }
+          });
+        }
+        return notice;
+      }
+      if (decision.action === "work") return notice; // The recorded result must first be reviewed, not replayed.
+    }
+    if (untrackedEffect && decision.action === "work") return notice;
     if (decision.action === "work") {
       if (notice.kind === "schedule") {
         const target = task ?? { id: id(["schedule", notice.id]), title: decision.title ?? "Scheduled task" };
@@ -1995,7 +2033,7 @@ export class CCApplication {
     });
   }
 
-  async #finishWork(task: Task, traceId?: string) {
+  async #finishWork(task: Task, traceId?: string, dueReview?: Extract<DueNotice, {kind:"interruption"}>) {
     const work = task.work!;
     traceId ??= this.#recordedEvent("work:" + work.eventId)?.traceId;
     const current = this.ledger.task(task.id) ?? task;
@@ -2054,10 +2092,14 @@ export class CCApplication {
         }, { taskId: task.id, traceId, schema: reviewSchema, guidance: reviewGuide, resume, receivedSessionEventId,
           handoff: interruptedCandidate ? undefined : { taskId: task.id, sessionId: work.sessionId, from: "work" } });
         const verdict = review.output as { accepted: boolean; reason: string; artifact?: WorkArtifact; finalApproved?: boolean };
+        if (dueReview && !this.ledger.currentDueTask(dueReview)) return;
         this.ledger.record(task.id, {kind:"link-session",role:"review",sessionId:review.sessionId});
-        judged = this.ledger.record(task.id, { kind: "review", sessionId: review.sessionId, accepted: verdict.accepted,
+        const reviewed = { kind: "review" as const, sessionId: review.sessionId, accepted: verdict.accepted,
           reason: verdict.reason, artifact: verdict.accepted ? verdict.artifact : undefined, workEventId: work.eventId,
-          finalApproved: verdict.accepted ? verdict.finalApproved : undefined });
+          finalApproved: verdict.accepted ? verdict.finalApproved : undefined };
+        const settled = dueReview ? this.ledger.recordDueReview(dueReview, reviewed) : this.ledger.record(task.id, reviewed);
+        if (!settled) return;
+        judged = settled;
       } catch (error) {
         if (error instanceof RoleRunError && error.availability) {
           this.#deferredReviews.set(task.id, work.eventId);
