@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { ControlCheck, ControlLookup, ControlLookupResult, ControlTaskOperation, InboxEntry, DeliveryReceipt, MessageCorrection, ChannelGateway } from "./channels/index.ts";
+import type { ControlCheck, ControlLookup, ControlLookupResult, ControlTaskOperation, InboxEntry, DeliveryReceipt, MessageCorrection, ChannelGateway, ReceivedAttachment } from "./channels/index.ts";
 import { localReplyTo } from "./channels/values.ts";
 import { unavailableDeliveryChannelEventId } from "./ledger/index.ts";
 import type { DueNotice, FollowUp, Receipt, RecordedReceipt, SourceRef, Task, TaskLedger, WorkArtifact } from "./ledger/index.ts";
@@ -208,6 +208,7 @@ const dispatchGuide = [
   "Use follow_up for a time, prerequisite, or already-confirmed assistance receipt, with the actual next step, assignee, and check time. When a timed prerequisite check finds no change, keep the dependency and set the next check time."
 ].join("\n");
 const workArtifactGuide = 'If completing a file for delivery, append one plain final line <work-artifact>{"name":"relative/path","kind":"file"}</work-artifact> to your result, using the exact path relative to this task workspace and kind "image" for an image. Omit the line for a text-only result or scratch files.';
+const imagePlaceholder = /\[(?:图片消息|图片|image)\]/iu;
 const scopedSamples = "When the request explicitly supplies sample data for a bounded test, use those inputs as the test evidence. For real work, verify against the sources the task requires.";
 const workGuide = "Prepare the requested result for Router. Router handles the final reply to the requester and verifies its receipt after review. When a shared convention affects your execution or verification, cite the relevant memory entry and report the environment or resource actually used with the evidence that confirms it. "
   + scopedSamples + " " + approvalEvidenceGuide + " " + workArtifactGuide;
@@ -1330,10 +1331,9 @@ export class CCApplication {
 
   async #routerImages(entry: InboxEntry): Promise<string[]> {
     const source = sourceOf(entry);
-    const imageMarker = /\[(?:图片消息|图片|image)\]/iu;
-    const images = (await this.channels.prepareResources(source, message => imageMarker.test(message.text)))
+    const images = (await this.channels.prepareResources(source, message => imagePlaceholder.test(message.text)))
       .filter(resource => resource.attachment.kind === "image");
-    if (!images.length) return imageMarker.test(entry.message.text) ? ["The channel indicated an image but did not return a readable attachment."] : [];
+    if (!images.length) return imagePlaceholder.test(entry.message.text) ? ["The channel indicated an image but did not return a readable attachment."] : [];
     return Promise.all(images.map(async ({ source: image }) => {
       const directory = join(this.#options.workspace, "router-inputs", id([image.channel, image.conversationId, image.messageId]).slice(0, 24));
       const receipt = await this.channels.materializeResource(image, directory);
@@ -1345,11 +1345,45 @@ export class CCApplication {
   }
 
   async #materialize(entry: InboxEntry, taskId: string): Promise<string[]> {
-    const directory = join(this.#taskWorkspace(taskId), "inputs");
     const refs = this.#referenceCandidates(entry).filter(item => item.message.attachments?.length).slice(-2);
     const resources = (await Promise.all([entry, ...refs].map(item =>
       this.channels.prepareResources(sourceOf(item))))).flat();
-    return Promise.all(resources.map(async ref => {
+    return this.#workResourceLabels(taskId, resources);
+  }
+
+  async #linkedWorkImages(task: Task, currentRequests: readonly InboxEntry[] = []): Promise<string[]> {
+    const root = task.source;
+    if (!root || currentRequests.some(entry => !inConversation(root, sourceOf(entry)))) return [];
+    const seen = new Set<string>();
+    const images = new Map<string, InboxEntry>();
+    const canHaveImage = (entry: InboxEntry) =>
+      !entry.disposition && (imagePlaceholder.test(entry.message.text) || entry.message.attachments?.some(attachment => attachment.kind === "image"));
+    const include = (entry: InboxEntry) => {
+      if (canHaveImage(entry) && inConversation(root, sourceOf(entry))) images.set(entry.message.messageId, entry);
+    };
+    for (const source of [root, ...task.requirementSources ?? [], ...currentRequests.map(sourceOf)]) {
+      if (!inConversation(root, source)) continue;
+      let messageId: string | undefined = source.messageId;
+      // Re-trace only the recorded same-room chain; each adjacent candidate is
+      // anchored to the sender and time of its own historical request, not this turn.
+      for (let depth = 0; messageId && depth < 8 && !seen.has(messageId); depth++) {
+        seen.add(messageId);
+        const entry = this.channels.store.message(root.channel, root.conversationId, messageId, true);
+        if (!entry || entry.disposition) break;
+        include(entry);
+        if (!entry.message.own) for (const reference of this.#referenceCandidates(entry).filter(canHaveImage).slice(-2)) include(reference);
+        messageId = localReplyTo(entry.message);
+      }
+    }
+    const resources = (await Promise.all([...images.values()].map(entry =>
+      this.channels.prepareResources(sourceOf(entry), message => imagePlaceholder.test(message.text), false)))).flat();
+    return this.#workResourceLabels(task.id, resources.filter(ref => ref.attachment.kind === "image"));
+  }
+
+  #workResourceLabels(taskId: string, resources: readonly ReceivedAttachment[]): Promise<string[]> {
+    const directory = join(this.#taskWorkspace(taskId), "inputs");
+    const unique = new Map(resources.map(ref => [JSON.stringify(ref.source), ref]));
+    return Promise.all([...unique.values()].map(async ref => {
       const receipt = await this.channels.materializeResource(ref.source, directory);
       if (receipt?.state === "downloaded") return "Use native Read on " + receipt.path;
       const status = receipt?.state === "store-failed" ? "Storage failed" : "Download unavailable";
@@ -1393,6 +1427,11 @@ export class CCApplication {
   async #supplementWork(taskId: string, turn: Turn, traceId?: string, sender?: PeerHandoff, request?: InboxEntry): Promise<boolean> {
     const work = this.#liveWork.get(taskId);
     if (!work) return false;
+    const task = this.ledger.task(taskId);
+    if (task) {
+      const images = await this.#linkedWorkImages(task, request ? [request] : []);
+      if (images.length) turn = { ...turn, attachments: [...new Set([...turn.attachments ?? [], ...images])] };
+    }
     const reference = "work-supplement:" + randomUUID();
     const reservation = work.runner.reserveSupplement(reference, request && (() => work.onSupplement?.(request)));
     if (!reservation) return false;
@@ -1492,11 +1531,13 @@ export class CCApplication {
           return active?.sequence === sequence && !active.disposition;
         });
         inputs.forEach(noteProgressRequest);
+        const linkedImages = await this.#linkedWorkImages(current, inputs);
+        const workAttachments = linkedImages.length ? [...new Set([...attachments ?? [], ...linkedImages])] : attachments;
         const message = inputs.length > 1
           ? JSON.stringify(inputs.map(({ message }, i) => ({ position: i + 1, text: message.text })))
           : inputs[0]?.message.text ?? task.title;
         workResult = await this.#role("work", {
-          objective: instruction, message, task: task.id, attachments, citations: inputs.map(requestReference),
+          objective: instruction, message, task: task.id, attachments: workAttachments, citations: inputs.map(requestReference),
           history: [...new Set(inputs.flatMap(entry => this.#sourceHistory(entry)))],
           evidence: [
             ...(current.work || current.interruption ? [describe(current)] : []),
