@@ -92,7 +92,8 @@ test("only the three real follow-ups wake Router, one oldest unacknowledged noti
     purpose: "assistance", outcome: "failed", at: at(1) });
   assert.throws(() => db.record("person", { kind: "follow-up", plan: person }), /No confirmed/);
   db.recordReceipt({ id: "ask", taskId: "person", source, recipientId: "recipient",
-    purpose: "assistance", outcome: "sent", messageId: "ask-message", at: at(2) });
+    purpose: "assistance", outcome: "sent", messageId: "ask-message", at: at(2),
+    assistance: {channel:source.channel,conversationId:source.conversationId,nextStep:person.nextStep,checkAt:person.checkAt} });
   assert.throws(() => db.record("person", { kind: "follow-up", plan: { ...person, assignee: "someone else" } }), /different recipient/);
   db.record("person", { kind: "follow-up", id: "wait-person", plan: person, at: at(2) });
   const time = { kind: "time", nextStep: "verify event", assignee: "router", checkAt: at(5) } as const;
@@ -113,7 +114,7 @@ test("only the three real follow-ups wake Router, one oldest unacknowledged noti
   // An unrelated update to the predecessor does not re-notify the dependency.
   db.record("prerequisite", { kind: "add-source", source: { ...source, messageId: "extra" }, at: at(6) });
   const p = db.nextDue(at(7))!;
-  assert.equal(p.id, "follow-up:wait-person");
+  assert.equal(p.id, "follow-up:assistance:ask");
   db.acknowledgeDue(p);
   const timeNotice = db.nextDue(at(7))!;
   assert.equal(timeNotice.id, "follow-up:wait-time");
@@ -233,4 +234,40 @@ test("delivery requires approval; a current final failure becomes a Router inter
   assert.equal(db.task("approved")?.phase, "delivered");
   assert.equal(db.task("approved")?.interruption, undefined);
   assert.equal(db.nextDue(at(8)), undefined);
+});
+test("minute audit retains an unconfirmed assistance receipt and clears only after a valid confirmation", t => {
+  const db=new TaskLedger(":memory:");
+  t.after(()=>db.close());
+  db.createTask({id:"assistance",title:"Check assistance",source,at:at(0)});
+  const request={id:"pending-help",taskId:"assistance",source,purpose:"assistance",recipientId:"known-contact",
+    assistance:{channel:source.channel,conversationId:source.conversationId,nextStep:"Read response",checkAt:at(10),requestedAt:at(1)},at:at(1)} as const;
+  db.recordReceipt({...request,outcome:"unknown"});
+  assert.equal(db.auditAssistance(new Date(Date.parse(at(2))-1).toISOString()),0);
+  db.setModelAvailability("quota",at(2));
+  assert.equal(db.auditAssistance(at(2)),1);
+  assert.equal(db.receipt(request.id)?.outcome,"unknown");
+  assert.equal(db.task("assistance")?.followUp,undefined);
+  assert.equal(db.task("assistance")?.interruption?.reason,"assistance-unconfirmed");
+  assert.equal(db.nextDue(at(2)),undefined);
+  db.setModelAvailability("available",at(3));
+  assert.equal(db.nextDue(at(3))?.id,"interruption:assistance-audit:pending-help");
+  assert.equal(db.auditAssistance(at(3)),0);
+  db.recordReceipt({...request,outcome:"sent",messageId:"channel-help",at:at(4)});
+  assert.equal(db.task("assistance")?.interruption,undefined);
+  assert.equal(db.task("assistance")?.followUp?.plan.checkAt,at(10));
+  assert.equal(db.nextDue(at(4)),undefined);
+});
+
+test("a delivered assistance message without a valid deadline is still a ledger breakpoint", t => {
+  const db=new TaskLedger(":memory:");
+  t.after(()=>db.close());
+  db.createTask({id:"no-deadline",title:"Check assistance",source,at:at(0)});
+  db.recordReceipt({id:"missing-date",taskId:"no-deadline",source,purpose:"assistance",recipientId:"known-contact",
+    outcome:"sent",messageId:"channel-help",assistance:{channel:source.channel,conversationId:source.conversationId,nextStep:"Read response",checkAt:""},at:at(1)});
+  assert.throws(()=>db.record("no-deadline",{kind:"follow-up",plan:{kind:"person",assignee:"known-contact",receiptId:"missing-date",nextStep:"Wait",checkAt:at(10)}}),/recorded deadline/);
+  assert.equal(db.auditAssistance(at(2)),1);
+  assert.equal(db.task("no-deadline")?.followUp,undefined);
+  assert.match(db.task("no-deadline")?.interruption?.detail??"",/No valid assistance deadline/);
+  assert.doesNotMatch(db.task("no-deadline")?.interruption?.detail??"",/No confirmed delivery/);
+  assert.equal(db.auditAssistance(at(3)),0);
 });

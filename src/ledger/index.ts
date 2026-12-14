@@ -27,6 +27,10 @@ function followUpDetails(plan: FollowUp): FollowUp {
   return { ...plan, checkAt: timestamp(plan.checkAt) };
 }
 
+const assistanceBreakpointId = (receiptId: string) => "assistance-audit:" + receiptId;
+const assistanceDeadline = (at: unknown) => typeof at === "string" &&
+  /T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.test(at) && Number.isFinite(Date.parse(at));
+
 export class TaskLedger {
   readonly #db: DatabaseSync;
 
@@ -119,6 +123,67 @@ export class TaskLedger {
       WHERE json_extract(body, '$.assistance') IS NOT NULL AND json_extract(body, '$.outcome')='unknown'
     `).all() as BodyRow[];
     return rows.map(row => bodyOf<RecordedReceipt>(row)!);
+  }
+
+  #currentAssistanceIntent(receipt: RecordedReceipt): boolean {
+    const laterDecision = receipt.assistanceIntentSeq !== undefined
+      ? this.#db.prepare(`SELECT 1 FROM task_events WHERE task_id=? AND seq > ?
+          AND json_extract(body,'$.kind') IN ('follow-up','start','resume') LIMIT 1`).get(receipt.taskId, receipt.assistanceIntentSeq)
+      : this.#db.prepare(`SELECT 1 FROM task_events WHERE task_id=? AND json_extract(body,'$.at') > ?
+          AND json_extract(body,'$.kind') IN ('follow-up','start','resume') LIMIT 1`).get(receipt.taskId, receipt.at);
+    const laterRequest = this.#db.prepare(`SELECT 1 FROM receipts WHERE rowid > (SELECT rowid FROM receipts WHERE id=?)
+      AND json_extract(body,'$.taskId')=? AND json_extract(body,'$.assistance') IS NOT NULL LIMIT 1`).get(receipt.id, receipt.taskId);
+    return !laterDecision && !laterRequest;
+  }
+
+  auditAssistance(at?: string): number {
+    const now = timestamp(at);
+    return this.#transaction(() => {
+      let detected = 0;
+      const flag = (task: Task, receiptId: string, confirmed: boolean, hasDeadline: boolean, activeWait: boolean) => {
+        if (confirmed && hasDeadline) return;
+        const id = assistanceBreakpointId(receiptId);
+        if (activeWait) this.#record(task, { id: id + ":clear-wait", kind: "follow-up", plan: null, at: now });
+        if (task.interruption || this.event(id)) return;
+        const detail = [
+          ...(!confirmed ? ["No confirmed delivery to the named assistance recipient."] : []),
+          ...(!hasDeadline ? ["No valid assistance deadline is recorded."] : [])
+        ].join(" ");
+        this.#record(task, { id, kind: "interrupted", reason: "assistance-unconfirmed", detail, at: now });
+        detected++;
+      };
+      const missingReceipts = this.#db.prepare(`SELECT t.body FROM tasks t
+        WHERE json_extract(t.body,'$.phase') NOT IN ('closed','delivered')
+          AND json_extract(t.body,'$.followUp.plan.kind')='person'
+          AND NOT EXISTS (SELECT 1 FROM receipts r
+            WHERE r.id=json_extract(t.body,'$.followUp.plan.receiptId')
+              AND json_extract(r.body,'$.taskId')=t.id AND json_extract(r.body,'$.purpose')='assistance')`).all() as BodyRow[];
+      for (const row of missingReceipts) {
+        const task = bodyOf<Task>(row)!;
+        const plan = task.followUp?.plan;
+        if (plan?.kind === "person") flag(task, plan.receiptId, false, assistanceDeadline(plan.checkAt), true);
+      }
+      const rows = this.#db.prepare(`SELECT r.body FROM receipts r JOIN tasks t ON t.id=json_extract(r.body,'$.taskId')
+        WHERE json_extract(r.body,'$.purpose')='assistance'
+        AND json_extract(t.body,'$.phase') NOT IN ('closed','delivered')
+        ORDER BY r.rowid DESC`).all() as BodyRow[];
+      for (const row of rows) {
+        const receipt = bodyOf<RecordedReceipt>(row)!;
+        const task = this.task(receipt.taskId);
+        const waiting = task?.followUp?.plan;
+        const activeWait = waiting?.kind === "person" && waiting.receiptId === receipt.id;
+        if (!task || (!activeWait && !this.#currentAssistanceIntent(receipt))) continue;
+        const confirmed = receipt.outcome === "sent" && !!receipt.messageId?.trim() && !!receipt.recipientId?.trim()
+          && (!activeWait || waiting.assignee === receipt.recipientId);
+        const hasDeadline = assistanceDeadline(receipt.assistance?.checkAt)
+          && (!activeWait || assistanceDeadline(waiting.checkAt));
+        // Let the ordinary receipt reconciliation finish its first minute.
+        if (receipt.outcome === "unknown" && !activeWait &&
+            Date.parse(now) - Date.parse(receipt.assistance?.requestedAt ?? receipt.at) < 60000) continue;
+        flag(task, receipt.id, confirmed, hasDeadline, activeWait);
+      }
+      return detected;
+    });
   }
 
   tasksForMessage(source: SourceRef): Task[] {
@@ -262,7 +327,7 @@ export class TaskLedger {
     task.updatedAt = at;
     this.#db.prepare("UPDATE tasks SET body=? WHERE id=?").run(JSON.stringify(task), taskId);
     this.#append(operation);
-    if (interruption && (!assistance || (assistance.assistanceIntentSeq !== undefined &&
+    if (interruption && (!assistance || interruption.eventId === assistanceBreakpointId(assistance.id) || (assistance.assistanceIntentSeq !== undefined &&
       Number(this.#db.prepare("SELECT seq FROM task_events WHERE id=?").get(interruption.eventId)?.seq) <= assistance.assistanceIntentSeq))) {
       this.#acknowledgeDue("interruption:" + interruption.eventId, at);
     }
@@ -354,21 +419,15 @@ export class TaskLedger {
         this.#record(task, { id: "delivery-format-changed:" + next.id, at: next.at, kind: "interrupted", reason: "delivery-failed", detail });
       }
       if (next.purpose === "assistance" && next.assistance && next.recipientId && !isTerminal(task)) {
-        const laterDecision = next.assistanceIntentSeq !== undefined
-          ? this.#db.prepare(`SELECT 1 FROM task_events WHERE task_id=? AND seq > ?
-              AND json_extract(body,'$.kind') IN ('follow-up','start','resume') LIMIT 1`).get(next.taskId, next.assistanceIntentSeq)
-          : current && this.#db.prepare(`SELECT 1 FROM task_events WHERE task_id=? AND json_extract(body,'$.at') > ?
-              AND json_extract(body,'$.kind') IN ('follow-up','start','resume') LIMIT 1`).get(next.taskId, current.at);
-        const laterRequest = this.#db.prepare(`SELECT 1 FROM receipts WHERE rowid > (SELECT rowid FROM receipts WHERE id=?)
-          AND json_extract(body,'$.taskId')=? AND json_extract(body,'$.assistance') IS NOT NULL LIMIT 1`).get(next.id, next.taskId);
-        if (laterDecision || laterRequest) return next;
-        if (next.outcome === "sent") {
+        if (!this.#currentAssistanceIntent(next)) return next;
+        if (next.outcome === "sent" && assistanceDeadline(next.assistance.checkAt)) {
           const { nextStep, checkAt } = next.assistance;
           this.#record(task, { id: "assistance:" + next.id, at: next.at, kind: "follow-up",
             plan: { kind: "person", receiptId: next.id, assignee: next.recipientId, nextStep, checkAt } }, next);
         } else if (next.outcome === "failed") {
           this.#record(task, { id: "assistance-failure:" + next.id, at: next.at, kind: "interrupted",
-            reason: "assistance-failed", detail: "Assistance to " + next.recipientId + " was not sent." });
+            reason: "assistance-failed", detail: "Assistance to " + next.recipientId + " was not sent." +
+              (assistanceDeadline(next.assistance.checkAt) ? "" : " No valid assistance deadline is recorded.") });
         }
       }
       return next;
@@ -570,7 +629,9 @@ export class TaskLedger {
         if (plan.kind === "person") {
           const receipt = this.#sentReceipt(task, plan.receiptId, "assistance");
           if (receipt.recipientId !== plan.assignee) throw new Error("Assistance was sent to a different recipient");
-          if (task.interruption?.reason === "assistance-failed") task.interruption = undefined;
+          if (!assistanceDeadline(receipt.assistance?.checkAt)) throw new Error("Assistance requires a recorded deadline");
+          plan.checkAt = timestamp(receipt.assistance!.checkAt);
+          if (task.interruption?.reason === "assistance-failed" || task.interruption?.eventId === assistanceBreakpointId(plan.receiptId)) task.interruption = undefined;
         }
         if (plan.kind === "prerequisite") {
           if (plan.taskId === task.id) throw new Error("A task cannot depend on itself");
