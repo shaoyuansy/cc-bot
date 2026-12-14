@@ -913,3 +913,31 @@ test("a reviewed interim result cannot leave the original authorized conversatio
   assert.equal(f.sent.length, 0);
   assert.equal(f.ledger.task(taskId)?.followUp?.plan.nextStep, next.nextStep);
 });
+
+test("Router status shows foreground compaction, then model processing, then clears when the turn ends", async t => {
+  const observed = Promise.withResolvers<void>(), transition = Promise.withResolvers<void>(), processing = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const f = await fixture(t, async (options, _turn, observe) => {
+    assert.equal(options.role, "router");
+    const hook = options.hooks?.PreCompact?.[0]?.hooks[0];
+    assert.ok(hook);
+    await hook({hook_event_name:"PreCompact",trigger:"auto"} as Parameters<typeof hook>[0], undefined, {signal:new AbortController().signal});
+    observed.resolve();
+    await transition.promise;
+    observe?.({type:"system",subtype:"compact_boundary",session_id:"router",compact_metadata:{trigger:"auto",pre_tokens:249000}} as SDKMessage);
+    observe?.({type:"stream_event",session_id:"router",uuid:"model-fixture",event:{type:"message_start",message:{usage:{input_tokens:1}}}} as SDKMessage);
+    processing.resolve();
+    await finish.promise;
+    return result("router", "", {action:"ignore"});
+  });
+  f.channels.receive(message("status", "Status fixture"));
+  const poll = f.app.poll();
+  try {
+    await observed.promise;
+    assert.equal(f.app.liveExecution("router")?.phase,"compaction");
+    assert.ok(f.app.liveExecution("router")?.phaseStartedAt);
+    transition.resolve();
+    await processing.promise;
+    assert.equal(f.app.liveExecution("router")?.phase,"processing");
+  } finally { transition.resolve(); finish.resolve(); await poll; }
+  assert.equal(f.app.liveExecution("router"),undefined);
+});

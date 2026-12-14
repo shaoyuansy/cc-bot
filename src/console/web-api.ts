@@ -537,8 +537,9 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     }
     async function session(task?: Task) {
       const scope = task ? "work" : "router";
-      const active = task ? task.phase === "running" && !task.interruption
-        : app.snapshot().roles?.some(x => x.role === scope && x.status === "running") ?? false;
+      const phase = app.liveExecution(scope, task?.id);
+      const active = !!phase;
+      const live = {active, items: [], ...phase};
       const sessionId = task ? task.sessions.work : await readFile(join(dataDir, "router-session"), "utf8").then(text => text.trim())
         .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return undefined; });
       const secrets = [...(modelSettings?.knownSecrets() ?? []), ...Object.entries(options.env ?? {}).flatMap(([key, value]) =>
@@ -556,7 +557,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         schedule: id => (schedules ??= ledger.schedules()).find(row=>row.id === id)?.instruction
       }) : undefined;
       const native = await nativeSessionPage({ dataDir, sessionId, query, active, role: scope, secrets, resolveOrigin });
-      if (native) return { ...native, items: native.items.map(item => {
+      if (native) return { ...native, live, items: native.items.map(item => {
         if (item.kind !== "tool-result" || !item.isError || !item.callId) return item;
         const event = history.event(nativeToolResultId(native.sessionId, item.callId));
         return event?.failure ? { ...item, ...(item.detailState !== "withheld" && { failure: event.failure }), toolName: item.toolName || event.failure.toolName,
@@ -565,7 +566,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const { events: rows, nextCursor, cursorUnavailable } = history.pageScope(scope, { taskId: task?.id, before: query.get("before") ?? undefined, limit });
       if (cursorUnavailable) return webError(409, "SESSION_PAGE_STALE");
       return { items: [...rows].reverse().map(projectEvent), total: rows.length, before: nextCursor, status: "ready",
-        scope: "cc-sdk-observations", sessionId: task?.sessions.work ?? null, live: { active, items: [] } };
+        scope: "cc-sdk-observations", sessionId: task?.sessions.work ?? null, live };
     }
     return undefined;
   };
