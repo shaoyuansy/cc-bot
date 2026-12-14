@@ -276,20 +276,26 @@ const dispatchGuide = [
 const workArtifactGuide = 'If completing a file for delivery, append one plain final line <work-artifact>{"name":"relative/path","kind":"file"}</work-artifact> to your result, using the exact path relative to this task workspace and kind "image" for an image. Omit the line for a text-only result or scratch files.';
 const imagePlaceholder = /\[(?:图片消息|图片|image)\]/iu;
 const scopedSamples = "When the request explicitly supplies sample data for a bounded test, use those inputs as the test evidence. For real work, verify against the sources the task requires.";
-const workGuide = "As task Lead, own the whole assignment. You may work directly or delegate independent slices inside this same task with native Agent or Workflow. For a finished task, make the result ready to send verbatim to the requester after Review. Router provides only channel delivery and its receipt. On continuation, combine the linked requirements, the prior Work report and the recorded tool results in the original session. Reuse existing evidence before querying again. For external-query claims preserve the source, scope or time window, and a minimal redacted excerpt or task-local evidence file so Review can check it without repeating the query. Say when a claim has no underlying record. When a shared convention affects your execution or verification, cite the relevant memory entry and report the environment or resource actually used with the evidence that confirms it. "
+const workGuide = "As task Lead, own the whole assignment. You may work directly or delegate independent slices inside this same task with native Agent or Workflow. Decide yourself what verification this task needs and whether it needs independent Review. Verify completion before any final delivery. If you decide that your completed verification is sufficient and independent Review is not needed, end with a separate line <lead-verified>record what you verified and the observed outcome</lead-verified>. Put only the requester-facing result above that line. If independent Review is needed or verification is incomplete, omit that marker. Router provides only channel delivery and its receipt. On continuation, combine the linked requirements, the prior Work report and the recorded tool results in the original session. Reuse existing evidence before querying again. For external-query claims preserve the source, scope or time window, and a minimal redacted excerpt or task-local evidence file so Review can check it without repeating the query. Say when a claim has no underlying record. When a shared convention affects your execution or verification, cite the relevant memory entry and report the environment or resource actually used with the evidence that confirms it. "
   + scopedSamples + " " + approvalEvidenceGuide + " " + workArtifactGuide;
 const reviewGuide = "Judge the Work result against the original request and linked requirement updates. The assigned Work instruction describes this run; it does not replace the task's acceptance criteria. This review happens before any final Router delivery. Assess the proposed response or artifact now; Router sends it and verifies the receipt after approval. If Work itself was assigned an external action, check its evidence and flag it if incomplete. " + requesterReplyGuide + " If a finished result has useful private verification detail, preserve that in the review reason and return a clean requesterReply for final delivery rather than forwarding the notes. " + scopedSamples + " Open the reported artifacts or evidence needed to check the result. If you approve a work artifact for delivery, return artifact with the exact task-relative path and kind of the file you checked. If unacceptable, return the exact missing condition and what to verify after rework. Do not contact the channel. Use the native Agent tool to invoke only the relevant official specialists for code changes (a PR is not needed). When reviewing a partial result, ask Work to finish independent authorized checks that are still available; do not request a repeat of any denied operation. When execution or acceptance depends on shared conventions, invoke memory-use-reviewer with the recorded Work-time memory basis and execution evidence. Independent checks can run in parallel; synthesize one evidence-based verdict. Never treat a missing memory read as proof of a violation. " + approvalEvidenceGuide;
 
-function workCompletion(text: string): { result: string; artifact?: WorkArtifact } {
-  const marker = /(?:^|\r?\n)<work-artifact>([^\r\n]*)<\/work-artifact>\s*$/u.exec(text);
-  if (!marker) return { result: text };
-  const result = text.slice(0, marker.index).trimEnd();
-  try {
-    const value = JSON.parse(marker[1]!) as Partial<WorkArtifact> | null;
-    if (typeof value?.name === "string" && value.name && (value.kind === "image" || value.kind === "file"))
-      return { result, artifact: { name: value.name, kind: value.kind } };
-  } catch {}
-  return { result };
+function workCompletion(text: string, allowLeadVerification = true): { result: string; artifact?: WorkArtifact; leadVerification?: string } {
+  let result = text, artifact: WorkArtifact | undefined, leadVerification: string | undefined;
+  const marker = /(?:^|\r?\n)<(work-artifact|lead-verified)>([^\r\n]*)<\/\1>\s*$/u;
+  for (let found = marker.exec(result); found; found = marker.exec(result)) {
+    result = result.slice(0, found.index).trimEnd();
+    if (found[1] === "lead-verified") {
+      if (allowLeadVerification) leadVerification ??= found[2]!.trim() || undefined;
+      continue;
+    }
+    try {
+      const value = JSON.parse(found[2]!) as Partial<WorkArtifact> | null;
+      if (typeof value?.name === "string" && value.name && (value.kind === "image" || value.kind === "file"))
+        artifact ??= { name: value.name, kind: value.kind };
+    } catch {}
+  }
+  return { result, ...(artifact && { artifact }), ...(leadVerification && result.trim() && { leadVerification }) };
 }
 
 const workControlAgent = "control-facts";
@@ -862,6 +868,12 @@ export class CCApplication {
       this.ledger.suspendDue(notice, "invalid-request");
       return notice;
     }
+    if (notice.kind === "interruption" && notice.reason === "unreviewed-result" && task?.work?.leadVerification) {
+      await this.#trackWork(task.id, async () => {
+        if (this.#available() && this.ledger.currentDueTask(notice)) await this.#finishWork(task, notice.id, notice);
+      });
+      return notice;
+    }
     const prerequisite = notice.kind === "follow-up" && notice.plan.kind === "prerequisite"
       ? this.ledger.task(notice.plan.taskId) : undefined;
     const assistanceGap = notice.kind === "interruption" && (notice.reason === "assistance-unconfirmed" || notice.reason === "assistance-failed")
@@ -890,7 +902,7 @@ export class CCApplication {
         ...(assistanceGap?.detail ? ["Assistance audit finding: " + assistanceGap.detail] : []),
         ...(assistanceReceipt ? ["Recorded assistance receipt: " + JSON.stringify(this.#receiptEvidence(assistanceReceipt))] : []),
         ...(task?.work ? ["Latest Work findings: " + task.work.result] : []),
-        ...(task?.review?.reason ? ["Latest Review scope: " + task.review.reason] : []),
+        ...(task?.review?.reason ? [task.review.verifiedBy === "lead" ? "Lead verification: " + task.review.reason : "Latest Review scope: " + task.review.reason] : []),
         ...(prerequisite ? ["Prerequisite: " + describe(prerequisite)] : [])]
     };
     const owner = this.#leadForPatrol(notice, task);
@@ -2100,7 +2112,7 @@ export class CCApplication {
         if (sessionId) this.ledger.record(task.id, { kind: "link-session", role: "work", sessionId });
         if (error instanceof RoleRunError && error.previousResult)
           this.ledger.record(task.id, { kind: "work-complete", sessionId: error.previousResult.sessionId,
-            ...workCompletion(error.previousResult.text), instruction, memoryEvidence: error.previousResult.memoryEvidence,
+            ...workCompletion(error.previousResult.text, false), instruction, memoryEvidence: error.previousResult.memoryEvidence,
             permissionDenials: error.previousResult.permissionDenials, progressRequest });
         this.ledger.record(task.id, { kind: "interrupted", sessionId, ...roleInterruption(error) });
         throw error;
@@ -2131,8 +2143,16 @@ export class CCApplication {
     const original = current.source && readSource(current.source);
     const updates = (current.requirementSources ?? []).map(readSource)
       .filter((entry): entry is InboxEntry => !!entry && entry.sequence !== original?.sequence);
-    let judged = task;
-    if (!task.review) {
+    if (current.phase !== "completed" || current.work?.eventId !== work.eventId) return;
+    let judged = current;
+    if (!judged.review && work.leadVerification) {
+      const verification = { kind: "lead-verified" as const, id: work.eventId + ":lead-verified", sessionId: work.sessionId, workEventId: work.eventId };
+      const settled = dueReview ? this.ledger.recordDueReview(dueReview, verification) : this.ledger.record(task.id, verification);
+      if (!settled) return;
+      judged = settled;
+      this.#event("lead.verified", "Lead recorded verification of the task result", "work", task.id, undefined, { traceId });
+    }
+    if (!judged.review) {
       const requirements = [...(original ? [original] : []), ...updates];
       const receivedSessionEventId = work.eventId + ":review-received";
       const receivedSession = this.ledger.event(receivedSessionEventId);
