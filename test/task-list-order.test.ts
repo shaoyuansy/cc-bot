@@ -26,3 +26,30 @@ test("task list sorts the filtered ledger by updated time before paginating", as
   assert.deepEqual(await page("state=finished&limit=2&offset=2"), { ids: ["mid", "old"], next: null });
 });
 
+
+test("Router overview puts executing tasks first and sorts each group before the limit", async () => {
+  const stamp = (hour: number) => new Date(Date.UTC(2026, 11, 14, hour)).toISOString();
+  const task = (id: string, time: number, phase = "closed") => ({
+    id, title: id, phase, createdAt: stamp(0), updatedAt: stamp(time), sessions: {}, sources: []
+  });
+  const finished = Array.from({ length: 12 }, (_, i) => task("closed-" + i, i + 5));
+  const pending = { ...task("waiting-with-running-phase", 19, "running"), followUp: {
+    plan: { nextStep: "Check again", assignee: "Bot", checkAt: stamp(22) }
+  } };
+  const interrupted = { ...task("interrupted-with-running-phase", 18, "running"), interruption: { reason: "disconnected" } };
+  const unordered = [...finished, task("running-old", 1, "running"), pending, task("running-new", 2, "running"), interrupted];
+  const { api } = createWebAPI({
+    dataDir: ".", workspace: ".", knowledge: { skillsDir: "." }, adapters: [], options: {},
+    channels: { store: { conversationSummaries: () => [] } },
+    ledger: { tasks: () => [...unordered] }
+  } as unknown as Parameters<typeof createWebAPI>[0]);
+  const out = await api({ path: "/overview", query: new URLSearchParams(), method: "GET",
+    base: "http://127.0.0.1", sessionId: "test", body: async () => ({}) });
+  const data = out?.value as { tasks: { items: {taskId: string}[]; total: number }; running: {total: number} };
+  assert.equal(data.running.total, 2);
+  assert.equal(data.tasks.total, 16);
+  assert.equal(data.tasks.items.length, 10);
+  assert.deepEqual(data.tasks.items.slice(0, 6).map(row => row.taskId), [
+    "running-new", "running-old", "waiting-with-running-phase", "interrupted-with-running-phase", "closed-11", "closed-10"
+  ]);
+});
