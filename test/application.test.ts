@@ -66,6 +66,7 @@ async function fixture(t: import("node:test").TestContext, run: ApplicationOptio
 test("channel → Router → Work → review → original Work → confirmed delivery", async t => {
   const workResume: (string | undefined)[] = [];
   let reviews = 0;
+  const reviewResume: Array<string | undefined> = [];
   const f = await fixture(t, async (options, turn) => {
     if (options.role === "router") {
       if (turn.objective.includes("passed temporary review")) return result("router", "", {action:"reply",text:"Verified result"});
@@ -85,7 +86,10 @@ test("channel → Router → Work → review → original Work → confirmed del
       workResume.push(options.resume);
       return result("work", options.resume ? "Full evidence" : "Partial evidence");
     }
-    return result("review-" + (++reviews), "", { accepted: reviews > 1, reason: "Verify the last condition." });
+    reviewResume.push(options.resume);
+    assert.ok(turn.evidence?.includes("Work result to verify: " + (reviews ? "Full evidence" : "Partial evidence")));
+    reviews++;
+    return result("review-1", "", { accepted: reviews > 1, reason: "Verify the last condition." });
   });
 
   f.channels.receive(message("original", "Check the fixture"));
@@ -94,6 +98,7 @@ test("channel → Router → Work → review → original Work → confirmed del
   const [task] = f.ledger.tasks();
   assert.deepEqual(workResume, [undefined, "work"]);
   assert.equal(reviews, 2);
+  assert.deepEqual(reviewResume, [undefined, "review-1"]);
   assert.equal(task!.phase, "completed");
   assert.equal(task!.expectedAt, "2027-01-01T12:00:00.000Z");
   assert.equal(f.sent[1]?.replyTo, "original");
@@ -336,12 +341,12 @@ test("Bot-wide discovery keeps status checks read-only and resumes the quoted or
   assert.deepEqual(f.ledger.tasks().map(task => task.id), [originalId]);
 });
 
-test("temporary review failure preserves Work and reaches Router without delivery", async t => {
+test("review failure preserves the task and notifies the original Lead without delivery", async t => {
   const workRuns: (string | undefined)[] = [];
   const notices: string[] = [];
   let reviewRuns = 0;
   const f = await fixture(t, async (options, turn) => {
-    if (options.role === "work") {
+    if (options.role === "work" && !options.readOnlyProgress) {
       workRuns.push(options.resume);
       return result("original-work", "Committed Work result");
     }
@@ -350,8 +355,10 @@ test("temporary review failure preserves Work and reaches Router without deliver
       throw new RoleRunError("peer-not-received");
     }
     if (turn.objective.includes("this due item")) {
+      assert.equal(options.role, "work");
+      assert.equal(options.resume, "original-work");
       notices.push(turn.message);
-      return result("router", "", { action: "ignore" });
+      return result("original-work", "", { action: "ignore" });
     }
     if (turn.objective.includes("passed temporary review"))
       assert.fail("Unreviewed Work must never reach the delivery decision");
@@ -978,4 +985,88 @@ for (const knownOwner of [false, true]) test("patrol reports and closes when no 
   assert.equal(f.ledger.task(task.id)?.closure?.reason,"Evidence missing");
   assert.equal(f.ledger.task(task.id)?.followUp,undefined);
   assert.equal(f.ledger.task(task.id)?.delivery,undefined);
+});
+
+test("a matched progress question resumes only its task Lead and does not execute or review again", async t => {
+  const roles: string[] = [];
+  const f = await fixture(t, async (options, turn) => {
+    roles.push(options.role);
+    if (options.role === "router") return result("router", "", { action: "task_progress", taskId: "assigned-task" });
+    assert.equal(options.role, "work");
+    assert.equal(options.resume, "assigned-lead");
+    assert.equal(options.readOnlyProgress, true);
+    assert.equal(turn.task, "assigned-task");
+    return result("assigned-lead", "Evidence collected; one check remains.");
+  });
+  const m = message("original-progress", "Check the fixture");
+  const source = { channel: m.channel, conversationId: m.conversationId, messageId: m.messageId };
+  f.ledger.createTask({ id: "assigned-task", title: "Fixture progress", source });
+  f.ledger.record("assigned-task", { kind: "link-session", role: "work", sessionId: "assigned-lead" });
+  const before = f.ledger.task("assigned-task");
+  f.channels.receive(message("ask-progress", "Fixture progress?", "original-progress"));
+  await f.app.poll();
+  await f.app.waitForControl();
+  assert.deepEqual(roles, ["router", "work"]);
+  assert.equal(f.ledger.tasks().length, 1);
+  assert.equal(f.ledger.task("assigned-task")?.phase, before?.phase);
+  assert.equal(f.ledger.task("assigned-task")?.work, undefined);
+  assert.equal(f.sent.at(-1)?.replyTo, "ask-progress");
+  assert.equal(f.sent.at(-1)?.text, "Evidence collected; one check remains.");
+  await f.app.poll();
+  assert.equal(f.sent.length, 1);
+});
+
+test("final approved Lead output is sent verbatim without another Router model call", async t => {
+  let router = 0;
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "router") {
+      assert.equal(++router, 1);
+      return result("router", "", { action: "work", title: "Whole task" });
+    }
+    if (options.role === "work") return result("original-lead", "The verified result.");
+    assert.ok(turn.evidence?.includes("Work result to verify: The verified result."));
+    return result("review", "", { accepted: true, finalApproved: true, reason: "Verified" });
+  });
+  f.channels.receive(message("whole-task", "Complete this task"));
+  assert.equal(await f.app.poll(), 1);
+  await f.app.waitForWork();
+  const [task] = f.ledger.tasks();
+  assert.equal(task?.review?.finalApproved, true);
+  assert.equal(router, 1);
+  assert.equal(f.sent.at(-1)?.text, "The verified result.");
+  assert.equal(f.sent.at(-1)?.replyTo, "whole-task");
+});
+
+test("an interim verdict goes back to Lead decision and reuses this task's Control", async t => {
+  let taskId = "";
+  let router = 0, control = 0, leadDecisions = 0;
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "router") {
+      assert.equal(++router, 1);
+      return result("router", "", { action: "work", title: "A single whole task" });
+    }
+    if (options.role === "review") return result("review", "", { accepted: true, finalApproved: false, reason: "Interim evidence" });
+    if (options.role === "control") {
+      assert.equal(++control, 1);
+      assert.equal(options.resume, "original-control");
+      return result("original-control", "No reachable person");
+    }
+    if (options.readOnlyProgress) {
+      assert.equal(options.resume, "original-lead");
+      return result("original-lead", "", ++leadDecisions === 1
+        ? { action: "control", instruction: "Check the recorded owner" }
+        : { action: "close", blockedReport: "The dependency was not available." });
+    }
+    taskId = turn.task!;
+    f.ledger.record(taskId, {kind: "link-session", role: "control", sessionId: "original-control"});
+    return result("original-lead", "Interim proof");
+  });
+  f.channels.receive(message("partial-task", "Handle this task"));
+  await f.app.poll();
+  await f.app.waitForWork();
+  assert.equal(f.ledger.task(taskId)?.phase, "closed");
+  assert.equal(f.ledger.task(taskId)?.delivery, undefined);
+  assert.equal(leadDecisions, 2);
+  assert.equal(control, 1);
+  assert.equal(router, 1);
 });

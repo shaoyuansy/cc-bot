@@ -202,8 +202,8 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
     assistance:{channel:"fixture",conversationId:crossRef.conversationId,nextStep:"Confirm fixture result",checkAt:deadline,requestedAt:date(3),ownerRef}});
   let checked=0;
   let ran=0;
-  const app=new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:async ({role,resume},turn)=>{
-    if(role==="work"){
+  const app=new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:async ({role,resume,readOnlyProgress},turn)=>{
+    if(role==="work" && !readOnlyProgress){
       assert.equal(resume,"original-work");
       assert.ok(turn.currentFacts?.some(text=>text.includes("Verified fixture evidence")));
       ran++;
@@ -212,6 +212,8 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
     if(role==="review")return {...decision({accepted:true,reason:"Verified"}),sessionId:"review"};
     if(turn.objective.includes("passed temporary review"))return decision({action:"close",instruction:"Work verified"});
     checked++;
+    assert.equal(role,"work");
+    assert.equal(resume,"original-work");
     assert.match(turn.objective,/one assistance deadline has arrived/);
     const evidence=JSON.stringify(turn.currentFacts);
     assert.doesNotMatch(evidence,/unrelated contact text|late reply/);
@@ -225,7 +227,7 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
   assert.equal(await app.patrol(date(29)),undefined);
   assert.equal((await app.patrol(deadline))?.taskId,task.id);
   await app.waitForWork();
-  assert.equal(checked,1);
+  assert.equal(checked,timely ? 1 : 0);
   assert.equal(ledger.task(task.id)?.phase,"closed");
   assert.equal(ledger.task(task.id)?.followUp,undefined);
   assert.equal(await app.patrol(date(45)),undefined);
@@ -242,7 +244,7 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
   }
 });
 
-test("patrol hands Router the due predecessor facts and resumes the original Work", async t => {
+test("patrol hands the original Lead the due predecessor facts and continues its task", async t => {
   const dir = await mkdtemp(join(tmpdir(), "cc-follow-up-"));
   const ledger = new TaskLedger(join(dir, "tasks.sqlite"));
   const store = new ChannelStore(join(dir, "channels.sqlite"));
@@ -259,8 +261,8 @@ test("patrol hands Router the due predecessor facts and resumes the original Wor
     nextStep: "Check the scheduled delivery", checkAt: date(6) }, at: date(0) });
   let resumed: string | undefined;
   let observed = 0;
-  const app = new CCApplication({ dataDir: dir, workspace: dir, channels, ledger, run: async ({ role, resume }, turn) => {
-    if (role === "work") {
+  const app = new CCApplication({ dataDir: dir, workspace: dir, channels, ledger, run: async ({ role, resume, readOnlyProgress }, turn) => {
+    if (role === "work" && !readOnlyProgress) {
       resumed = resume;
       return { sessionId: "original-work", text: "Verified result", durationMs: 1 };
     }
@@ -270,6 +272,8 @@ test("patrol hands Router the due predecessor facts and resumes the original Wor
     const notice = JSON.parse(turn.message);
     observed++;
     if (notice.taskId === "timed") return decision({ action: "ignore" });
+    assert.equal(role, "work");
+    assert.equal(resume, "original-work");
     const predecessor = JSON.parse(turn.evidence!.find(line => line.startsWith("Prerequisite: "))!.slice(14));
     assert.equal(predecessor.id, "prereq");
     if (notice.trigger === "time") {

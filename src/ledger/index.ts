@@ -579,7 +579,8 @@ export class TaskLedger {
         }
         this.#sameSession(task, "review", event.sessionId);
         task.review = { sessionId: event.sessionId, accepted: event.accepted, reason: event.reason,
-          ...(event.accepted && event.artifact && { artifact: event.artifact }), at };
+          ...(event.accepted && event.artifact && { artifact: event.artifact }),
+          ...(event.accepted && event.finalApproved !== undefined && { finalApproved: event.finalApproved }), at };
         return;
       case "interrupted":
         if (isTerminal(task)) throw new Error("Cannot interrupt a closed task");

@@ -66,6 +66,7 @@ export const workPermissionEvidence =
   `CC Bot Work runtime: Claude Agent SDK mode ${sessionPermissionMode}; interactive permission prompts are ${permissionPrompts}. The configured tool list and underlying runtime access still apply.`;
 
 export interface SessionOptions {
+  readOnlyProgress?: boolean;
   role: Role;
   workspace: string;
   dataDir: string;
@@ -86,13 +87,13 @@ export interface SessionOptions {
 }
 
 export function buildSessionOptions({
-  role, workspace, dataDir, model, effort, resume, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, resources, hooks, agents, guidance
+  role, workspace, dataDir, model, effort, resume, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, readOnlyProgress, resources, hooks, agents, guidance
 }: Omit<SessionOptions, "input">): Options {
   if (!isAbsolute(workspace) || !isAbsolute(dataDir)) {
     throw new TypeError("workspace and dataDir must be absolute paths");
   }
   const { CC_BOT_GITHUB_READ_TOKEN_FILE: githubReadTokenFile, ...sessionEnv } = env;
-  const githubCredential = role !== "router" && !relayOnly
+  const githubCredential = role !== "router" && !relayOnly && !readOnlyProgress
     ? loadGitHubReadCredential(githubReadTokenFile) : undefined;
   const profile = roles[role];
   const secretReadRules = githubReadTokenFile && isAbsolute(githubReadTokenFile)
@@ -100,7 +101,7 @@ export function buildSessionOptions({
     : [];
   const instructions = relayOnly
     ? "You are Control's internal publisher. The application selected the internal recipient. Call SendMessage with the supplied recipient and handoff reference, then stop after the native tool result."
-    : [profile.instructions, githubCredential
+    : [readOnlyProgress ? "You are the task Lead answering one progress inquiry using the recorded task facts. Do not execute work or communicate externally. Return the reply text." : profile.instructions, githubCredential
       ? "Use the native GitHub tools directly for file, Issue, PR and Actions evidence in the authorized repository. Use them if the local workspace has no checkout or a shell command cannot run. Distinguish an actual GitHub response from a local permission denial. Cite the record; a build alone is not deployment evidence."
       : undefined, guidance].filter(Boolean).join("\n");
   return {
@@ -113,8 +114,8 @@ export function buildSessionOptions({
     ] } },
     ...(resources && { additionalDirectories: resources.additionalDirectories, plugins: resources.plugins, skills: resources.skills }),
     systemPrompt: { type: "preset", preset: "claude_code", append: instructions },
-    tools: relayOnly ? ["SendMessage"] : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
-    allowedTools: relayOnly ? ["SendMessage"] : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel),
+    tools: relayOnly ? ["SendMessage"] : readOnlyProgress ? ["Agent"] : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
+    allowedTools: relayOnly ? ["SendMessage"] : readOnlyProgress ? ["Agent"] : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel),
       ...(githubCredential ? githubReadTools.map(tool => `mcp__${githubReadServer}__${tool}`) : [])],
     ...(githubCredential && {
       mcpServersDelivery: "initialize", // Keep HTTP credentials out of argv and the subprocess environment.

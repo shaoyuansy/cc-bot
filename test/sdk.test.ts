@@ -637,7 +637,7 @@ test("Router continues an open task through native foreground compaction and ser
 });
 
 
-test("temporary review returns to original Work by SDK input and leaves a busy Router turn separate", { timeout: 60000 }, async t => {
+test("the SDK reuses this task Lead and Review and delivers without waiting for a busy Router", { timeout: 60000 }, async t => {
   const enteredOriginalWork = Promise.withResolvers<void>(), releaseWork = Promise.withResolvers<void>();
   const ordinaryInModel = Promise.withResolvers<void>(), releaseOrdinary = Promise.withResolvers<void>();
   const approvedReview = Promise.withResolvers<void>();
@@ -684,7 +684,7 @@ test("temporary review returns to original Work by SDK input and leaves a busy R
         store.acknowledge(store.nextBatch(2).map(entry => entry.sequence));
       }
       return {type:"tool_use",id:"toolu_recorded_review",name:"StructuredOutput",
-        input:{accepted:approved,reason:approved?"Verified":"Verify the missing criterion."}};
+        input:{accepted:approved,finalApproved:approved,reason:approved?"Verified":"Verify the missing criterion."}};
     }
     if (current.includes("Unrelated ordinary question")) {
       assert.doesNotMatch(current,/review-handoff:/);
@@ -730,17 +730,19 @@ test("temporary review returns to original Work by SDK input and leaves a busy R
     releaseWork.resolve();
     await approvedReview.promise;
     assert.equal(reviewForRouter,0);
+    await app.waitForWork();
+    assert.deepEqual(sent,[{room:"work-room",original:"original",text:"Full verified result"}]);
     releaseOrdinary.resolve();
     assert.equal(await ordinary,1);
     await app.waitForWork();
-    assert.equal(reviewForRouter,1);
+    assert.equal(reviewForRouter,0);
     assert.deepEqual(reviewedWork, ["Initial result preserved", "Full verified result"]);
     const task=ledger.tasks()[0]!;
     assert.equal(task.sessions.work,initialId);
-    assert.notEqual(task.sessions.review,deniedReview);
+    assert.equal(task.sessions.review,deniedReview);
     assert.equal(task.phase,"delivered");
-    assert.deepEqual(sent,[{room:"other-room",original:"ordinary",text:"Unrelated answer"},
-      {room:"work-room",original:"original",text:"Delivered after review"}]);
+    assert.deepEqual(sent,[{room:"work-room",original:"original",text:"Full verified result"},
+      {room:"other-room",original:"ordinary",text:"Unrelated answer"}]);
     await app.close();
     const restarted = new CCApplication({ ...f, channels, ledger });
     try {

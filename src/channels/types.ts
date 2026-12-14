@@ -49,6 +49,7 @@ export type ControlTaskOperation = { action: "close"; reason?: string } | { acti
 export type ControlCheck = "tasks" | "conversation" | "receipts";
 
 export interface ControlLookup {
+  leadProgress?: boolean;
   instruction: string;
   checks?: ControlCheck[];
   routerSessionId?: string;
