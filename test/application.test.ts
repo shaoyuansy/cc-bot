@@ -440,6 +440,7 @@ test("approved interim evidence can advance the same Work without waiting for an
     if(o.role==="work"){seen.push(o.resume);return result("work-auto","result-"+seen.length);}
     if(o.role==="review")return result("review-auto-"+seen.length,"",{accepted:true,reason:"Verified"});
     if(turn.objective.includes("passed temporary review")){
+      assert.ok(turn.currentFacts?.some(fact=>fact.includes("result-"+seen.length)));
       return result("router-auto","",seen.length===1?{action:"work",instruction:"Now independently verify the remaining evidence"}:{action:"close",instruction:"Both authorized steps verified"});
     }
     return result("router-auto","",{action:"work",title:"Proactive continuation",instruction:"Collect first evidence"});
