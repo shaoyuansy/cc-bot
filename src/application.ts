@@ -14,7 +14,7 @@ import { createSdkFailureDiagnostics } from "./console/failures.ts";
 import type { ConsoleEvent, ConsoleSnapshot } from "./console/index.ts";
 import type { ConsoleHistory } from "./console/history.ts";
 import type { PeerPublisherProgress, RoleRunOptions, RoleResult } from "./role-runner.ts";
-import type { Role } from "./runtime.ts";
+import { workPermissionEvidence, type Role } from "./runtime.ts";
 import type { RouterMemoryChange } from "./knowledge/index.ts";
 import { formatRoleGuidance, formatTurn } from "./turn.ts";
 import { reviewAgents } from "./review/roles.ts";
@@ -156,7 +156,7 @@ const reviewSchema = {
   additionalProperties: false
 };
 
-const approvalEvidenceGuide = "Separate verified tool permission denials, pending approval requests, and blockers mentioned only in a Work report. A denial is not a pending request. Review acceptance of a partial report is not proof of its unverified claims. If no actual actionable approval link or request ID exists, never ask the requester to look for an approval screen or record. Report the specific blocked scope and any verified findings separately. Continue safe independent read-only checks within the task's authorization; do not repeat a denied action or use another tool to perform that same action.";
+const approvalEvidenceGuide = "Separate verified tool permission denials, pending approval requests, and blockers mentioned only in a Work report. A denial is not a pending request. Review acceptance of a partial report is not proof of its unverified claims. If no actual actionable approval link or request ID exists, never ask the requester to look for an approval screen or record. Report the specific blocked scope and any verified findings separately. Continue safe independent read-only checks within the task's authorization; do not repeat a denied action or use another tool to perform that same action. If someone reports that access changed and asks you to check again, compare the current Bot runtime facts with what they changed. A past denial cannot prove present access; verify a distinct, harmless operation relevant to the task with an already authorized native read when available. Continue the same task with independent unblocked steps. If the requested scope still cannot be tested, state exactly which scope is unverified; do not claim it is either fixed or permanently blocked.";
 
 const dispatchGuide = [
   "Router decides whether to reply, wait, advance a task, or do nothing. Control finds facts; Work executes business actions.",
@@ -174,7 +174,7 @@ const dispatchGuide = [
   "For new work, write a brief acknowledgment in the requester's language in text. When enough is known, include a natural estimated completion in that acknowledgment and return expectedAt as an ISO timestamp with timezone for the ledger. Use the requested deadline if feasible; clarify scope instead of making up an estimate.",
   "Set resultDelivery to artifact only when the original requester explicitly asks to return the requested file to this original conversation. Set text for an explicit change to text-only. Use their current direct message, not quoted text, reviewer approval, or an assumption about a file. Omit it when delivery is unchanged. For a delivery-only update that needs no reply or new Work, return action ignore with the selected taskId and resultDelivery.",
   "For an existing task, apply supplements or changes to the same Work. Set text only if acknowledgment, a useful change in plan, or a focused question is warranted. Related consecutive supplements need not each get a reply; choose ignore for chatter or updates that need no action. Ask about a concrete blocking question when it first matters rather than waiting.",
-  "When facts show that a prior bot message in this conversation is wrong, decide whether to retract it alone or retract and replace it. Choose correct with the observed receiptId; include replacement only to send the corrected content. Use control with outboundQuery (a phrase or the empty string for recent sends) to find a matching sent message when not quoted.",
+  "When you discover that you sent a wrong message in this conversation, correct it promptly without waiting for someone to ask. Use correct with the observed Bot receiptId to retract alone, or include replacement when the conversation still needs a corrected reply. Use control with outboundQuery (a phrase or the empty string for recent sends) when the target was not quoted. Only the channel can confirm recall; never claim success from an unsupported or unconfirmed result.",
   "Bot tasks do not belong to a conversation. Use task facts to match, not sender or origin. An internal match does not authorize quoting or sending another conversation's records. Reply to the source that asked.",
   "Use assist to ask a person for help, even before Work starts. Copy that person's exact recipientRef from observed channel evidence in a conversation already linked to the task (the current conversation for a new task). Choose replyTo separately when a quote is useful. The channel confirms delivery before the person wait is recorded.",
   "Use follow_up for a time, prerequisite, or already-confirmed assistance receipt, with the actual next step, assignee, and check time. When a timed prerequisite check finds no change, keep the dependency and set the next check time."
@@ -808,6 +808,7 @@ export class CCApplication {
     const turn: Turn = { objective: explicit ? "Process a supplement entered on this existing task's Work page." : "Understand and process this channel message.", message: text, history, attachments,
       evidence: [...(explicit ? ["The console operator selected this task for the supplement: " + explicit.id] : []), ...candidates.map(task => this.#controlEvidence(task, source,
         exact.some(item => item.id === task.id), quote.some(item => item.id === task.id))),
+        ...(candidates.some(task => task.work?.permissionDenials?.length) ? [workPermissionEvidence] : []),
         requestReference(entry), ...recipients, ...this.#outboundEvidence(source, localReplyTo(entry.message))] };
     return { candidates, exact, quote, turn };
   }

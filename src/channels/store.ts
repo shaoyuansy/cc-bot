@@ -99,7 +99,7 @@ export class ChannelStore {
   close(): void { this.#db.close(); }
 
   receive(message: InboundMessage, receivedAt = Date.now()): boolean {
-    const own = message.own === true || (message.kind === "message" && this.#ownMessage(message));
+    const own = message.own === true || (message.kind !== "reaction" && this.#ownMessage(message));
     const { channel, conversationId, messageId, kind, revision } = message;
     const stored = own ? { ...message, own: true } : message;
     const inserted = this.#db.prepare(`INSERT INTO channel_inbox
@@ -113,6 +113,7 @@ export class ChannelStore {
       "WHERE json_extract(body, '$.channel') = ? AND json_extract(body, '$.conversationId') = ? " +
       "AND json_extract(body, '$.messageId') = ? AND json_extract(body, '$.state') IN ('sent', 'recall-unknown')")
       .run(channel, conversationId, messageId);
+    if (inserted.changes === 1 && message.own && kind === "message") this.#bindObservedSend(message, receivedAt);
     if (inserted.changes !== 1 || own) return false;
     if (kind === "reaction") return true;
     const archived = this.#db.prepare(`UPDATE channel_inbox AS inbox SET acknowledged = 1
@@ -213,8 +214,26 @@ export class ChannelStore {
   }
 
   finishEchoCheck(sequence: number, own: boolean): void {
-    this.#db.prepare(`UPDATE channel_inbox SET body = ${own ? "json_set(body, '$.own', json('true'))" : "json_set(body, '$.echoChecked', json('true'))"},
-      acknowledged = ? WHERE sequence = ? AND acknowledged = 0 AND handed_off_at IS NULL`).run(Number(own), sequence);
+    const row = this.#db.prepare(`UPDATE channel_inbox SET body = ${own ? "json_set(body, '$.own', json('true'))" : "json_set(body, '$.echoChecked', json('true'))"},
+      acknowledged = ? WHERE sequence = ? AND acknowledged = 0 AND handed_off_at IS NULL RETURNING body, received_at`)
+      .get(Number(own), sequence) as Pick<Row, "body" | "received_at"> | undefined;
+    if (own && row) this.#bindObservedSend(JSON.parse(row.body) as InboundMessage, row.received_at);
+  }
+
+  #bindObservedSend(message: InboundMessage, receivedAt: number): void {
+    // Only provider-verified Bot messages reach here. Text alone never proves ownership.
+    if (message.channel !== "dingtalk" || message.origin !== "live" || !message.text.trim() || this.#ownMessage(message) ||
+        (message.replyToConversationId && message.replyToConversationId !== message.conversationId)) return;
+    const candidates = this.#db.prepare(`SELECT body FROM channel_receipt
+      WHERE json_extract(body, '$.channel') = ? AND json_extract(body, '$.conversationId') = ?
+      AND json_extract(body, '$.state') IN ('pending', 'unknown') AND json_extract(body, '$.messageId') IS NULL
+      AND json_extract(body, '$.echoCheckUntil') > ? AND json_extract(body, '$.echoCheckUntil') <= ?
+      AND json_extract(body, '$.originalReplyTo') IS ? AND trim(json_extract(body, '$.sentText')) = ? LIMIT 2`)
+      .all(message.channel, message.conversationId, receivedAt, receivedAt + echoReceiptWindowMs,
+        message.replyTo ?? null, message.text.trim()) as Pick<Row, "body">[];
+    if (candidates.length !== 1) return;
+    const { echoCheckUntil: _expires, ...receipt } = JSON.parse(candidates[0]!.body) as DeliveryReceipt;
+    this.record({ ...receipt, state: "sent", messageId: message.messageId });
   }
 
   nextBatch(limit: number, echoChannels: readonly string[] = []): InboxEntry[] {

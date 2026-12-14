@@ -80,8 +80,11 @@ export class ChannelGateway {
     const target = intent.replyTo && !this.store.message(channel, conversationId, intent.replyTo, true)
       ? { ...intent, replyTo: undefined } : intent;
     const observed = await adapter.send(target).catch(() => uncertain);
+    const current = this.store.receipt(id);
+    if (current?.messageId && !observed.messageId) return current;
+    const awaitingId = !observed.messageId && (observed.state === "unknown" || observed.state === "pending");
     const receipt = { ...observed, ...source,
-      ...(observed.providerId && !observed.messageId && echoCheckUntil ? { echoCheckUntil, sentText: intent.text } : {}) };
+      ...(awaitingId && echoCheckUntil ? { echoCheckUntil, sentText: intent.text } : {}) };
     this.store.record(receipt);
     return receipt;
   }
@@ -93,6 +96,8 @@ export class ChannelGateway {
     const adapter = this.#adapters.get(prior.channel);
     if (!adapter?.status || !prior.providerId) return prior;
     const observed = await adapter.status(prior, signal).catch(() => prior);
+    const current = this.store.receipt(id);
+    if (current?.messageId && current.state !== prior.state) return current;
     const receipt = { ...prior, ...observed };
     this.store.record(receipt);
     return receipt;
