@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { open, readdir, lstat } from "node:fs/promises";
 import { join } from "node:path";
+import { committedNativeUsage } from "./native-usage.ts";
 import { channelOrigin, noticeOrigin, type RouterOrigin } from "./router-origin.ts";
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -258,14 +259,16 @@ export async function nativeSessionPage({ dataDir, sessionId, query, active, rol
   if (!pathname) return;
   const handle = await open(pathname, "r");
   try {
-    const size = (await handle.stat()).size;
+    const stat = await handle.stat();
+    const { size } = stat;
+    const tokenUsage = role === "work" ? await committedNativeUsage(pathname, handle, stat, sessionId) : undefined;
     const before = point(sessionId, query.get("before"));
     const checkpoint = point(sessionId, query.get("checkpoint"));
     const forward = before === undefined && checkpoint !== undefined && checkpoint <= size;
     const end = forward ? Math.min(size, checkpoint + readBytes) : Math.min(size, before ?? size);
     const start = forward ? Math.max(0, checkpoint - toolCallLookback) : Math.max(0, end - readBytes);
     if (forward && checkpoint === size) return { items: [], status: "ready", scope: "cc-native-session", sessionId, before: null,
-      checkpoint: marker(sessionId, checkpoint), hasNewer: false, revision: createHash("sha256").update(sessionId).digest("hex"), live: { active, items: [] } };
+      ...(tokenUsage && { tokenUsage }), checkpoint: marker(sessionId, checkpoint), hasNewer: false, revision: createHash("sha256").update(sessionId).digest("hex"), live: { active, items: [] } };
     const chunk = Buffer.alloc(end - start);
     const { bytesRead } = await handle.read(chunk, 0, chunk.length, start);
     const lines = chunk.subarray(0, bytesRead);
@@ -297,7 +300,7 @@ export async function nativeSessionPage({ dataDir, sessionId, query, active, rol
     const earliest = rows.length > limit && !forward ? selected[0]!.at : start;
     const next = forward && rows.length > limit ? rows[limit]!.at : start + readEnd;
     return { items: selected.flatMap(row => row.values), status: "ready", scope: "cc-native-session", sessionId,
-      before: !forward && earliest > 0 ? marker(sessionId, earliest) : null,
+      ...(tokenUsage && { tokenUsage }), before: !forward && earliest > 0 ? marker(sessionId, earliest) : null,
       checkpoint: marker(sessionId, before === undefined ? next : checkpoint ?? size),
       hasNewer: forward && next < size && next > start && (end < size || rows.length > limit),
       revision: createHash("sha256").update(sessionId).digest("hex"),
