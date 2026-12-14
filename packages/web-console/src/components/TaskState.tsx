@@ -59,7 +59,7 @@ export function TaskLifecycleGlyph({ presentation }: { presentation: TaskPresent
 
 export function TaskStateBadge({ state, showIcon = false }: { state: TaskState; showIcon?: boolean }) {
   const { label, icon: Icon } = taskStates[state];
-  return <Badge className={stateClass(state)} tone={state === 'running' ? 'info' : state === 'follow-up' ? 'warning' : state === 'finished' ? 'success' : 'neutral'}>
+  return <Badge className={stateClass(state)} tone={state === 'running' ? 'info' : state === 'finished' ? 'success' : 'neutral'}>
     {showIcon && state !== 'running' && <span className="task-state-badge-icon" aria-hidden="true"><Icon size={14} /></span>}
     {label}
   </Badge>;
