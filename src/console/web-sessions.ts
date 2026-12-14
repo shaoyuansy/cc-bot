@@ -118,15 +118,29 @@ export async function historicalFinalReply(dataDir: string, sessionId: string, o
       return lines.slice(where === 0 ? 0 : 1, -1);
     };
     const parsed = (line: string): NativeRow | undefined => { try { return JSON.parse(line) as NativeRow; } catch { return; } };
-    let lo = 0, hi = size;
-    while (hi - lo > 1024 * 1024) {
-      const mid = Math.floor((hi + lo) / 2);
-      const point = (await read(mid, 256 * 1024)).map(parsed).find(row => row?.timestamp && Number.isFinite(Date.parse(row.timestamp)));
-      if (!point?.timestamp) return; // An unreadable bounded window is not proof.
-      if (Date.parse(point.timestamp) < recordedAt) lo = mid; else hi = mid;
+    // Locate the exact operation by bytes, then parse only its immediate envelope window.
+    // Native JSONL can contain very large lines and out-of-order telemetry timestamps.
+    const marker = Buffer.from(operation);
+    const chunk = 512 * 1024, limit = Math.max(0, size - 24 * 1024 * 1024);
+    let lines: string[] = [];
+    for (let end = size; end > limit && !lines.length; end -= chunk) {
+      const begin = Math.max(limit, end - chunk);
+      const probe = Buffer.alloc(Math.min(size - begin, end - begin + marker.length - 1));
+      const { bytesRead } = await file.read(probe, 0, probe.length, begin);
+      const bytes = probe.subarray(0, bytesRead);
+      for (let offset = bytes.indexOf(marker); offset >= 0; offset = bytes.indexOf(marker, offset + marker.length)) {
+        const start = Math.max(0, begin + offset - chunk);
+        const window = await read(start, Math.min(2 * chunk, size - start));
+        const anchored = window.some(line => {
+          if (!line.includes(operation)) return false;
+          const row = parsed(line), stamp = row?.timestamp ? Date.parse(row.timestamp) : NaN;
+          return row?.type === "user" && row.sessionId === sessionId && !row.isSidechain &&
+            stamp >= recordedAt - 120_000 && stamp <= recordedAt &&
+            typeof row.message?.content === "string" && row.message.content.startsWith("<turn>\n<role>router</role>\n<objective>The attached work passed temporary review");
+        });
+        if (anchored) { lines = window; break; }
+      }
     }
-    const start = Math.max(0, lo - 512 * 1024);
-    const lines = await read(start, Math.min(size - start, hi - start + 1024 * 1024));
     let matchingTurn = false;
     const matches = new Map<string, { text: string; at: number }>();
     for (const line of lines) {
