@@ -425,7 +425,10 @@ export class DingTalkChannel implements ChannelAdapter {
     } else output = await plain(["--text", messageText]);
     const result = outcome(output);
     const submitted = intent.text && intent.file?.kind !== "file" ? { ...base, sentText: intent.text } : base;
-    return result.success || result.pending ? delivery(result.data, submitted) : base;
+    if (result.success || result.pending) return delivery(result.data, submitted);
+    const code = result.error?.code;
+    const safeCode = (typeof code === "string" || typeof code === "number") && /^[A-Za-z0-9_.-]{1,64}$/.test(String(code)) ? String(code) : undefined;
+    return { ...base, reason: safeCode ? "dingtalk-send:" + safeCode : "dingtalk-send-unconfirmed" };
   }
 
   async status(receipt: DeliveryReceipt, signal?: AbortSignal): Promise<DeliveryReceipt> {

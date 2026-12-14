@@ -79,7 +79,7 @@ export class ChannelGateway {
     }
     const target = intent.replyTo && !this.store.message(channel, conversationId, intent.replyTo, true)
       ? { ...intent, replyTo: undefined } : intent;
-    const observed = await adapter.send(target).catch(() => uncertain);
+    const observed = await adapter.send(target).catch(() => ({ ...uncertain, reason: "channel-transport-no-receipt" }));
     const current = this.store.receipt(id);
     if (current?.messageId && !observed.messageId) return current;
     const awaitingId = !observed.messageId && (observed.state === "unknown" || observed.state === "pending");

@@ -390,3 +390,16 @@ test("old receipts recover from the exact native delivery envelope when console 
     assert.equal(await historicalFinalReply(dir, sessionId, operation, {...source,conversationId:"different"}, recordedAt), undefined);
   } finally { if (dirname(resolve(dir)) === root) await rm(dir, {recursive:true,force:true}); }
 });
+
+test("DingTalk preserves a bounded send diagnostic without copying provider error text or retrying unknown sends", async () => {
+  let calls = 0;
+  const adapter = new DingTalkChannel({ selfSenderId: "bot", transport: {
+    async *events() {},
+    async run() { calls++; return { ok: false, error: { code: "provider_timeout", message: "private provider diagnostic" } }; }
+  } });
+  const status = await adapter.send({id:"diagnostic",channel:"dingtalk",conversationId:"room",replyTo:"original",text:"Fixture reply."});
+  assert.equal(calls, 1);
+  assert.equal(status.state, "unknown");
+  assert.equal(status.reason, "dingtalk-send:provider_timeout");
+  assert.equal(JSON.stringify(status).includes("private provider diagnostic"), false);
+});
