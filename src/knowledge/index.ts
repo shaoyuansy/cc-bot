@@ -24,6 +24,7 @@ export interface Knowledge {
   skillsDir: string;
   operatorPrinciples: ReturnType<typeof openOperatorPrinciples>;
   readPrinciples(): Promise<readonly RolePrinciple[]>;
+  readContactsIndex(): Promise<string>;
   refreshIndexes(): Promise<void>;
   stageRouterMemory(changes: readonly RouterMemoryChange[]): Promise<void>;
   session(role: Role): SessionKnowledge;
@@ -31,7 +32,7 @@ export interface Knowledge {
 
 const memoryReadGuidance = "When prior conventions or known facts affect the decision, locate the matching entry with native Read or Grep on the shared memory index, then open only the relevant record.";
 const memoryWriteGuidance = "Maintain confirmed lasting team facts during the ordinary turn with native Read, Write or Edit. Search the index first: edit the matching entry when the fact changes and add an entry only for a genuinely new durable topic. Leave unchanged facts alone; keep temporary work and compaction handoffs in the conversation or task ledger. Start each indexed Markdown record with a # Title and a > one-line lookup description. Update the record, not the generated index.";
-const contactGuidance = "When a sender, form of address or responsible person matters, consult the private contact index and read the matching profile. Distinguish namesakes using verified actor IDs and evidence, not the same display name. Put only verified identity, responsibilities and lasting preferences in one Markdown file per person; link names or identities only when verified. Correct the same file with native Edit when the person corrects a fact. Temporary assignments belong in the task ledger; do not quote or attach the private profile in a channel.";
+const contactGuidance = "When a sender, form of address or responsible person matters, use the private contacts index supplied at session start; open the matching profile only if you need details beyond the index. Distinguish namesakes using verified actor IDs and evidence, not the same display name. Put only verified identity, responsibilities and lasting preferences in one Markdown file per person; link names or identities only when verified. Correct the same file with native Edit when the person corrects a fact. Temporary assignments belong in the task ledger; do not quote or attach the private profile in a channel.";
 
 const escapeLabel = (value: string) => value.replace(/[\\\[\]]/g, "\\$&");
 const markdownPath = (value: string) => value.replace(/[%<>?#]/g, encodeURIComponent);
@@ -199,10 +200,15 @@ export async function openKnowledge(dataDir: string): Promise<Knowledge> {
     await savePendingMemory();
   }
 
+  async function readContactsIndex() {
+    const index = await readFile(contactsIndexPath, "utf8").catch(() => "");
+    return index.split(/\r?\n/).filter(line => line.startsWith("- [")).join("\n");
+  }
+
   await refreshIndexes();
   return {
     memoryDir, memoryEntriesDir, memoryIndexPath, contactsDir, contactsEntriesDir, contactsIndexPath,
-    skillsDir, refreshIndexes, stageRouterMemory, readPrinciples: () => readPrinciples(principlesPath),
+    skillsDir, refreshIndexes, stageRouterMemory, readContactsIndex, readPrinciples: () => readPrinciples(principlesPath),
     operatorPrinciples: openOperatorPrinciples(dataDir),
     session(role) {
       const router = role === "router";
@@ -219,11 +225,10 @@ export async function openKnowledge(dataDir: string): Promise<Knowledge> {
             }] }],
             SessionStart: [{ matcher: "compact", hooks: [async () => {
               await refreshIndexes().catch(() => console.error("Knowledge index refresh failed"));
-              const index = await readFile(contactsIndexPath, "utf8").catch(() => "");
-              const rows = index.split(/\r?\n/).filter(line => line.startsWith("- ["));
-              return rows.length ? { hookSpecificOutput: {
+              const index = await readContactsIndex();
+              return index ? { hookSpecificOutput: {
                 hookEventName: "SessionStart",
-                additionalContext: "Current private contacts index. Use these lookup entries to find the matching profile.\n" + rows.join("\n")
+                additionalContext: "Refreshed private contacts index. Use this instead of older lookup entries.\n" + index
               } } : {};
             }] }]
           }),

@@ -449,6 +449,44 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     finally { await app.close(); }
   }
 });
+test("Router gets the index, but not profile bodies, in the first model request and after restart", { timeout: 60000 }, async t => {
+  const f = await fixture(t, () => ({ type: "tool_use", id: "toolu_contacts_reply", name: "StructuredOutput",
+    input: { action: "reply", text: "Fixture reply" } }));
+  const { openKnowledge } = await import("../src/knowledge/index.ts");
+  const { startService } = await import("../src/service.ts");
+  const knowledge = await openKnowledge(f.dataDir);
+  const summary = "alias-for-contact-index-fixture";
+  const fullBody = "full-profile-body-must-not-be-injected";
+  await writeFile(join(knowledge.contactsEntriesDir, "contact-fixture.md"), "# Person Fixture\n\n> " + summary + "\n\n" + fullBody);
+  let deliveredCount = 0;
+  const adapter: import("../src/channels/index.ts").ChannelAdapter = {
+    id: "fixture",
+    async send(intent) {deliveredCount++; return { id: intent.id, state: "sent", messageId: "reply-" + intent.id, channel: intent.channel, conversationId: intent.conversationId };}
+  };
+  const start = () => startService({ ...f, adapters: [adapter], console: { port: 0 } });
+  let service = await start();
+  const send = async (id: string) => {
+    const expected = deliveredCount + 1;
+    service.channels.receive({ channel: "fixture", conversationId: "index-fixture", messageId: id,
+      senderId: "person", kind: "message", text: "Who coordinates reviews?", occurredAt: Date.now(), revision: "1" });
+    for (let i = 0; i < 110 && (deliveredCount < expected || service.channels.store.pendingCount()); i++) await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(deliveredCount, expected);
+  };
+  try {
+    await send("initial-request");
+    await service.close();
+    service = await start();
+    await send("resumed-request");
+    const requests = f.requests.filter(request => JSON.stringify(request.system).includes("You are Router"));
+    assert.equal(requests.length, 2);
+    for (const request of requests) {
+      const system = JSON.stringify(request.system);
+      assert.match(system, /alias-for-contact-index-fixture/);
+      assert.ok(!system.includes(fullBody));
+    }
+  } finally { await service.close(); }
+});
+
 test("Router continues an open task through native foreground compaction and service restart", { timeout: 60000 }, async t => {
   const task = "fixture-release-R42";
   const decision = "defer publishing until smoke passes";
