@@ -48,6 +48,7 @@ type Decision = {
   instruction?: string;
   expectedAt?: string;
   outboundQuery?: string;
+  runtimeAccess?: boolean;
   channelHistory?: ControlLookup["channelHistory"];
   correction?: { receiptId: string; replacement?: string };
   artifact?: WorkArtifact;
@@ -76,6 +77,7 @@ const decisionSchema = {
     beforeCloseText: { type: "string",
       description: "For close only: a short acknowledgment sent before recording the closure, when the requester asks whether missing evidence is now readable and the original closure can proceed." },
     instruction: { type: "string" }, expectedAt: { type: "string" }, outboundQuery: { type: "string" },
+    runtimeAccess: { type: "boolean", description: "For a Control verification of current CC Bot access after a reported permission change or earlier denial. Checks current runtime settings and the linked workspace read, never reruns a denied command." },
     channelHistory: {
       type: "object", required: ["from", "to"], additionalProperties: false,
       description: "For a Control read-only lookup of this channel conversation, supply the requested time window as ISO timestamps with an explicit time zone. 'Today' in a Beijing conversation means midnight in UTC+08:00 to the request time.",
@@ -165,6 +167,7 @@ const dispatchGuide = [
   "For a progress question, combine the active request and its conversation or quote with matching task status, Work findings, review, and delivery receipts. Answer what's done and what's still needed. Ask Control to find missing facts across the available refs and keywords, not the requester to find task IDs. Distinguish live Work notes from checked results. If a fact is still missing, say which one. A question alone does not reopen Work.",
   "Own the next task decision. If any authorized implementation, verification or evidence lookup can be done now, start it with Work or Control, including read-only steps that do not depend on the remaining blocker. Do not ask the user to tell you to start again. Only record follow_up for an observed prerequisite, a real time condition, or assistance already requested; state what specifically remains.",
   approvalEvidenceGuide,
+  "A direct follow-up such as 'Try again' to a message saying access was denied is a request to recheck current access, not a status question. Use action control with runtimeAccess true to verify current configuration and an independent read of the linked Work workspace before replying. Set taskId when the quote chain links the prior task. Do this even if historic denial appears only in quoted text, not the current task record. After Control returns the result, do not repeat the verification or replay blocked commands. State what the current check verified and what it could not verify.",
   "For a continuation after a status check, treat the completed check as evidence, not as completion of the underlying work. Use available quoted history and the task ledger to identify what remains before asking for details.",
   "When the requester tells you to stop or set aside existing work and says they will decide or tell you when to pick it up (for example: 导入导出那几项任务先放一放，之后确定了再说), close the identified tasks now. Do not just reply, keep a follow-up timer, or schedule a check. This ends the current assignment without claiming the business work was delivered. Select taskId for one task or closeTaskIds for all matching tasks explicitly covered by the request. If the target is not clear from the evidence, ask Control to identify it before confirming closure. A request to wait for a stated time or prerequisite is follow_up instead. Later explicit continuation may reopen the original task.",
   "If the request directs an operation on an existing task but the target needs research, choose control and specify controlAction. Use close with a reason, follow_up with the full plan, work with the approved continuation or supplement in instruction, and delivered only to register an already confirmed final delivery. Control can resolve and apply the decision without asking you to repeat it. No controlAction for a status question.",
@@ -423,14 +426,15 @@ export class CCApplication {
         const candidateEvidence = candidates.map(x => x.evidence);
         const coverage = intent.channelHistory && !intent.operation ? [] : lookupCoverage(candidates.length), outbound = archive();
         const channelHistory = intent.channelHistory ? await this.#channelHistoryEvidence(source, intent.channelHistory) : [];
+        const runtime = intent.runtimeAccess && !intent.operation ? await this.#currentRuntimeEvidence(intent.taskId) : [];
         const lookup: Turn = {
           objective: intent.operation
             ? "Identify the one task for the already decided " + intent.operation.action +
               " operation. Return its recorded task ID and why it matches; if unclear, return the evidence without a task ID. " + intent.instruction
             : intent.instruction,
-          message: text, history, evidence: [reference, ...coverage, ...candidateEvidence, ...outbound, ...channelHistory]
+          message: text, history, evidence: [reference, ...coverage, ...candidateEvidence, ...outbound, ...channelHistory, ...runtime]
         };
-        const checks = intent.operation ? [] : [...new Set(intent.checks ?? [])].filter(check => Object.hasOwn(controlFocus, check));
+        const checks = intent.operation || intent.runtimeAccess ? [] : [...new Set(intent.checks ?? [])].filter(check => Object.hasOwn(controlFocus, check));
         const scope = { taskId: intent.taskId, traceId };
         const checked = checks.length > 1
           ? await this.#runControlTeam(lookup, checks, {
@@ -451,7 +455,7 @@ export class CCApplication {
         });
         const match = intent.operation ? checked.output as { taskId?: string; evidence?: string } | undefined : undefined;
         const taskId = candidates.find(({ task }) => task.id === match?.taskId)?.task.id;
-        result = { text: match?.evidence ?? checked.text, at: new Date().toISOString(), sessionId: checked.sessionId,
+        result = { text: [...runtime, match?.evidence ?? checked.text].join("\n"), at: new Date().toISOString(), sessionId: checked.sessionId,
           outcome: intent.operation ? taskId ? "matched" : "not-found" : "checked", taskId };
       } catch (error) {
         if (requestStopped(error)) throw error;
@@ -846,7 +850,7 @@ export class CCApplication {
       const selected = candidates.find(x => x.id === decision.taskId);
       this.channels.store.deferControl(entry.sequence, {
         taskId: selected?.id, outboundQuery: decision.outboundQuery, routerSessionId: this.#routerId, checks: decision.controlChecks,
-        channelHistory: decision.channelHistory,
+        channelHistory: decision.channelHistory, runtimeAccess: decision.runtimeAccess === true,
         operation: decision.controlAction === "close" ? { action: "close", reason: decision.text }
           : decision.controlAction === "follow_up" && decision.followUp ? { action: "follow_up", plan: decision.followUp }
           : decision.controlAction === "work" ? { action: "work", instruction: decision.instruction ?? entry.message.text, resultDelivery: decision.resultDelivery }
@@ -1023,6 +1027,15 @@ export class CCApplication {
       });
     }
     return [];
+  }
+
+  async #currentRuntimeEvidence(taskId?: string) {
+    const workspace = taskId ? this.#taskWorkspace(taskId) : this.#options.workspace;
+    const directory = await lstat(workspace).then(info => info.isDirectory(), () => false);
+    return [workPermissionEvidence,
+      directory ? "Fresh host probe: read metadata for the configured workspace directory successfully."
+        : "Fresh host probe: the configured workspace directory could not be read as a directory.",
+      "No shell command was run. Workspace metadata access does not establish Bash approval or completion of the original task."];
   }
 
   async #channelHistoryEvidence(source: SourceRef, range: NonNullable<ControlLookup["channelHistory"]>) {
