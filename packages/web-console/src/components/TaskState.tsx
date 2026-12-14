@@ -1,11 +1,11 @@
-import { RiCheckboxCircleLine, RiGroupLine, RiPulseLine, RiErrorWarningLine } from '@remixicon/react';
+import { RiCheckboxCircleLine, RiGroupLine, RiPulseLine, RiTimeLine, RiErrorWarningLine } from '@remixicon/react';
 import type { Task, TaskFollowUpPlan } from '../api';
 import { Badge } from './BoardPrimitives';
 
 export const taskStates = {
   running: {label: '执行中', icon: RiPulseLine},
   review: {label: '待复核', icon: RiCheckboxCircleLine},
-  'follow-up': {label: '待跟进', icon: RiCheckboxCircleLine},
+  'follow-up': {label: '等待中', icon: RiTimeLine},
   'peer-wait': {label: '内部协作', icon: RiGroupLine},
   finished: {label: '已完成', icon: RiCheckboxCircleLine},
 } as const;
@@ -59,7 +59,7 @@ export function TaskLifecycleGlyph({ presentation }: { presentation: TaskPresent
 
 export function TaskStateBadge({ state, showIcon = false }: { state: TaskState; showIcon?: boolean }) {
   const { label, icon: Icon } = taskStates[state];
-  return <Badge className={stateClass(state)} tone={state === 'running' ? 'info' : state === 'follow-up' ? 'success' : 'neutral'}>
+  return <Badge className={stateClass(state)} tone={state === 'running' ? 'info' : state === 'follow-up' ? 'warning' : state === 'finished' ? 'success' : 'neutral'}>
     {showIcon && state !== 'running' && <span className="task-state-badge-icon" aria-hidden="true"><Icon size={14} /></span>}
     {label}
   </Badge>;

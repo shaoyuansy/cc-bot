@@ -43,7 +43,7 @@ function taskLedgerLabel(row:Data) {
   const state=row.state??row.status;
   if(row.control==='cancelled'||state==='cancelled'||state==='closed')return '已关闭';
   if(state==='delivered'||typeof completion.goalDeliveredAt==='string')return '已交付';
-  if(row.pendingFollowUp===true||state==='follow-up')return '待跟进';
+  if(row.pendingFollowUp===true||state==='follow-up')return '等待中';
   if(state==='peer-wait'||row.lifecycleStage==='peer-wait')return '内部协作';
   if(row.pendingReview===true)return '待复核';
   if(state==='queued'||row.lifecycleStage==='queued')return '排队';
