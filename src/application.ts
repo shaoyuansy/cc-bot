@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { ControlCheck, ControlLookup, ControlLookupResult, ControlTaskOperation, InboxEntry, DeliveryReceipt, MessageCorrection, ChannelGateway, ReceivedAttachment } from "./channels/index.ts";
+import type { ControlCheck, ControlLookup, ControlLookupResult, ControlTaskOperation, InboxEntry, DeliveryReceipt, MessageCorrection, ChannelGateway, ReceivedAttachment, InboundMessage } from "./channels/index.ts";
 import { localReplyTo } from "./channels/values.ts";
 import { unavailableDeliveryChannelEventId } from "./ledger/index.ts";
 import type { DueNotice, FollowUp, Receipt, RecordedReceipt, SourceRef, Task, TaskLedger, WorkArtifact } from "./ledger/index.ts";
@@ -33,6 +33,7 @@ export interface ApplicationOptions extends Omit<RoleRunOptions, "role" | "resum
 
 type Assistance = {
   recipientRef: SourceRef;
+  ownerRef?: SourceRef;
   text: string;
   replyTo?: string;
   nextStep: string;
@@ -112,8 +113,13 @@ const decisionSchema = {
           properties: { channel: { type: "string" }, conversationId: { type: "string" }, messageId: { type: "string" } },
           additionalProperties: false
         },
+        ownerRef: {
+          type: "object", required: ["channel", "conversationId", "messageId"],
+          description: "Only when a different task owner is identified in authorized task-linked channel evidence. Otherwise omit; the original requester is notified.",
+          properties: { channel: { type: "string" }, conversationId: { type: "string" }, messageId: { type: "string" } }, additionalProperties: false
+        },
         text: { type: "string" }, replyTo: { type: "string" },
-        nextStep: { type: "string" }, checkAt: { type: "string" }
+        nextStep: { type: "string" }, checkAt: { type: "string", description: "Estimated deadline for receiving this assistance, as an ISO timestamp with timezone. It is not a recurring check." }
       }, additionalProperties: false
     }
   }, additionalProperties: false
@@ -213,7 +219,7 @@ const dispatchGuide = [
   "For an existing task, apply supplements or changes to the same Work. Set text only if acknowledgment, a useful change in plan, or a focused question is warranted. Related consecutive supplements need not each get a reply; choose ignore for chatter or updates that need no action. Ask about a concrete blocking question when it first matters rather than waiting.",
   "When you discover that you sent a wrong message in this conversation, correct it promptly without waiting for someone to ask. Use correct with the observed Bot receiptId to retract alone, or include replacement when the conversation still needs a corrected reply. Use control with outboundQuery (a phrase or the empty string for recent sends) when the target was not quoted. Only the channel can confirm recall; never claim success from an unsupported or unconfirmed result.",
   "Bot tasks do not belong to a conversation. Use task facts to match, not sender or origin. An internal match does not authorize quoting or sending another conversation's records. Reply to the source that asked.",
-  "Use assist to ask a person for help, even before Work starts. Copy that person's exact recipientRef from observed channel evidence in a conversation already linked to the task (the current conversation for a new task). Choose replyTo separately when a quote is useful. The channel confirms delivery before the person wait is recorded.",
+  "Use assist to ask a person for help, even before Work starts. Copy that person's exact recipientRef from observed channel evidence in a conversation already linked to the task (the current conversation for a new task). Send the concrete help request in the linked private chat or mention the named person in the linked group. Choose replyTo separately when a quote is useful. Estimate a single reasonable assistance deadline in checkAt; the host includes it in the message. Supply ownerRef only for a separately identified task owner. The channel confirms delivery before the person wait is recorded. At the deadline, inspect the response evidence and either continue the original task or close and notify the owner; do not extend the same wait.",
   "Use follow_up for a time, prerequisite, or already-confirmed assistance receipt, with the actual next step, assignee, and check time. When a timed prerequisite check finds no change, keep the dependency and set the next check time."
 ].join("\n");
 const workArtifactGuide = 'If completing a file for delivery, append one plain final line <work-artifact>{"name":"relative/path","kind":"file"}</work-artifact> to your result, using the exact path relative to this task workspace and kind "image" for an image. Omit the line for a text-only result or scratch files.';
@@ -643,6 +649,10 @@ export class CCApplication {
     const notice = this.ledger.nextDue(at, taskId => this.#inFlight.has(taskId));
     if (!notice) return;
     let task = notice.taskId ? this.ledger.task(notice.taskId) : undefined;
+    if (task && notice.kind === "follow-up" && notice.plan.kind === "person") {
+      await this.#settleAssistanceDeadline(task, notice);
+      return notice;
+    }
     if (notice.kind === "interruption" && notice.reason === "review-decision-missing" && task?.phase === "completed" && task.review?.accepted && task.work && !task.followUp) {
       if (this.#inFlight.has(task.id)) return;
       const pending = task;
@@ -730,6 +740,70 @@ export class CCApplication {
     else if (task?.source && decision.action === "reply" && decision.text) await this.#reply(task.source, decision.text, notice.id, task);
     this.ledger.acknowledgeDue(notice);
     return notice;
+  }
+
+  async #settleAssistanceDeadline(task: Task, notice: Extract<DueNotice, {kind: "follow-up"}>) {
+    if (notice.plan.kind !== "person") return;
+    const followUpId = task.followUp?.eventId;
+    const receipt = this.ledger.receipt(notice.plan.receiptId);
+    const request = receipt?.assistance;
+    const until = Date.parse(notice.plan.checkAt);
+    const from = Math.min(Date.parse(request?.requestedAt ?? receipt?.at ?? notice.plan.checkAt), until);
+    const candidates = new Map<string, InboundMessage>();
+    let coverage = "The assistance target or channel history was unavailable; only received records can be verified.";
+    if (request && receipt?.messageId && receipt.recipientId) {
+      for (const row of this.channels.store.assistanceCandidates(
+        request.channel, request.conversationId, receipt.recipientId, from, until, receipt.messageId)) candidates.set(row.messageId, row);
+      const history = await this.channels.readHistory(request, from, until + 1).catch(() => undefined);
+      if (history) {
+        coverage = "Checked the recorded assistance conversation through the deadline.";
+        for (const row of history) {
+          if (row.channel === request.channel && row.conversationId === request.conversationId && row.kind === "message" && !row.own && row.senderId === receipt.recipientId
+              && row.occurredAt >= from && row.occurredAt <= until) {
+            const current = this.channels.store.message(row.channel, row.conversationId, row.messageId, true);
+            if (current?.disposition) continue;
+            if (current) candidates.set(row.messageId, current.message);
+            else if (!candidates.has(row.messageId)) candidates.set(row.messageId, row);
+          }
+        }
+      }
+    }
+    const observed = [...candidates.values()]
+      .sort((a,b) => Number(localReplyTo(b) === receipt?.messageId) - Number(localReplyTo(a) === receipt?.messageId) || b.occurredAt - a.occurredAt)
+      .slice(0, 24);
+    const facts = observed.map(row => "Assistance response candidate: " + JSON.stringify({
+      source: {channel:row.channel, conversationId:row.conversationId, messageId:row.messageId},
+      occurredAt: new Date(row.occurredAt).toISOString(), directlyQuotesRequest: localReplyTo(row) === receipt?.messageId,
+      text: row.text.slice(0, 1600), attachments: row.attachments?.length ?? 0
+    }));
+    this.#event("patrol.handoff", "Assistance deadline handed to Router", "router", task.id, undefined, {traceId: notice.id});
+    const decision = await this.#askRouter({
+      task: task.id,
+      objective: "The one assistance deadline has arrived. The host checked the named recipient's recorded conversation. Assess whether any candidate actually supplies the requested assistance; unrelated replies, acknowledgments, and promises are not the information. If a useful response was provided by the deadline, return work with a concrete continuation of the original task. Otherwise return close with blockedReport. Do not extend the wait or send another reminder. If history was unavailable, say no usable response was verified, not that the person definitely never replied.",
+      message: JSON.stringify(notice),
+      currentFacts: [coverage, ...facts],
+      evidence: [describe(task)]
+    }, undefined, {taskId: task.id, traceId: notice.id}).catch(error => {
+      if (requestStopped(error)) return undefined;
+      throw error;
+    });
+    const current = this.ledger.task(task.id);
+    if (!current || current.followUp?.eventId !== followUpId || this.#inFlight.has(task.id)) return;
+    if (observed.length && decision?.action === "work" && decision.instruction?.trim()) {
+      this.#startWork(current, decision.instruction, undefined, undefined, notice.id,
+        undefined, undefined, [], undefined, undefined, facts);
+    } else {
+      const when = this.#assistanceDeadlineLabel(notice.plan.checkAt);
+      const baseline = "协助截止时间（" + when + "）已到，现有记录没有核实到能继续处理的协助信息。本轮任务结案，问题本身尚未解决。";
+      await this.#reportAssistanceBlocker(current, observed.length && decision?.blockedReport?.trim() || baseline,
+        notice.id, notice.id, "外部协助到期，未确认收到所需信息。", request?.ownerRef);
+    }
+    this.ledger.acknowledgeDue(notice);
+  }
+
+  #assistanceDeadlineLabel(checkAt: string) {
+    return new Intl.DateTimeFormat("zh-CN", {timeZone:"Asia/Shanghai", year:"numeric", month:"2-digit",
+      day:"2-digit", hour:"2-digit", minute:"2-digit", hourCycle:"h23"}).format(new Date(checkAt)) + "（北京时间）";
   }
 
   async waitForWork() {
@@ -1326,17 +1400,19 @@ export class CCApplication {
     return [...people];
   }
 
-  async #reportAssistanceBlocker(task: Task, text: string, operation: string, traceId?: string, reason?: string) {
+  async #reportAssistanceBlocker(task: Task, text: string, operation: string, traceId?: string, reason?: string, ownerRef?: SourceRef) {
     const current = this.ledger.task(task.id) ?? task;
     if (current.phase === "closed" || current.phase === "delivered") return;
-    const reply = current.source && await this.#reply(current.source, text, operation + ":blocked-report", current, false, undefined, traceId);
-    const reportState = !current.source ? "（无原始回复渠道）" :
+    const owner = ownerRef && this.#observedRecipient(ownerRef);
+    const target = owner ? ownerRef : current.source;
+    const reply = target && await this.#reply(target, text, operation + ":blocked-report", current, false, undefined, traceId, owner ? [owner.senderId] : undefined);
+    const reportState = !target ? "（无原始回复渠道）" :
       reply?.state === "sent" && reply.messageId ? "" : "（原路汇报未确认送达，见回执）";
     this.ledger.record(task.id, { id: operation + ":blocked-close", kind: "close", reason: (reason?.trim() || text.trim()) + reportState });
   }
 
   async #assist(task: Task, source: SourceRef, request: Assistance, operation: string, traceId?: string) {
-    const { recipientRef, text, replyTo, nextStep, checkAt } = request;
+    const { recipientRef, ownerRef, text, replyTo, nextStep, checkAt } = request;
     const { channel, conversationId } = recipientRef;
     const recipientId = task.sources.some(scope => scope.channel === channel && scope.conversationId === conversationId)
       ? this.#observedRecipient(recipientRef)?.senderId : undefined;
@@ -1346,15 +1422,19 @@ export class CCApplication {
         operation, traceId);
       return;
     }
+    const existing = this.ledger.receipt(operation);
+    const deadline = existing?.assistance?.checkAt ?? new Date(checkAt).toISOString();
+    const owner = ownerRef && task.sources.some(scope => inConversation(scope, ownerRef)) && this.#observedRecipient(ownerRef);
     const pending = this.ledger.recordReceipt({
       id: operation, taskId: task.id, source, outcome: "unknown", purpose: "assistance", recipientId,
-      assistance: { channel, conversationId, nextStep: nextStep.trim(), checkAt: new Date(checkAt).toISOString() }
+      assistance: existing?.assistance ?? { channel, conversationId, nextStep: nextStep.trim(), checkAt: deadline,
+        requestedAt: new Date().toISOString(), ...(owner && {ownerRef}) }
     });
     if (pending.outcome !== "unknown") return;
     this.#event("channel.send", "Channel assistance send requested", "router", task.id, undefined,
       { id: "send:" + operation, traceId });
-    const receipt = await this.channels.send({ id: operation, channel, conversationId, text, replyTo,
-      mentions: [recipientId] });
+    const receipt = await this.channels.send({ id: operation, channel, conversationId,
+      text: text.trim() + "\n\n预计协助截止：" + this.#assistanceDeadlineLabel(deadline) + "。", replyTo, mentions: [recipientId] });
     this.#observeAssistance(pending, receipt);
   }
 
@@ -1563,7 +1643,7 @@ export class CCApplication {
   #startWork(task: Task | Pick<Task, "id" | "title" | "closure">, instruction: string, handoff?: PeerHandoff,
     attachments?: string[], traceId?: string, onStarted?: () => void, startEventId?: string,
     currentRequests: readonly InboxEntry[] = [], schedule?: Extract<DueNotice, { kind: "schedule" }>,
-    inheritedProgressRequest?: WorkProgressRequest): Promise<void> {
+    inheritedProgressRequest?: WorkProgressRequest, assistanceFacts: readonly string[] = []): Promise<void> {
     return this.#trackWork(task.id, async hasLaterWork => {
       const current = schedule ? this.ledger.startScheduledWork(schedule, task)
         : this.ledger.task(task.id) ?? ("phase" in task ? task : undefined);
@@ -1621,7 +1701,7 @@ export class CCApplication {
         workResult = await this.#role("work", {
           objective: instruction, message, task: task.id, attachments: workAttachments, citations: sources.map(requestReference),
           history: [...carriedRequirements, ...new Set(sources.flatMap(entry => this.#sourceHistory(entry)))],
-          currentFacts: priorFacts,
+          currentFacts: [...priorFacts, ...assistanceFacts],
           evidence: [
             ...(current.interruption ? ["Recorded work interruption: " + JSON.stringify(current.interruption)] : []),
             ...(current.interruption?.reason === "unknown-effect"
@@ -1890,7 +1970,7 @@ export class CCApplication {
   }
 
   async #reply(source: SourceRef, text: string, operation: string, task?: Task, delivery = false,
-    file?: {path:string;kind:"image"|"file"}, traceId?: string) {
+    file?: {path:string;kind:"image"|"file"}, traceId?: string, mentions?: string[]) {
     if (task) this.ledger.recordReceipt({
       id: operation, taskId: task.id, source, outcome: "unknown",
       ...(delivery && { final: true, workEventId: task.work?.eventId, fileAttached: file !== undefined })
@@ -1899,7 +1979,7 @@ export class CCApplication {
       { id: "send:" + operation, traceId });
     const receipt = await this.channels.send({
       id: operation, channel: source.channel, conversationId: source.conversationId,
-      text, replyTo: source.messageId, ...(delivery ? {} : { replySourceId: source.messageId }), ...(file && { file })
+      text, replyTo: source.messageId, ...(delivery ? {} : { replySourceId: source.messageId }), ...(file && { file }), ...(mentions && {mentions})
     });
     const state = receipt.state === "pending" ? "prepared" : receipt.state === "sent" ? "sent"
       : receipt.state === "failed" ? "failed" : "unknown";
