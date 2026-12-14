@@ -557,7 +557,8 @@ export class TaskLedger {
     });
   }
 
-  nextDue(at?: string, hasActiveWork?: (taskId: string) => boolean, alreadyTried?: ReadonlySet<string>): DueNotice | undefined {
+  nextDue(at?: string, hasActiveWork?: (taskId: string) => boolean, alreadyTried?: ReadonlySet<string>,
+    eligible?: (notice: DueNotice) => boolean): DueNotice | undefined {
     if (this.modelAvailability() !== "available") return undefined;
     const now = timestamp(at);
     const unresolved: DueNotice[] = [];
@@ -612,7 +613,8 @@ export class TaskLedger {
     }
     const suspension = this.#db.prepare("SELECT 1 FROM due_suspensions WHERE id=?");
     return unresolved.sort((a, b) => a.dueAt.localeCompare(b.dueAt))
-      .find(notice => !alreadyTried?.has(notice.id) && !acknowledgement.get(notice.id) && !suspension.get(notice.id));
+      .find(notice => !alreadyTried?.has(notice.id) && !acknowledgement.get(notice.id) && !suspension.get(notice.id) &&
+        (!eligible || eligible(notice)));
   }
 
   suspendDue(notice: Pick<DueNotice, "id">, reason: "refused" | "invalid-request"): void {

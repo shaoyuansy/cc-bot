@@ -283,6 +283,7 @@ const taskIdentity = ({ id, title, phase, updatedAt }: Task) => ({ id, title, st
 const normalized = (text: string) => text.normalize("NFKC").toLowerCase();
 
 const intakeWindow = 15;
+const patrolConcurrency = 4;
 const batchObjective =
   "Process this numbered batch of messages from one conversation together, in input order. " +
   "Return action=batch and one decision per position you can resolve now. Omit a position whose decision needs the actual outcome of an earlier position; it will be processed with the already recorded facts. " +
@@ -689,6 +690,7 @@ export class CCApplication {
     let failure: unknown;
     await this.#trackWork(task.id, async () => {
       try {
+        if (!this.#available()) return;
         const current = this.ledger.task(task.id);
         if (!current?.sessions.work) return;
         const result = await this.#role("work", { ...turn, task: task.id }, {
@@ -705,19 +707,87 @@ export class CCApplication {
   }
 
   readonly #patrolAttempted = new Set<string>();
+  readonly #patrolInFlight = new Map<string, Promise<DueNotice | undefined>>();
+  readonly #patrolTasks = new Set<string>();
+  #routerPatrols = 0;
+  #estimatePatrol?: Promise<void>;
+
+  #leadForPatrol(notice: DueNotice, task: Task | undefined) {
+    return task?.sessions.work && !(notice.kind === "interruption" &&
+      ["assistance-unconfirmed", "assistance-failed", "delivery-failed", "refused"].includes(notice.reason)) ? task : undefined;
+  }
+
+  #patrolTaskActive(taskId: string) {
+    return this.#inFlight.has(taskId) || this.#patrolTasks.has(taskId);
+  }
+
+  #nextPatrol(at: string | undefined, restartRound: boolean, prioritizeInbox: boolean) {
+    const active = (taskId: string) => this.#patrolTaskActive(taskId);
+    const eligible = (notice: DueNotice) => {
+      if (this.#patrolInFlight.has(notice.id) || (notice.taskId && active(notice.taskId))) return false;
+      const task = notice.taskId ? this.ledger.task(notice.taskId) : undefined;
+      return !!this.#leadForPatrol(notice, task) || (this.#routerPatrols === 0 && (!prioritizeInbox || !this.#busy));
+    };
+    let notice = this.ledger.nextDue(at, active, this.#patrolAttempted, eligible);
+    if (!notice && restartRound && this.#patrolAttempted.size) {
+      this.#patrolAttempted.clear();
+      notice = this.ledger.nextDue(at, active, undefined, eligible);
+    }
+    return notice;
+  }
+
+  #startPatrol(notice: DueNotice, at?: string): Promise<DueNotice | undefined> {
+    // Hold the reservation through Control, the final decision, and dispatch;
+    // a model turn by itself only reserves Work while that one turn is active.
+    const taskId = notice.taskId;
+    const usesRouter = !this.#leadForPatrol(notice, taskId ? this.ledger.task(taskId) : undefined);
+    if (usesRouter) this.#routerPatrols++;
+    if (taskId) this.#patrolTasks.add(taskId);
+    this.#patrolAttempted.add(notice.id);
+    const running = Promise.resolve().then(() => this.#applyPatrol(notice, at)).finally(() => {
+      if (usesRouter) this.#routerPatrols--;
+      if (taskId) this.#patrolTasks.delete(taskId);
+      this.#patrolInFlight.delete(notice.id);
+    });
+    this.#patrolInFlight.set(notice.id, running);
+    return running;
+  }
+
+  #dispatchEstimate(at?: string, avoidTask?: string) {
+    if (this.#estimatePatrol) return;
+    const estimate = this.ledger.nextEstimateDue(at, taskId => this.#patrolTaskActive(taskId) || taskId === avoidTask);
+    if (estimate) this.#estimatePatrol = this.#trackWork(estimate.taskId, () => this.#reportEstimate(estimate, at), true)
+      .finally(() => { this.#estimatePatrol = undefined; });
+  }
 
   async patrol(at?: string): Promise<DueNotice | undefined> {
-    const active = (taskId: string) => this.#inFlight.has(taskId);
-    let notice = this.ledger.nextDue(at, active, this.#patrolAttempted);
-    if (!notice && this.#patrolAttempted.size) {
-      this.#patrolAttempted.clear();
-      notice = this.ledger.nextDue(at, active);
+    if (!this.#available() || this.#patrolInFlight.size >= patrolConcurrency) return;
+    const notice = this.#nextPatrol(at, true, false);
+    this.#dispatchEstimate(at, notice?.taskId);
+    if (notice) return this.#startPatrol(notice, at);
+  }
+
+  dispatchPatrol(at?: string): void {
+    if (!this.#available()) return;
+    for (let first = true; this.#patrolInFlight.size < patrolConcurrency; first = false) {
+      const notice = this.#nextPatrol(at, first, true);
+      if (!notice) break;
+      void this.#startPatrol(notice, at).catch(() => {
+        if (this.#available()) this.#event("patrol.failed", "Ledger patrol failed", undefined, notice.taskId, undefined,
+          { state: "failed", traceId: notice.id });
+      });
     }
-    const estimate = this.ledger.nextEstimateDue(at, taskId => active(taskId) || taskId === notice?.taskId);
-    if (estimate) this.#trackWork(estimate.taskId, () => this.#reportEstimate(estimate, at), true);
-    if (!notice) return;
-    this.#patrolAttempted.add(notice.id);
-    let task = notice.taskId ? this.ledger.task(notice.taskId) : undefined;
+    this.#dispatchEstimate(at);
+  }
+
+  async waitForPatrol(): Promise<void> {
+    while (this.#patrolInFlight.size || this.#estimatePatrol)
+      await Promise.allSettled([...this.#patrolInFlight.values(), this.#estimatePatrol]);
+  }
+
+  async #applyPatrol(notice: DueNotice, at?: string): Promise<DueNotice | undefined> {
+    if (!this.#available()) return;
+    const task = notice.taskId ? this.ledger.task(notice.taskId) : undefined;
     if (task && notice.kind === "follow-up" && notice.plan.kind === "person") {
       try {
         await this.#settleAssistanceDeadline(task, notice);
@@ -730,7 +800,7 @@ export class CCApplication {
       if (this.#inFlight.has(task.id)) return;
       const pending = task;
       await this.#trackWork(pending.id, async () => {
-        if (this.ledger.currentDueTask(notice)) await this.#finishWork(pending, notice.id);
+        if (this.#available() && this.ledger.currentDueTask(notice)) await this.#finishWork(pending, notice.id);
       });
       return notice;
     }
@@ -757,8 +827,7 @@ export class CCApplication {
         ...(task?.review?.reason ? ["Latest Review scope: " + task.review.reason] : []),
         ...(prerequisite ? ["Prerequisite: " + describe(prerequisite)] : [])]
     };
-    const owner = task?.sessions.work && !assistanceGap &&
-      !(notice.kind === "interruption" && (notice.reason === "delivery-failed" || notice.reason === "refused")) ? task : undefined;
+    const owner = this.#leadForPatrol(notice, task);
     const ask = (input: Turn) => owner ? this.#askTaskLead(owner, input, notice.id)
       : this.#askRouter<Decision>(input, undefined, { taskId: task?.id, traceId: notice.id });
     let decision: Decision | undefined;
@@ -767,6 +836,7 @@ export class CCApplication {
       this.#event("patrol.handoff", owner ? "Ledger notice handed to the original task Lead" : "Ledger notice handed to Router",
         owner ? "work" : "router", task?.id, undefined, { traceId: notice.id });
       decision = await ask(turn);
+      if (!this.#available()) return notice;
       if (task && decision?.action === "control") {
         const current = this.ledger.task(task.id) ?? task;
         const source = current.source;
@@ -781,6 +851,7 @@ export class CCApplication {
             ...(original && !original.disposition ? ["Original request text: " + original.message.text] : [])],
           citations: original && !original.disposition ? [requestReference(original)] : source ? [JSON.stringify(source)] : []
         }, { taskId: task.id, resume: owner ? current.sessions.control : undefined });
+        if (!this.#available()) return notice;
         dueControlFacts = facts.text;
         decision = await ask({
           ...turn,
@@ -794,7 +865,7 @@ export class CCApplication {
       if (!this.#recordPatrolRejection(notice, error)) throw error;
       return notice;
     }
-    if (!decision || (notice.kind !== "schedule" && !this.ledger.currentDueTask(notice))) return notice;
+    if (!this.#available() || !decision || (notice.kind !== "schedule" && !this.ledger.currentDueTask(notice))) return notice;
     if (assistanceGap && task && notice.kind === "interruption") {
       if (this.ledger.task(task.id)?.interruption?.eventId !== assistanceGap.eventId) {
         this.ledger.acknowledgeDue(notice);
@@ -855,6 +926,7 @@ export class CCApplication {
   }
 
   async #reportEstimate(notice: EstimateDue, at?: string) {
+    if (!this.#available()) return;
     const current = this.ledger.currentEstimate(notice);
     if (!current?.task.sessions.work) return;
     const operation = notice.id + ":reply";
@@ -878,7 +950,7 @@ export class CCApplication {
     }
     const output = result.output as {text?: string; expectedAt?: string} | undefined;
     let reply = output?.text?.trim() || result.text.trim();
-    if (!reply || !this.ledger.currentEstimate(notice)) return;
+    if (!this.#available() || !reply || !this.ledger.currentEstimate(notice)) return;
     const raw = output?.expectedAt?.trim();
     const time = raw && /(?:Z|[+-]\d{2}:\d{2})$/i.test(raw) ? Date.parse(raw) : NaN;
     const revised = time > Math.max(Date.parse(notice.expectedAt), at ? Date.parse(at) : Date.now()) ? new Date(time).toISOString() : undefined;
@@ -888,6 +960,7 @@ export class CCApplication {
   }
 
   #recordPatrolRejection(notice: DueNotice, error: unknown) {
+    if (!this.#available()) return true;
     if (!requestStopped(error)) return false;
     const refused = wasRefused(error);
     this.ledger.suspendDue(notice, refused ? "refused" : "invalid-request");
@@ -924,6 +997,7 @@ export class CCApplication {
         }
       }
     }
+    if (!this.#available()) return;
     const observed = [...candidates.values()]
       .sort((a,b) => Number(localReplyTo(b) === receipt?.messageId) - Number(localReplyTo(a) === receipt?.messageId) || b.occurredAt - a.occurredAt)
       .slice(0, 24);
@@ -944,7 +1018,7 @@ export class CCApplication {
     };
     const decision = observed.length ? await (owner ? this.#askTaskLead(task, turn, notice.id)
       : this.#askRouter<Decision>(turn, undefined, { taskId: task.id, traceId: notice.id })) : undefined;
-    if (observed.length && !decision) return;
+    if (!this.#available() || (observed.length && !decision)) return;
     const current = this.ledger.task(task.id);
     if (!current || current.followUp?.eventId !== followUpId || this.#inFlight.has(task.id)) return;
     if (observed.length && decision?.action === "work" && decision.instruction?.trim()) {
