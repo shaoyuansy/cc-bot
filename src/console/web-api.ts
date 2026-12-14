@@ -285,8 +285,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         throw error;
       }
     }
-    // The legacy edit form is also the UI for managed subscriptions. Only their
-    // display name is writable in this deployment; provider bindings are unchanged.
+    // Edit the saved room name and outbound consent without changing its provider binding.
     const dingtalkDetail = /^\/channels\/dingtalk\/([^/]+)$/.exec(path);
     if (dingtalkDetail && (get || method === "PATCH")) {
       const id = decodeURIComponent(dingtalkDetail[1]!);
@@ -302,12 +301,15 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const conversationType = added?.conversationType ?? (room.kind === "direct" ? "chat" : "chat-room");
       const targetKind = added?.targetKind ?? "id";
       const target = added?.target ?? (typeof room.peerId === "string" && conversationType === "chat" ? room.peerId : conversationId);
-      const writesAuthorized = !added && typeof adapters.find(adapter => adapter.id === "dingtalk")?.send === "function";
-      const describe = (aliases: Record<string, string>) => ({
+      const config = options.dingtalkSubscriptions;
+      const describe = (aliases: Record<string, string>) => {
+        const writesAuthorized = config?.writesAuthorized(conversationId) ?? (!added && typeof adapters.find(adapter => adapter.id === "dingtalk")?.send === "function");
+        return {
         channelId: id, name: aliases[aliasKey] ?? (added ? added.name ?? "" : roomName("dingtalk", conversationId)), conversationType,
-        targetKind, target, writesAuthorized,
+        targetKind, target, writesAuthorized, writesEditable: !!config,
         version: revisionOf(JSON.stringify([id, targetKind, target, conversationType, writesAuthorized, aliases[aliasKey] ?? null]))
-      });
+        };
+      };
       if (get) return ok(describe(await names()));
       const next = await body();
       const action = renamePending.then(async () => {
@@ -315,19 +317,24 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         const before = describe(aliases);
         if (next.expectedVersion !== before.version) return webError(409, "DINGTALK_CHANNEL_VERSION_CONFLICT");
         if (next.conversationType !== conversationType || next.targetKind !== targetKind || next.target !== target ||
-            next.writesAuthorized !== writesAuthorized) return webError(400, "CHANNEL_CONFIGURATION_UNAVAILABLE");
+            typeof next.writesAuthorized !== "boolean" || (!config && next.writesAuthorized !== before.writesAuthorized))
+          return webError(400, "CHANNEL_CONFIGURATION_UNAVAILABLE");
         if (typeof next.name !== "string" || next.name.length > 80 || next.name.includes("\0"))
           return webError(400, "SETTINGS_INPUT_INVALID");
         const label = next.name.trim();
-        const changed = label !== before.name;
-        if (changed) {
+        const nameChanged = label !== before.name;
+        const authorizationChanged = await config?.setWritesAuthorized(conversationId, next.writesAuthorized).catch(error => {
+          if (error instanceof DingTalkConfigError) return webError(error.status, error.code);
+          throw error;
+        });
+        if (nameChanged) {
           if (label) aliases[aliasKey] = label;
           else delete aliases[aliasKey];
           await writeFile(namesFile, JSON.stringify(aliases), { mode: 0o600 });
         }
         const detail = describe(aliases);
         const parent = (await listChannels()).find(row => row.channelId === "dingtalk")!;
-        return ok({ ok: true, changed, restartRequired: false, liveApplied: true, detail: {...detail, name: changed && !label ? "" : detail.name},
+        return ok({ ok: true, changed: nameChanged || authorizationChanged === true, restartRequired: false, liveApplied: true, detail: {...detail, name: nameChanged && !label ? "" : detail.name},
           channel: {...parent, channelId: id, name: detail.name, conversationType, savedVersion: detail.version,
             runningVersion: detail.version, restartRequired: false, liveApplied: true} });
       });

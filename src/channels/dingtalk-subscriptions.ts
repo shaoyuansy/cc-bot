@@ -12,6 +12,8 @@ type Selection = {
   writesAuthorized: false;
 };
 
+type OutboundAuthorization = { account: string; conversationId: string; authorized: boolean };
+
 type Saved = Selection & {
   account: string;
   subscription: ScopedDingTalkSubscription;
@@ -49,10 +51,11 @@ function readRow(value: unknown): Saved {
 
 export type DingTalkSubscriptionConfig = Awaited<ReturnType<typeof openDingTalkSubscriptions>>;
 
-export async function openDingTalkSubscriptions(directory: string, account: string, adapter: Pick<DingTalkChannel,"resolveSubscription"|"registerReceiveOnly">,
+export async function openDingTalkSubscriptions(directory: string, account: string, adapter: Pick<DingTalkChannel,"resolveSubscription"|"registerReceiveOnly"|"setOutboundAuthorization">,
   existing: readonly DingTalkSubscription[]) {
   await mkdir(directory, {recursive: true});
   const path = join(directory, "dingtalk-web-subscriptions.json");
+  const outboundPath = join(directory, "dingtalk-outbound-authorizations.json");
   const existingRooms = new Set(existing.flatMap(row => "conversationId" in row ? [row.conversationId] : []));
   const isOverlapping = (row: ScopedDingTalkSubscription) => existingRooms.has(row.conversationId) ||
     existing.some(other => (other.kind === "all-group" && row.kind === "group") || (other.kind === "all-direct" && row.kind === "direct"));
@@ -66,11 +69,27 @@ export async function openDingTalkSubscriptions(directory: string, account: stri
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     stored = [];
   }
+  let overrides: OutboundAuthorization[] = [];
+  try {
+    const rows: unknown = JSON.parse(await readFile(outboundPath, "utf8"));
+    if (!Array.isArray(rows) || !rows.every(row => valid(row) && typeof row.account === "string"
+        && typeof row.conversationId === "string" && typeof row.authorized === "boolean"))
+      throw Error("Invalid DingTalk outbound authorizations");
+    overrides = rows;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const isKnown = (conversationId: string) => existingRooms.has(conversationId)
+    || stored.some(row => current(row) && row.subscription.conversationId === conversationId);
+  const writesAuthorized = (conversationId: string) => overrides.find(row =>
+    row.account === account && row.conversationId === conversationId)?.authorized ?? existingRooms.has(conversationId);
   const active = new Set<string>();
   let listener: ((row: Saved) => void) | undefined;
   let queue: Promise<unknown> = Promise.resolve();
   // Enforce receive-only before the app or the Web console can process messages.
   for (const row of stored.filter(current)) adapter.registerReceiveOnly(row.subscription);
+  for (const row of overrides) if (row.account === account && isKnown(row.conversationId))
+    adapter.setOutboundAuthorization(row.conversationId, row.authorized);
   const start = (row: Saved) => {
     if (listener && !active.has(row.channelId)) {
       listener(row);
@@ -79,6 +98,27 @@ export async function openDingTalkSubscriptions(directory: string, account: stri
   };
   return {
     rows: () => stored.filter(current),
+    writesAuthorized,
+    setWritesAuthorized(conversationId: string, authorized: boolean) {
+      const action = queue.then(async () => {
+        if (!isKnown(conversationId)) throw new DingTalkConfigError(404, "CHANNEL_NOT_FOUND");
+        if (authorized === writesAuthorized(conversationId)) return false;
+        const next = overrides.filter(row => row.account !== account || row.conversationId !== conversationId);
+        next.push({ account, conversationId, authorized });
+        const temp = outboundPath + "." + randomUUID() + ".tmp";
+        try {
+          await writeFile(temp, JSON.stringify(next), { mode: 0o600, flag: "wx" });
+          await rename(temp, outboundPath);
+        } catch {
+          throw new DingTalkConfigError(503, "DINGTALK_CHANNEL_STORE_UNAVAILABLE");
+        } finally { await unlink(temp).catch(() => {}); }
+        overrides = next;
+        adapter.setOutboundAuthorization(conversationId, authorized);
+        return true;
+      });
+      queue = action.catch(() => {});
+      return action;
+    },
     isLive: (row: Saved) => active.has(row.channelId),
     start(listen: (row: Saved) => void) {
       if (listener) return;
@@ -110,6 +150,7 @@ export async function openDingTalkSubscriptions(directory: string, account: stri
         } finally { await unlink(temp).catch(() => {}); }
         adapter.registerReceiveOnly(subscription);
         stored = next;
+        adapter.setOutboundAuthorization(subscription.conversationId, writesAuthorized(subscription.conversationId));
         start(row);
         return { row, changed: true, liveApplied: active.has(row.channelId) };
       });

@@ -55,6 +55,7 @@ export interface DingtalkChannelCreated {
   ok: true; changed: true; restartRequired: boolean; liveApplied: boolean; channel: Channel;
 }
 export interface DingtalkChannelDetail {
+  writesEditable?: boolean;
   channelId: string; version: string; name: string; conversationType: 'chat' | 'chat-room'; targetKind: 'id' | 'name'; target: string; writesAuthorized: boolean;
 }
 export interface DingtalkChannelEdit {

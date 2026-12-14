@@ -51,6 +51,7 @@ function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingress
   const [draft, setDraft] = useState(() => ({ ...emptyChannel(), channelId: channelId ?? '' }));
   const [loadedDetail, setLoadedDetail] = useState<DingtalkChannelDetail | null>(null);
   const version = loadedDetail?.version ?? null;
+  const managedOutbound = managed && loadedDetail?.writesEditable !== true;
   const targetEdited = editing && loadedDetail !== null && (draft.conversationType !== loadedDetail.conversationType || draft.targetKind !== loadedDetail.targetKind || draft.target.trim() !== loadedDetail.target);
   const [stale, setStale] = useState(false);
   const [errors, setErrors] = useState<FieldErrors>({});
@@ -255,11 +256,11 @@ function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingress
 
               {errors.name && <p id={`${prefix}-name-error`} className="field-error" role="alert">{errors.name}</p>}</div>
             <div className="channel-create-field channel-create-wide"><label htmlFor={`${prefix}-writesAuthorized`}>外发授权</label>
-              <BoardSelect {...field('writesAuthorized')} value={draft.writesAuthorized === true ? 'true' : 'false'} disabled={locked || targetEdited || managed || receiveOnlyCreate}
+              <BoardSelect {...field('writesAuthorized')} value={draft.writesAuthorized === true ? 'true' : 'false'} disabled={locked || targetEdited || managedOutbound || receiveOnlyCreate}
                 onChange={event => setDraft(previous => ({ ...previous, writesAuthorized: event.target.value === 'true' }))}>
                 <option value="false">关闭：仅接收消息</option><option value="true">开启：允许回复和通知</option>
               </BoardSelect>
-              <p id={`${prefix}-writesAuthorized-help`} className="field-help">{receiveOnlyCreate ? '网页新增只接收消息，不会开启外发。' : managed ? '订阅目标和外发配置由部署管理。' : targetEdited
+              <p id={`${prefix}-writesAuthorized-help`} className="field-help">{receiveOnlyCreate ? '网页新增只接收消息，不会开启外发。' : managedOutbound ? '外发授权由部署管理。' : targetEdited
                 ? '目标已修改，外发授权已关闭；请先保存目标，再重新编辑授权。'
                 : '允许 Bot 向此会话发送回复、通知和附件，包括已排队未发送的通知。支持在线应用，是否生效以保存结果为准；关闭不会撤回已发送的消息。'}</p></div>
           </fieldset>
