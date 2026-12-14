@@ -151,6 +151,14 @@ export class TaskLedger {
     return (rows as BodyRow[]).map(row => bodyOf<LedgerEvent>(row)!);
   }
 
+  latestFollowUpPlan(taskId: string): FollowUp | undefined {
+    const row = this.#db.prepare(`SELECT body FROM task_events WHERE task_id=?
+      AND json_extract(body, '$.kind')='follow-up' AND json_type(body, '$.plan')='object'
+      ORDER BY seq DESC LIMIT 1`).get(taskId) as BodyRow | undefined;
+    const event = bodyOf<LedgerEvent>(row);
+    return event?.kind === "follow-up" ? event.plan ?? undefined : undefined;
+  }
+
   workLogEvents(from: string, to: string) {
     return this.#db.prepare(`
       SELECT e.task_id AS taskId, json_extract(t.body, '$.title') AS title,
@@ -568,6 +576,7 @@ export class TaskLedger {
           this.#requireTask(plan.taskId);
         }
         if (!isDeepStrictEqual(plan, task.followUp?.plan)) task.followUp = { eventId: event.id, plan };
+        if (task.interruption?.reason === "review-decision-missing") task.interruption = undefined;
         return;
       }
     }
