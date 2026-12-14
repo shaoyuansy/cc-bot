@@ -235,8 +235,13 @@ export class DingTalkChannel implements ChannelAdapter {
     this.#transport = options.transport ?? processTransport(options.binary ?? "dws", options.profile);
   }
 
+  setOutboundAuthorization(conversationId: string, authorized: boolean): void {
+    if (authorized) this.#receiveOnly.delete(conversationId);
+    else this.#receiveOnly.add(conversationId);
+  }
+
   registerReceiveOnly(subscription: ScopedDingTalkSubscription): void {
-    this.#receiveOnly.add(subscription.conversationId);
+    this.setOutboundAuthorization(subscription.conversationId, false);
     if (subscription.kind === "direct") this.#peers.set(subscription.conversationId, subscription.peerId);
   }
 
@@ -282,7 +287,7 @@ export class DingTalkChannel implements ChannelAdapter {
     const sender = fields(m.sender);
     const senderId = text(m.sender_open_dingtalk_id, m.senderId, m.senderOpenDingTalkId,
       m.recaller_open_dingtalk_id, m.operator_open_dingtalk_id, sender.openDingTalkId, data.sender_open_dingtalk_id) ?? "";
-    if (trackPeers && !this.#receiveOnly.has(conversationId) && type.includes("_o2o") && senderId && senderId !== this.#self) this.#peers.set(conversationId, senderId);
+    if (trackPeers && !this.#receiveOnly.has(conversationId) && type.includes("_o2o") && senderId && senderId !== this.#self && !this.#peers.has(conversationId)) this.#peers.set(conversationId, senderId);
     const kind = type.includes("recall") ? "recall" : type.includes("reaction") ? "reaction" : "message";
     if (type.includes("_read")) return undefined;
     const senderName = kind === "message" ? text(m.senderName, m.sender)?.trim() : undefined;
@@ -397,8 +402,9 @@ export class DingTalkChannel implements ChannelAdapter {
     const mentions = groupMentions.length ? ["--at-open-dingtalk-ids", groupMentions.join(",")] : [];
     const mentionTokens = groupMentions.map(actor => "<@" + actor + ">").filter(token => !intent.text.includes(token));
     const messageText = mentionTokens.length ? [...mentionTokens, intent.text].filter(Boolean).join(" ") : intent.text;
-    const plain = (withContent: string[], cwd?: string) => this.#transport.run(
-      ["chat", "+messages-send", "--as", "user", ...target, ...withContent, ...mentions, "--idempotency-key", key, "--yes"], cwd);
+    const plain = (withContent: string[], cwd?: string) => this.#receiveOnly.has(intent.conversationId)
+      ? Promise.resolve(undefined) : this.#transport.run(
+        ["chat", "+messages-send", "--as", "user", ...target, ...withContent, ...mentions, "--idempotency-key", key, "--yes"], cwd);
     let output: unknown;
     if (intent.file) {
       const file = intent.file;
@@ -423,6 +429,7 @@ export class DingTalkChannel implements ChannelAdapter {
         output = await plain(["--text", messageText]);
       }
     } else output = await plain(["--text", messageText]);
+    if (output === undefined && this.#receiveOnly.has(intent.conversationId)) return { ...base, state: "failed" };
     const result = outcome(output);
     const submitted = intent.text && intent.file?.kind !== "file" ? { ...base, sentText: intent.text } : base;
     if (result.success || result.pending) return delivery(result.data, submitted);
