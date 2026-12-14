@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { Query, SDKUserMessage, Options } from "@anthropic-ai/claude-agent-sdk";
@@ -41,6 +42,26 @@ export type Role = keyof typeof roles;
 
 const workPermissionMode = "acceptEdits";
 const permissionPrompts = "none";
+const githubReadTools = ["get_file_contents", "issue_read", "pull_request_read", "actions_list"] as const;
+const githubReadServer = "github-read";
+let warnedGitHubReadCredential = false;
+
+function loadGitHubReadCredential(path: string | undefined): string | undefined {
+  if (!path) return undefined;
+  try {
+    const credential = readFileSync(path, "utf8").trim();
+    if (credential) return credential;
+  } catch {
+    // Leave the rest of Control available if the optional Secret is not mounted/readable.
+  }
+  if (!warnedGitHubReadCredential) {
+    warnedGitHubReadCredential = true;
+    process.emitWarning("GitHub read-only MCP is disabled: its configured credential file could not be read or was empty.", {
+      code: "CC_BOT_GITHUB_READ_CREDENTIAL_UNAVAILABLE"
+    });
+  }
+  return undefined;
+}
 export const workPermissionEvidence =
   `CC Bot Work runtime: Claude Agent SDK mode ${workPermissionMode}; interactive permission prompts are ${permissionPrompts}; Bash availability does not mean it is preapproved. Desktop access settings are not this Bot's runtime settings.`;
 
@@ -64,27 +85,50 @@ export interface SessionOptions {
   guidance?: string;
 }
 
-export function startSession({
-  role, workspace, dataDir, input, model, effort, resume, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, resources, hooks, agents, guidance
-}: SessionOptions): Query {
+export function buildSessionOptions({
+  role, workspace, dataDir, model, effort, resume, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, resources, hooks, agents, guidance
+}: Omit<SessionOptions, "input">): Options {
   if (!isAbsolute(workspace) || !isAbsolute(dataDir)) {
     throw new TypeError("workspace and dataDir must be absolute paths");
   }
+  const { CC_BOT_GITHUB_READ_TOKEN_FILE: githubReadTokenFile, ...sessionEnv } = env;
+  const githubCredential = role === "control" && !relayOnly
+    ? loadGitHubReadCredential(githubReadTokenFile) : undefined;
   const profile = roles[role];
+  const secretReadRules = githubReadTokenFile && isAbsolute(githubReadTokenFile)
+    ? ["Read", "Edit", "Write", "Grep"].map(tool => tool + "(//" + githubReadTokenFile.replaceAll("\\", "/").replace(/^\/+/, "") + ")")
+    : [];
   const instructions = relayOnly
     ? "You are Control's internal publisher. The application selected the internal recipient. Call SendMessage with the supplied recipient and handoff reference, then stop after the native tool result."
-    : [profile.instructions, guidance].filter(Boolean).join("\n");
-  const options: Options = {
+    : [profile.instructions, githubCredential
+      ? "To verify evidence from an authorized GitHub repository, use the GitHub read-only tools for repository files, issues, pull requests, and Actions run or job records. Cite the record checked; a build alone is not a deployment."
+      : undefined, guidance].filter(Boolean).join("\n");
+  return {
     cwd: workspace,
-    env: { ...env, CLAUDE_CONFIG_DIR: join(dataDir, "claude") },
+    env: { ...sessionEnv, CLAUDE_CONFIG_DIR: join(dataDir, "claude") },
     settingSources: [],
     settings: { idleCompaction: false, switchModelsOnFlag: false, permissions: { deny: [
+      ...secretReadRules,
       ...["Read", "Edit", "Write", "Grep"].map(tool => tool + "(" + join(dataDir, "credentials.model-settings.json").replaceAll("\\", "/") + ")")
     ] } },
     ...(resources && { additionalDirectories: resources.additionalDirectories, plugins: resources.plugins, skills: resources.skills }),
     systemPrompt: { type: "preset", preset: "claude_code", append: instructions },
     tools: relayOnly ? ["SendMessage"] : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
-    allowedTools: relayOnly ? ["SendMessage"] : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel)],
+    allowedTools: relayOnly ? ["SendMessage"] : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel),
+      ...(githubCredential ? githubReadTools.map(tool => `mcp__${githubReadServer}__${tool}`) : [])],
+    ...(githubCredential && {
+      mcpServersDelivery: "initialize", // Keep HTTP credentials out of argv and the subprocess environment.
+      mcpServers: {
+        [githubReadServer]: {
+          type: "http",
+          url: "https://api.githubcopilot.com/mcp/readonly",
+          headers: {
+            Authorization: `Bearer ${githubCredential}`,
+            "X-MCP-Tools": githubReadTools.join(",")
+          }
+        }
+      }
+    }),
     permissionMode: role === "work" || (role === "router" && resources) ? workPermissionMode : "default",
     permissionPrompts,
     includePartialMessages: true,
@@ -99,5 +143,8 @@ export function startSession({
     ...(maxTurns !== undefined && { maxTurns })
   };
 
-  return query({ prompt: input, options });
+}
+
+export function startSession({ input, ...session }: SessionOptions): Query {
+  return query({ prompt: input, options: buildSessionOptions(session) });
 }

@@ -804,3 +804,112 @@ test("ambiguous singleton output stays visible as failed after one correction an
   assert.equal(f.sent.length, 0);
   assert.equal(f.channels.store.message(input.channel, input.conversationId, input.messageId, true)?.disposition, "failed");
 });
+
+test("a direct recheck reports the reviewed interim result to that request and keeps its follow-up", async t => {
+  const taskId = "reviewed-progress";
+  const source = { channel: "fixture", conversationId: "test-room", messageId: "original-check" };
+  const partial = "Verified the repository. The UAT result is still pending.";
+  const next = { kind: "time", checkAt: "2030-01-01T06:00:00Z", assignee: "Bot", nextStep: "Check the UAT result." };
+  let work = 0;
+  let review = 0;
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "work") {
+      assert.equal(options.resume, "original-work");
+      work++;
+      return result("original-work", partial);
+    }
+    if (options.role === "review") {
+      review++;
+      return result("review", "", { accepted: true, reason: "The repository check is verified; UAT is outstanding." });
+    }
+    if (turn.objective.includes("passed temporary review")) {
+      assert.match(turn.objective, /use follow_up with text answering what this review actually found/);
+      assert.ok(turn.evidence?.some(line => line.startsWith("Direct request that triggered this Work: ") && line.includes('"messageId":"recheck-now"')));
+      assert.ok(turn.currentFacts?.includes("Latest Work report: " + partial));
+      return result("router", "", { action: "follow_up", text: partial, followUp: next });
+    }
+    assert.equal(turn.message, "\u73b0\u5728\u5c31\u67e5");
+    return result("router", "", { action: "work", taskId, instruction: "Check the repository and UAT now." });
+  });
+  f.channels.receive(message(source.messageId, "Fixture inspection"));
+  const original = f.channels.nextBatch(1)[0]!;
+  f.channels.acknowledge([original.sequence]);
+  f.ledger.createTask({ id: taskId, title: "Fixture inspection", source });
+  f.ledger.record(taskId, { kind: "link-session", role: "work", sessionId: "original-work" });
+  f.ledger.record(taskId, { kind: "follow-up", plan: next });
+  f.channels.receive(message("recheck-now", "\u73b0\u5728\u5c31\u67e5", source.messageId));
+  await f.app.poll();
+  await f.app.waitForWork();
+  const task = f.ledger.task(taskId)!;
+  assert.equal(work, 1);
+  assert.equal(review, 1);
+  assert.equal(task.phase, "completed");
+  assert.equal(task.followUp?.plan.nextStep, next.nextStep);
+  assert.equal(task.delivery, undefined);
+  assert.equal(f.sent.length, 1);
+  const [sent] = f.sent;
+  assert.equal(sent?.id, task.work!.eventId + ":progress-reply");
+  assert.equal(sent?.replyTo, "recheck-now");
+  assert.equal(sent?.text, partial);
+  const reply = f.ledger.receipt(sent!.id);
+  assert.equal(reply?.outcome, "sent");
+  assert.notEqual(reply?.final, true);
+  await f.app.poll();
+  await f.app.waitForWork();
+  assert.equal(f.sent.length, 1);
+});
+
+test("a background recheck never sends reviewed interim text to the old requester", async t => {
+  const taskId = "background-progress";
+  const source = { channel: "fixture", conversationId: "test-room", messageId: "old-request" };
+  const next = { kind: "time", checkAt: "2030-01-01T06:10:00Z", assignee: "Bot", nextStep: "Check again." };
+  let finished = false;
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "work") return result("work", "Still waiting.");
+    if (options.role === "review") return result("review", "", { accepted: true, reason: "Incomplete." });
+    if (turn.objective.includes("passed temporary review")) {
+      finished = true;
+      assert.match(turn.objective, /no current requester message/);
+      return result("router", "", { action: "follow_up", text: "Must not send to the old request", followUp: next });
+    }
+    return result("router", "", { action: "work", taskId, instruction: "Run the scheduled check." });
+  });
+  f.channels.receive(message(source.messageId, "Old requester"));
+  const original = f.channels.nextBatch(1)[0]!;
+  f.channels.acknowledge([original.sequence]);
+  f.ledger.createTask({ id: taskId, title: "Background check", source });
+  f.ledger.record(taskId, { kind: "follow-up", plan: { ...next, checkAt: "2030-01-01T06:00:00Z" } });
+  await f.app.patrol("2030-01-01T06:00:01Z");
+  await f.app.waitForWork();
+  assert.ok(finished);
+  assert.equal(f.sent.length, 0);
+  assert.deepEqual(f.ledger.task(taskId)?.followUp?.plan, { ...next, checkAt: "2030-01-01T06:10:00.000Z" });
+});
+
+test("a reviewed interim result cannot leave the original authorized conversation", async t => {
+  const taskId = "private-fixture";
+  const next = { kind: "time", checkAt: "2030-01-01T06:10:00Z", assignee: "Bot", nextStep: "Check again." };
+  let finished = false;
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "work") return result("work", "Private partial result.");
+    if (options.role === "review") return result("review", "", { accepted: true, reason: "Incomplete." });
+    if (turn.objective.includes("passed temporary review")) {
+      finished = true;
+      assert.ok(!turn.evidence?.some(line => line.startsWith("Direct request that triggered this Work: ")));
+      return result("router", "", { action: "follow_up", text: "Must not send private result", followUp: next });
+    }
+    assert.ok(turn.evidence?.some(line => line.startsWith("{") && JSON.parse(line).id === taskId));
+    return result("router", "", { action: "work", taskId, instruction: "Check the known task." });
+  });
+  const source = { channel: "fixture", conversationId: "test-room", messageId: "original" };
+  f.channels.receive(message(source.messageId, "Private fixture"));
+  const original = f.channels.nextBatch(1)[0]!;
+  f.channels.acknowledge([original.sequence]);
+  f.ledger.createTask({ id: taskId, title: "Private fixture", source });
+  f.channels.receive({ ...message("different-room", "Recheck Private fixture now."), conversationId: "another-room" });
+  await f.app.poll();
+  await f.app.waitForWork();
+  assert.ok(finished);
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.ledger.task(taskId)?.followUp?.plan.nextStep, next.nextStep);
+});

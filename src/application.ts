@@ -6,7 +6,7 @@ import type { ControlCheck, ControlLookup, ControlLookupResult, ControlTaskOpera
 import { localReplyTo } from "./channels/values.ts";
 import { unavailableDeliveryChannelEventId } from "./ledger/index.ts";
 import type { DueNotice, FollowUp, Receipt, RecordedReceipt, SourceRef, Task, TaskLedger, WorkArtifact } from "./ledger/index.ts";
-import { deliveryFulfillsRequest, type ResultDelivery } from "./ledger/types.ts";
+import { deliveryFulfillsRequest, type ResultDelivery, type WorkProgressRequest } from "./ledger/types.ts";
 import { RoleRunError, roleInterruption, openRoleRunner, runRole } from "./role-runner.ts";
 import { observeSdkEvents } from "./console/index.ts";
 import { windowCategories } from "./console/context-window.ts";
@@ -289,7 +289,7 @@ export class CCApplication {
   readonly #lastEvents: ConsoleEvent[] = [];
   readonly #activeRoles = new Map<Role, number>();
   readonly #workObservations = new Map<string, WorkObservation>();
-  readonly #liveWork = new Map<string, { name: string; runner: ReturnType<typeof openRoleRunner> }>();
+  readonly #liveWork = new Map<string, { name: string; runner: ReturnType<typeof openRoleRunner>; onSupplement?: (entry: InboxEntry) => void }>();
   #residentRelay?: ResidentRelay;
   readonly #receipts: NonNullable<ConsoleSnapshot["receipts"]>[number][] = [];
   #routerId?: string;
@@ -606,7 +606,7 @@ export class CCApplication {
         const sent = await this.#supplementWork(task.id, {
           task: task.id, objective: action.instruction, message: entry.message.text,
           attachments, citations: [requestReference(entry)], history: this.#sourceHistory(entry)
-        }, traceId, handoff);
+        }, traceId, handoff, entry);
         if (sent) this.ledger.record(task.id, { id: eventId, kind: "add-source", source, requirement: true });
         else {
           const started = Promise.withResolvers<void>();
@@ -976,7 +976,7 @@ export class CCApplication {
       if (isNew || !await this.#supplementWork(task.id, {
         task: task.id, objective: instruction, message: text,
         attachments, citations: [requestReference(entry)], history: this.#sourceHistory(entry)
-      }, traceId)) this.#startWork(task, instruction, undefined, attachments, traceId, undefined, undefined, [entry]);
+      }, traceId, undefined, entry)) this.#startWork(task, instruction, undefined, attachments, traceId, undefined, undefined, [entry]);
     } else if (decision.action === "follow_up" && task && decision.followUp) {
       this.ledger.record(task.id, {kind:"follow-up",plan:this.ledger.resolveFollowUp(task.id, decision.followUp)});
       if (decision.text) await this.#reply(source, decision.text, operation + ":reply", task, false, undefined, traceId);
@@ -1390,11 +1390,11 @@ export class CCApplication {
     return next;
   }
 
-  async #supplementWork(taskId: string, turn: Turn, traceId?: string, sender?: PeerHandoff): Promise<boolean> {
+  async #supplementWork(taskId: string, turn: Turn, traceId?: string, sender?: PeerHandoff, request?: InboxEntry): Promise<boolean> {
     const work = this.#liveWork.get(taskId);
     if (!work) return false;
     const reference = "work-supplement:" + randomUUID();
-    const reservation = work.runner.reserveSupplement(reference);
+    const reservation = work.runner.reserveSupplement(reference, request && (() => work.onSupplement?.(request)));
     if (!reservation) return false;
     const relay: ResidentRelay = { beginSend: reservation.beginSend, payload: {
       to: work.name, summary: "Original Work supplement", message: formatTurn({ ...turn, role: "work" }) + "\n" + reference
@@ -1466,7 +1466,8 @@ export class CCApplication {
 
   #startWork(task: Task | Pick<Task, "id" | "title" | "closure">, instruction: string, handoff?: PeerHandoff,
     attachments?: string[], traceId?: string, onStarted?: () => void, startEventId?: string,
-    currentRequests: readonly InboxEntry[] = [], schedule?: Extract<DueNotice, { kind: "schedule" }>): Promise<void> {
+    currentRequests: readonly InboxEntry[] = [], schedule?: Extract<DueNotice, { kind: "schedule" }>,
+    inheritedProgressRequest?: WorkProgressRequest): Promise<void> {
     return this.#trackWork(task.id, async hasLaterWork => {
       const current = schedule ? this.ledger.startScheduledWork(schedule, task)
         : this.ledger.task(task.id) ?? ("phase" in task ? task : undefined);
@@ -1478,12 +1479,19 @@ export class CCApplication {
       }
       if (this.#routerId) this.ledger.record(task.id, {kind:"link-session",role:"router",sessionId:this.#routerId});
       onStarted?.();
+      let progressRequest = inheritedProgressRequest;
+      const noteProgressRequest = (entry: InboxEntry) => {
+        const source = sourceOf(entry);
+        if (current.source && inConversation(current.source, source) && entry.message.kind === "message" && !entry.message.own &&
+          (!progressRequest || entry.sequence > progressRequest.sequence)) progressRequest = { source, sequence: entry.sequence };
+      };
       let workResult: RoleResult;
       try {
         const inputs = currentRequests.filter(({ sequence, message }) => {
           const active = this.channels.store.message(message.channel, message.conversationId, message.messageId, true);
           return active?.sequence === sequence && !active.disposition;
         });
+        inputs.forEach(noteProgressRequest);
         const message = inputs.length > 1
           ? JSON.stringify(inputs.map(({ message }, i) => ({ position: i + 1, text: message.text })))
           : inputs[0]?.message.text ?? task.title;
@@ -1496,20 +1504,20 @@ export class CCApplication {
               ? ["The prior turn's effect is unknown. Check what already happened before continuing; do not repeat it blindly."] : [])
           ]
         }, { resume: current.sessions.work, taskId: task.id, traceId, handoff, guidance: workGuide,
-          workSource: inputs[0] && sourceOf(inputs[0]) });
+          workSource: inputs[0] && sourceOf(inputs[0]), onSupplement: noteProgressRequest });
       } catch (error) {
         const sessionId = error instanceof RoleRunError ? error.sessionId ?? current.sessions.work : current.sessions.work;
         if (sessionId) this.ledger.record(task.id, { kind: "link-session", role: "work", sessionId });
         if (error instanceof RoleRunError && error.previousResult)
           this.ledger.record(task.id, { kind: "work-complete", sessionId: error.previousResult.sessionId,
             ...workCompletion(error.previousResult.text), instruction, memoryEvidence: error.previousResult.memoryEvidence,
-            permissionDenials: error.previousResult.permissionDenials });
+            permissionDenials: error.previousResult.permissionDenials, progressRequest });
         this.ledger.record(task.id, { kind: "interrupted", sessionId, ...roleInterruption(error) });
         throw error;
       }
       this.ledger.record(task.id, {kind:"link-session",role:"work",sessionId:workResult.sessionId});
       const completed = this.ledger.record(task.id, { kind: "work-complete", sessionId: workResult.sessionId,
-        ...workCompletion(workResult.text), instruction, memoryEvidence: workResult.memoryEvidence, permissionDenials: workResult.permissionDenials });
+        ...workCompletion(workResult.text), instruction, memoryEvidence: workResult.memoryEvidence, permissionDenials: workResult.permissionDenials, progressRequest });
       this.#event("work.recorded", "Work result persisted", "work", task.id, undefined,
         { id: "work:" + completed.work!.eventId, traceId });
       if (workResult.supplementInterruption) {
@@ -1603,10 +1611,19 @@ export class CCApplication {
     const verdict = judged.review!;
     const handoff = { taskId: task.id, sessionId: verdict.sessionId };
     if (!verdict.accepted) {
-      this.#startWork(judged, "Address this review in the original Work: " + verdict.reason, handoff, undefined, traceId);
+      this.#startWork(judged, "Address this review in the original Work: " + verdict.reason, handoff, undefined, traceId,
+        undefined, undefined, [], undefined, work.progressRequest);
       return;
     }
     const source = judged.source;
+    const progressEntry = (task: Task) => {
+      const request = work.progressRequest;
+      if (!request || !task.source || !inConversation(task.source, request.source) ||
+        !task.sources.some(ref => inConversation(ref, request.source) && ref.messageId === request.source.messageId)) return;
+      const entry = readSource(request.source);
+      if (entry?.sequence === request.sequence && !entry.message.own) return entry;
+    };
+    const progress = progressEntry(judged);
     const deliveryId = work.eventId + ":delivery";
     const channelReceipt = this.channels.store.receipt(deliveryId);
     const finalReceipts = this.ledger.finalReceiptsForWork(work.eventId);
@@ -1617,6 +1634,7 @@ export class CCApplication {
         + " Use the recorded state of this exact delivery: not-started means no final send was initiated; unknown or pending channel state is not a reason to resend."
         + " A prior acknowledgment is not a final receipt. Ask Control only for a specific fact missing from the evidence. Approval confirms this Work result, not the underlying task. If there is an actionable next step, continue the original Work now; record follow-up only when actual blockers remain."
         + " No external send does not mean no task decision. For an internal partial report that leaves work outstanding, use follow_up with the missing evidence, owner and check time, or choose a specific independently authorized next Work step. Review the last relevant follow-up as a clue, not as an instruction to replay old actions. Do not close unfinished work or repeat a refused operation. A reviewed result cannot be settled with ignore."
+        + (progress ? " This Work answers the direct requester message recorded below. When the request asks to check now or asks for a result and a blocker still remains, use follow_up with text answering what this review actually found and what remains; this is a nonfinal reply to that request. Do not merely state the next check time." : " There is no current requester message for an interim reply; do not turn a background follow-up into an unsolicited progress message.")
         + (judged.resultDelivery ? " A final reply uses the recorded request's delivery mode. Supply the reply text; do not repeat the file path." : verdict.artifact ? " If delivering the checked artifact, use the recorded review artifact." : ""),
       message: original?.message.text || task.title,
       currentFacts: ["Latest Work report: " + work.result, "Review conclusion: " + verdict.reason,
@@ -1624,6 +1642,7 @@ export class CCApplication {
       evidence: [
         source ? "Original delivery binding (reply to this message): " + JSON.stringify(source) : describe(judged),
         ...(original ? [requestReference(original)] : []),
+        ...(progress ? ["Direct request that triggered this Work: " + JSON.stringify({ source: sourceOf(progress), text: progress.message.text })] : []),
         ...(priorFollowUp ? ["Previous follow-up (historical; not active after Work resumed): " + JSON.stringify(priorFollowUp)] : []),
         ...updates.slice(-3).map(entry => "Requirement update: " + JSON.stringify({
           source: sourceOf(entry), revision: entry.message.revision, text: entry.message.text
@@ -1718,11 +1737,16 @@ export class CCApplication {
           after.review?.accepted === true && confirmed && deliveryFulfillsRequest(after, confirmed))
         this.ledger.record(task.id, { kind: "delivered", receiptId: receipt.id });
     } else if (delivery.action === "work" && delivery.instruction) {
-      this.#startWork(judged, delivery.instruction, undefined, undefined, traceId);
+      this.#startWork(judged, delivery.instruction, undefined, undefined, traceId,
+        undefined, undefined, [], undefined, work.progressRequest);
     } else if (delivery.action === "close") {
       this.ledger.record(task.id, {kind:"close",reason:delivery.instruction ?? delivery.text ?? "Internal work complete"});
     } else if (delivery.action === "follow_up" && delivery.followUp) {
-      this.ledger.record(task.id, {kind:"follow-up",plan:this.ledger.resolveFollowUp(task.id, delivery.followUp)});
+      const updated = this.ledger.record(task.id, {kind:"follow-up",plan:this.ledger.resolveFollowUp(task.id, delivery.followUp)});
+      const requester = progressEntry(updated);
+      if (requester && delivery.text?.trim()) {
+        await this.#reply(sourceOf(requester), delivery.text, work.eventId + ":progress-reply", updated, false, undefined, traceId);
+      }
     } else if (delivery.action === "assist" && task.source && delivery.assistance) {
       await this.#assist(judged, task.source, delivery.assistance, work.eventId + ":assistance", traceId);
     }
@@ -1795,7 +1819,7 @@ export class CCApplication {
 
   #failureDiagnostics = new Map<Role, ReturnType<typeof createSdkFailureDiagnostics>>();
 
-  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; workSource?: SourceRef; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}) {
+  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; workSource?: SourceRef; onSupplement?: (entry: InboxEntry) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}) {
     const preparingAt = role === "router" && input.traceId && this.#options.resources ? performance.now() : undefined;
     const resources = await this.#options.resources?.(role);
     if (role === "router" && !input.relay && resources?.operatorPrinciples !== undefined)
@@ -1941,7 +1965,7 @@ export class CCApplication {
         ? (this.#router ??= openRoleRunner(options)) : undefined;
       const liveWork = role === "work" && input.taskId && !input.relay && !this.#options.run
         ? openRoleRunner(options) : undefined;
-      if (liveWork && input.taskId) this.#liveWork.set(input.taskId, { name: sessionName, runner: liveWork });
+      if (liveWork && input.taskId) this.#liveWork.set(input.taskId, { name: sessionName, runner: liveWork, onSupplement: input.onSupplement });
       let output: RoleResult;
       if (input.controlTeam) {
         const receiver = openRoleRunner(options);
