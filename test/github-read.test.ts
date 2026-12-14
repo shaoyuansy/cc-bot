@@ -14,7 +14,7 @@ import { fixture } from "./sdk-fixture.ts";
 
 const paths = { workspace: resolve("test-work"), dataDir: resolve("test-data") };
 const token = "synthetic-mcp-token-do-not-use";
-const names = ["issue_read", "pull_request_read", "actions_list"];
+const names = ["get_file_contents", "issue_read", "pull_request_read", "actions_list"];
 
 test("GitHub reads are disabled without the dedicated deployment token", () => {
   const options = buildSessionOptions({ ...paths, role: "control", env: {

@@ -42,7 +42,7 @@ export type Role = keyof typeof roles;
 
 const workPermissionMode = "acceptEdits";
 const permissionPrompts = "none";
-const githubReadTools = ["issue_read", "pull_request_read", "actions_list"] as const;
+const githubReadTools = ["get_file_contents", "issue_read", "pull_request_read", "actions_list"] as const;
 const githubReadServer = "github-read";
 let warnedGitHubReadCredential = false;
 
@@ -95,16 +95,20 @@ export function buildSessionOptions({
   const githubCredential = role === "control" && !relayOnly
     ? loadGitHubReadCredential(githubReadTokenFile) : undefined;
   const profile = roles[role];
+  const secretReadRules = githubReadTokenFile && isAbsolute(githubReadTokenFile)
+    ? ["Read", "Edit", "Write", "Grep"].map(tool => tool + "(//" + githubReadTokenFile.replaceAll("\\", "/").replace(/^\/+/, "") + ")")
+    : [];
   const instructions = relayOnly
     ? "You are Control's internal publisher. The application selected the internal recipient. Call SendMessage with the supplied recipient and handoff reference, then stop after the native tool result."
     : [profile.instructions, githubCredential
-      ? "To verify evidence from an authorized GitHub repository, use the GitHub read-only tools for issues, pull requests, and Actions run or job records. Cite the record checked; a build alone is not a deployment."
+      ? "To verify evidence from an authorized GitHub repository, use the GitHub read-only tools for repository files, issues, pull requests, and Actions run or job records. Cite the record checked; a build alone is not a deployment."
       : undefined, guidance].filter(Boolean).join("\n");
   return {
     cwd: workspace,
     env: { ...sessionEnv, CLAUDE_CONFIG_DIR: join(dataDir, "claude") },
     settingSources: [],
     settings: { idleCompaction: false, switchModelsOnFlag: false, permissions: { deny: [
+      ...secretReadRules,
       ...["Read", "Edit", "Write", "Grep"].map(tool => tool + "(" + join(dataDir, "credentials.model-settings.json").replaceAll("\\", "/") + ")")
     ] } },
     ...(resources && { additionalDirectories: resources.additionalDirectories, plugins: resources.plugins, skills: resources.skills }),
