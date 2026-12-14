@@ -14,6 +14,8 @@ export function ContextWindow({snapshot, loading, task = false}: {snapshot?: Con
   const total = snapshot?.tokens, window = snapshot?.contextWindow;
   const request = snapshot?.basis === 'router-request-estimate' || snapshot?.basis === 'work-request-estimate';
   const provider = snapshot?.providerInput;
+  const sdk = snapshot?.basis === 'sdk-session-estimate';
+  const providerOnly = snapshot?.basis === 'last-provider-input' && Number.isSafeInteger(total) && total! > 0;
   const clock = (iso: string) => new Date(iso).toLocaleTimeString('zh-CN', {timeZone: 'Asia/Shanghai', hour12: false});
   const committed = task && snapshot?.basis === 'pi-committed-context-estimate';
   const hasWindow = Number.isSafeInteger(window) && window! > 0;
@@ -38,9 +40,14 @@ export function ContextWindow({snapshot, loading, task = false}: {snapshot?: Con
   const percent = (n: number) => `${(n / window! * 100).toFixed(1)}%`;
   return <section className={task ? "detail-section context-window task-context-window" : "rail-section context-window"} aria-label="上下文窗口">
     <div className="context-window-heading">
-      <h3>上下文窗口</h3><span className="context-window-summary" title={exact}>{valid ? `${compact(total!)}${hasWindow ? ` / ${compact(window!)} (${+(total! / window! * 100).toFixed(1)}%)` : ' tokens'}` : '—'}</span>
+      <h3>上下文窗口</h3><span className="context-window-summary" title={exact}>{valid ? `${compact(total!)}${hasWindow ? ` / ${compact(window!)} (${+(total! / window! * 100).toFixed(1)}%)` : ' tokens'}` : providerOnly ? `${compact(total!)} tokens` : '—'}</span>
     </div>
-    {valid && !task && !request && <small className="context-window-estimate">会话估算 · 等待请求统计</small>}
+    {valid && !task && !request && !sdk && <small className="context-window-estimate">会话估算 · 等待请求统计</small>}
+    {sdk && valid && <div className="context-window-measurements">
+      {snapshot.requestAt && <small className="context-window-estimate">SDK 会话估算 · {clock(snapshot.requestAt)}</small>}
+      {provider && <small className="context-window-estimate">上次成功请求实际输入：{compact(provider.tokens)} · {clock(provider.at)}</small>}
+    </div>}
+    {providerOnly && <p className="rail-empty">上次成功请求实际输入{snapshot.requestAt ? ` · ${clock(snapshot.requestAt)}` : ''}<br/>尚无可用的窗口容量与分项数据。</p>}
     {valid && request && <div className="context-window-measurements">
       {snapshot.requestAt && <small className="context-window-estimate">{snapshot.providerCount ? '本次供应商预检' : '本次发送估算'} · {clock(snapshot.providerCount?.at ?? snapshot.requestAt)}</small>}
       {provider && <small className="context-window-estimate" title={`${provider.tokens.toLocaleString('zh-CN')} tokens`}>{provider.sameRequest ? '本次供应商实际输入' : '上一成功请求实际输入'}：{compact(provider.tokens)} · {clock(provider.at)}</small>}
@@ -56,7 +63,7 @@ export function ContextWindow({snapshot, loading, task = false}: {snapshot?: Con
         {rows.some(row => row.key !== 'unclassified') && <small className="context-window-estimate">分项为估算</small>}
         {rows.map((row,index) => <div className="context-window-row" key={`${row.key}-${index}`}><i className={`context-color-${row.key}`}/><span>{kinds[row.key as keyof typeof kinds]}</span><span className="context-window-tokens">{compact(row.tokens)}</span><span className="context-window-percent">{hasWindow ? percent(row.tokens) : ''}</span></div>)}
         {hasWindow && <div className="context-window-row"><i className="context-color-available"/><span>可用空间</span><span className="context-window-tokens">{compact(available)}</span><span className="context-window-percent">{percent(available)}</span></div>}
-      </div> : <p className="rail-empty">{loading ? '读取中…' : '暂无可靠的上下文计数'}{!loading && snapshot?.status === 'unavailable' && snapshot.reason && Object.hasOwn(unavailableDetails, snapshot.reason) && <><br/>{unavailableDetails[snapshot.reason]}</>}</p>}
+      </div> : !providerOnly && <p className="rail-empty">{loading ? '读取中…' : '暂无可靠的上下文计数'}{!loading && snapshot?.status === 'unavailable' && snapshot.reason && Object.hasOwn(unavailableDetails, snapshot.reason) && <><br/>{unavailableDetails[snapshot.reason]}</>}</p>}
     </div>
   </section>;
 }

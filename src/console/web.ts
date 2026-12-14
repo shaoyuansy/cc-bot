@@ -1,7 +1,7 @@
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { lstat, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { lstat, readdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 export const consoleAssets = new URL("../../packages/web-console/dist/", import.meta.url);
@@ -127,27 +127,81 @@ export async function openLegacyConsole(directory: URL, { token, api, appearance
   };
 }
 
-export async function inventory(...dirs: string[]) {
-  const [memory, skill] = await Promise.all(dirs.map(directory => readdir(directory, { withFileTypes: true })));
-  const rows = [...memory!.filter(x => x.isFile() && x.name.endsWith(".md"))
-    .map(x => ({ kind: "memory" as const, path: join(dirs[0]!, x.name), name: basename(x.name, ".md") })),
-  ...skill!.filter(x => x.isDirectory()).map(x => ({ kind: "skill" as const, path: join(dirs[1]!, x.name, "SKILL.md"), name: x.name }))];
-  return (await Promise.all(rows.map(async row => {
-    const link = await lstat(row.path).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return undefined;
+
+const indexLinks = (text: string) => text.split(/\r?\n/).flatMap(line => {
+  const match = /^- \[((?:\\.|[^\]\\])+)\]\(<([^<>]+)>\)/.exec(line);
+  if (!match) return [];
+  try { return [{ label: match[1]!.replace(/\\([\\\[\]])/g, "$1"), path: decodeURIComponent(match[2]!) }]; }
+  catch { return []; }
+});
+
+export async function inventory(memoryIndex: string, skillsDir: string) {
+  const memoryRoot = dirname(memoryIndex);
+  const read = async (file: string) => {
+    const stat = await lstat(file).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
       throw error;
     });
-    if (!link?.isFile()) return undefined;
-    const text = await readFile(row.path, "utf8");
-    const lines = text.split(/\r?\n/), id = revisionOf(JSON.stringify([row.kind, row.name]));
-    const title = lines.find(s => s.startsWith("# "))?.slice(2) ?? row.name;
-    return {
-      path: row.path, text, data: { id, kind: row.kind, name: title, summary: lines.find(s => s.startsWith("> "))?.slice(2),
-        scope: "bot", status: "applied", revision: revisionOf(text), updatedAt: link.mtime.toISOString(),
-        ...(row.kind === "skill" && { origin: "installed" }) }
-    };
-  }))).filter(row => row !== undefined);
+    if (!stat?.isFile()) return undefined;
+    return { text: await readFile(file, "utf8"), updatedAt: stat.mtime.toISOString() };
+  };
+  const root = await realpath(memoryRoot);
+  const readMemory = async (file: string) => {
+    const expected = resolve(root, relative(memoryRoot, file));
+    const actual = await realpath(file).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
+      throw error;
+    });
+    // Do not use a Markdown link to follow a symlink out of the indexed library.
+    return actual === expected ? read(actual) : undefined;
+  };
+  const row = (kind: "memory" | "skill", key: string, fallback: string, content: NonNullable<Awaited<ReturnType<typeof read>>>, categories: string[] = []) => {
+    const {text, updatedAt} = content;
+    const lines = text.split(/\r?\n/);
+    return { text, data: {
+      id: revisionOf(JSON.stringify([kind, key])), kind, name: lines.find(s => s.startsWith("# "))?.slice(2) ?? fallback,
+      summary: lines.find(s => s.startsWith("> "))?.slice(2), scope: "bot", status: "applied", revision: revisionOf(text), updatedAt,
+      categories, ...(kind === "skill" && { origin: "installed" })
+    } };
+  };
+  const flat = new Map<string, ReturnType<typeof row>>();
+  const categories: {id: string; name: string}[] = [];
+  const [index, skills] = await Promise.all([readMemory(memoryIndex), readdir(skillsDir, { withFileTypes: true })]);
+  const relativeMemory = (file: string) => relative(memoryRoot, file).split(sep).join("/");
+  const roots = indexLinks(index?.text ?? "").flatMap(link => {
+    const file = resolve(memoryRoot, link.path);
+    return /^entries\/[^/]+\.md$/.test(relativeMemory(file)) ? [{...link, file}] : [];
+  });
+  for (const entry of await Promise.all(roots.map(async link => ({...link, content: await readMemory(link.file)})))) {
+    if (!entry.content) continue;
+    const children = indexLinks(entry.content.text).flatMap(link => {
+      const file = resolve(dirname(entry.file), link.path);
+      return /^categories\/[^/]+\/entries\/[^/]+\.md$/.test(relativeMemory(file)) ? [{...link, file}] : [];
+    });
+    const key = basename(entry.file, ".md");
+    if (!children.length) {
+      flat.set(entry.file, row("memory", key, entry.label, entry.content));
+      continue;
+    }
+    const id = revisionOf(relativeMemory(entry.file));
+    if (!categories.some(category => category.id === id)) categories.push({id, name: entry.label});
+    const newChildren = [...new Map(children.map(child => [child.file, child])).values()];
+    for (const child of await Promise.all(newChildren.map(async link => ({...link, content: await readMemory(link.file)})))) {
+      const current = flat.get(child.file);
+      if (current) {
+        if (!current.data.categories.includes(id)) current.data.categories.push(id);
+      } else if (child.content) {
+        flat.set(child.file, row("memory", relativeMemory(child.file), child.label, child.content, [id]));
+      }
+    }
+  }
+  const installed = await Promise.all(skills.filter(x => x.isDirectory()).map(async ({name}) => {
+    const content = await read(join(skillsDir, name, "SKILL.md"));
+    return content ? row("skill", name, name, content) : undefined;
+  }));
+  return { categories, files: [...flat.values(), ...installed.filter(x => x !== undefined)] };
 }
+
 
 export function createAppearance(path: string) {
   const defaultAppearance = { name: "CC Bot", icon: "moon" };

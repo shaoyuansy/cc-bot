@@ -475,6 +475,12 @@ test("Router gets the index, but not profile bodies, in the first model request 
   };
   try {
     await send("initial-request");
+    for (let i = 0; i < 50 && !service.app.snapshot().events?.some(event => event.contextWindow); i++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const ordinaryWindow = service.app.snapshot().events?.find(event => event.contextWindow)?.contextWindow;
+    assert.ok(ordinaryWindow && ordinaryWindow.estimatedTokens > 0 && ordinaryWindow.maxTokens > 0,
+      "an ordinary Router turn records a window without waiting for compaction");
     await service.close();
     service = await start();
     await send("resumed-request");
@@ -483,6 +489,8 @@ test("Router gets the index, but not profile bodies, in the first model request 
     for (const request of requests) {
       const system = JSON.stringify(request.system);
       assert.match(system, /alias-for-contact-index-fixture/);
+      assert.match(system, /do not reread the index/);
+      assert.doesNotMatch(system, /for this index: [^"]*contacts[^"]*index\.md/);
       assert.ok(!system.includes(fullBody));
     }
   } finally { await service.close(); }
@@ -500,7 +508,6 @@ test("Router continues an open task through native foreground compaction and ser
     ({ type: "tool_use", id, name: "Read", input: { file_path } });
   const last = (request: any) => JSON.stringify(request.messages.at(-1)?.content ?? "");
   const isSummary = (request: any) => last(request).includes("create a detailed summary of the conversation");
-  let contactIndex: string;
   let memoryIndex: string;
   let contactFile: string;
   const f = await fixture(t, request => {
@@ -509,8 +516,7 @@ test("Router continues an open task through native foreground compaction and ser
     if (input.includes(retired)) return compose("Old work acknowledged.", "toolu_retired");
     if (input.includes("Record the current handoff:")) return compose("Handoff noted.", "toolu_handoff", 194000);
     if (input.includes("Continue after restart.")) return lookup(contactFile, "toolu_latest_contact");
-    if (input.includes("What is the next action?")) return lookup(contactIndex, "toolu_contact_index");
-    if (input.includes("toolu_contact_index")) return lookup(memoryIndex, "toolu_memory_index");
+    if (input.includes("What is the next action?")) return lookup(memoryIndex, "toolu_memory_index");
     if (input.includes("toolu_latest_contact")) return compose(next + " using fixture-new-contact.", "toolu_restarted");
     if (input.includes("toolu_memory_index")) return compose(next + ".", "toolu_compacted");
     return compose("Unexpected fixture request.", "toolu_unexpected");
@@ -532,7 +538,6 @@ test("Router continues an open task through native foreground compaction and ser
   const start = () => startService({ ...f, adapters: [adapter], console: { port: 0 } });
   const { openKnowledge } = await import("../src/knowledge/index.ts");
   const knowledge = await openKnowledge(f.dataDir);
-  contactIndex = knowledge.contactsIndexPath;
   memoryIndex = knowledge.memoryIndexPath;
   contactFile = join(knowledge.contactsEntriesDir, "casey-fixture.md");
   const profile = "# Casey Fixture\n\n> Coordinates test reviews.\n\n";
@@ -581,8 +586,8 @@ test("Router continues an open task through native foreground compaction and ser
     for (const request of [summarizing[0], ...after]) {
       const instructions = JSON.stringify(request.system).replaceAll("\\\\", "\\");
       assert.ok(instructions.includes("Ask Control for facts") && instructions.includes("give business work to Work"));
-      assert.ok(instructions.includes("the latest decision and why") && instructions.includes(contactIndex) &&
-        instructions.includes(memoryIndex));
+      assert.ok(instructions.includes("the latest decision and why") && instructions.includes("do not reread the index") &&
+        !instructions.includes(knowledge.contactsIndexPath) && instructions.includes(memoryIndex));
     }
     for (const request of [after[0], after.find(r => last(r).includes("Continue after restart."))]) {
       const history = JSON.stringify(request.messages);

@@ -54,8 +54,8 @@ export async function startService(options: ServiceOptions) {
         ? (await knowledge.operatorPrinciples.read(role === "router" ? "router" : "execution")).text : undefined;
       const [principles, contactIndex] = await Promise.all([knowledge.readPrinciples(), role === "router" ? knowledge.readContactsIndex() : ""]);
       return {
-        sdk, indexes: [guidance, ...indexPaths.map(path => "Use SDK Read when needed for this index: " + path),
-          ...(contactIndex ? ["Current private contacts index, one lookup entry per person. Do not quote it in a reply."+ "\n" + contactIndex] : [])],
+        sdk, indexes: [guidance, ...indexPaths.filter(path => path !== knowledge.contactsIndexPath).map(path => "Use SDK Read when needed for this index: " + path),
+          ...(contactIndex ? ["Current private contacts index, one lookup entry per person. Use it directly; do not reread the index or quote it in a reply. Resolve profile links under " + knowledge.contactsDir + " and open only the relevant profile if needed.\n" + contactIndex] : [])],
         hooks, memoryDirectory: knowledge.memoryDir, operatorPrinciples: role === "router" ? custom : undefined,
         principles: role === "work" && custom?.trim() ? [...principles, { text: custom, roles: ["work"] as const }] : principles
       };

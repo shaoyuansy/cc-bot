@@ -44,7 +44,7 @@ export interface ConsoleEvent {
   failure?: { reason: string; code?: string; toolName?: string };
   usage?: ConsoleUsage;
   compact?: { trigger: "auto" | "manual"; beforeTokens: number; afterTokens?: number };
-  contextWindow?: { compactId: string; estimatedTokens: number; maxTokens: number; thresholdTokens?: number; autoCompactEnabled: boolean };
+  contextWindow?: { compactId: string; estimatedTokens: number; maxTokens: number; thresholdTokens?: number; autoCompactEnabled: boolean; categories?: {key: string; tokens: number}[] };
 }
 
 export interface ConsoleSnapshot {
@@ -102,7 +102,7 @@ export function projectEvent({
     contextWindow: contextWindow && {
       compactId: contextWindow.compactId, estimatedTokens: contextWindow.estimatedTokens,
       maxTokens: contextWindow.maxTokens, thresholdTokens: contextWindow.thresholdTokens,
-      autoCompactEnabled: contextWindow.autoCompactEnabled
+      autoCompactEnabled: contextWindow.autoCompactEnabled, categories: contextWindow.categories
     },
     compact: compact && {
       trigger: compact.trigger,

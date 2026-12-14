@@ -158,7 +158,10 @@ export function openRoleRunner(options: RoleRunOptions) {
           turn.first = performance.now() - turn.start;
         }
         if (event.type === "assistant" && event.error) turn.error = event.error;
-        turn.observe?.(event, event.type === "system" && event.subtype === "compact_boundary" ? readContext : undefined);
+        const sampleWindow = event.type === "system" && event.subtype === "compact_boundary" ||
+          options.role === "router" && event.type === "result" && event.subtype === "success" && !event.is_error &&
+          event.stop_reason !== "refusal" && event.num_turns > 0 && !turn.background.size && !turn.nativeWakePending?.size;
+        turn.observe?.(event, sampleWindow ? readContext : undefined);
         const refused = event.type === "stream_event" && !event.parent_tool_use_id &&
           event.event.type === "message_delta" && event.event.delta.stop_reason === "refusal"
           || event.type === "assistant" && !event.parent_tool_use_id && event.message.stop_reason === "refusal"

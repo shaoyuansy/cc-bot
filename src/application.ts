@@ -9,6 +9,7 @@ import type { DueNotice, FollowUp, Receipt, RecordedReceipt, SourceRef, Task, Ta
 import { deliveryFulfillsRequest, type ResultDelivery } from "./ledger/types.ts";
 import { RoleRunError, roleInterruption, openRoleRunner, runRole } from "./role-runner.ts";
 import { observeSdkEvents } from "./console/index.ts";
+import { windowCategories } from "./console/context-window.ts";
 import { createSdkFailureDiagnostics } from "./console/failures.ts";
 import type { ConsoleEvent, ConsoleSnapshot } from "./console/index.ts";
 import type { ConsoleHistory } from "./console/history.ts";
@@ -1668,12 +1669,14 @@ export class CCApplication {
             memoryReadCalls.delete(block.tool_use_id);
           }
         }
-        if (readContext && (role === "router" || role === "work") && event.type === "system" && event.subtype === "compact_boundary") {
+        const compactSample = event.type === "system" && event.subtype === "compact_boundary";
+        if (readContext && (compactSample || this.#options.eventHistory) && (role === "router" || role === "work") && (compactSample || event.type === "result")) {
           void readContext().then(usage => this.#recordEvents([{
             ...scope, id: event.uuid + ":window", role, taskId: input.taskId, kind: "session.context",
-            label: "SDK 压缩后窗口采样", at: new Date().toISOString(),
+            label: compactSample ? "SDK 压缩后窗口采样" : "SDK 会话窗口采样", at: new Date().toISOString(),
             contextWindow: { compactId: event.uuid, estimatedTokens: usage.totalTokens, maxTokens: usage.maxTokens,
-              thresholdTokens: usage.autoCompactThreshold, autoCompactEnabled: usage.isAutoCompactEnabled }
+              thresholdTokens: usage.autoCompactThreshold, autoCompactEnabled: usage.isAutoCompactEnabled,
+              categories: windowCategories(usage) }
           }])).catch(() => {});
         }
         const relay = input.supplementRelay ?? (role === "router" ? this.#residentRelay : undefined);

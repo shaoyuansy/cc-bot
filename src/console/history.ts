@@ -15,6 +15,8 @@ export class ConsoleHistory {
   readonly #receiptEvents: StatementSync;
   readonly #scope: StatementSync;
   readonly #scopeTask: StatementSync;
+  readonly #contextScope: StatementSync;
+  readonly #contextTask: StatementSync;
   #writeFailed = false;
 
   constructor(path: string) {
@@ -39,6 +41,12 @@ export class ConsoleHistory {
     this.#trace = this.#db.prepare("SELECT event FROM console_events WHERE json_extract(event, '$.traceId') = ? AND seq < ? ORDER BY seq DESC LIMIT ?");
     this.#scope = this.#db.prepare("SELECT event FROM console_events WHERE json_extract(event, '$.role') = ? AND seq < ? ORDER BY seq DESC LIMIT ?");
     this.#scopeTask = this.#db.prepare("SELECT event FROM console_events WHERE json_extract(event, '$.taskId') = ? AND json_extract(event, '$.role') = ? AND seq < ? ORDER BY seq DESC LIMIT ?");
+    const context = `(json_extract(event, '$.contextWindow') IS NOT NULL OR
+      (json_extract(event, '$.usage.source') = 'provider' AND
+        (json_extract(event, '$.usage.inputTokens') > 0 OR json_extract(event, '$.usage.cacheReadTokens') > 0 OR
+         json_extract(event, '$.usage.cacheWriteTokens') > 0)))`;
+    this.#contextScope = this.#db.prepare(`SELECT event FROM console_events WHERE json_extract(event, '$.role') = ? AND ${context} ORDER BY seq DESC LIMIT 60`);
+    this.#contextTask = this.#db.prepare(`SELECT event FROM console_events WHERE json_extract(event, '$.taskId') = ? AND json_extract(event, '$.role') = ? AND ${context} ORDER BY seq DESC LIMIT 60`);
     this.#event = this.#db.prepare("SELECT event FROM console_events WHERE id = ?");
     this.#receiptEvents = this.#db.prepare(`SELECT id, json_extract(event, '$.kind') AS kind, json_extract(event, '$.at') AS at
       FROM console_events WHERE id GLOB 'receipt:*' ORDER BY seq DESC LIMIT 400`);
@@ -85,6 +93,11 @@ export class ConsoleHistory {
     const rows = taskId ? this.#scopeTask.all(taskId, ...args) : this.#scope.all(...args);
     const events = rows.slice(0, limit).map(row => JSON.parse(row.event as string) as ConsoleEvent);
     return { events, nextCursor: rows.length > limit ? events.at(-1)?.id : undefined };
+  }
+
+  contextEvents(role: "router" | "work", taskId?: string): ConsoleEvent[] {
+    const rows = taskId ? this.#contextTask.all(taskId, role) : this.#contextScope.all(role);
+    return rows.map(row => JSON.parse(row.event as string) as ConsoleEvent);
   }
 
   recentReceipts(): NonNullable<ConsoleSnapshot["receipts"]> {

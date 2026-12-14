@@ -9,6 +9,9 @@
 .evolution-metrics dd { margin: 6px 0 0; font-size: 24px; font-weight: 500; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .evolution-library { border: 1px solid var(--board-border); border-radius: 14px; background: var(--board-surface); min-width: 0; overflow: clip; }
 .evolution-list-toolbar { min-height: 56px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--board-border); }
+.evolution-category { display: inline-flex; align-items: center; gap: 8px; color: var(--board-muted); font-size: 12px; max-width: 100%; }
+.evolution-category select { min-width: 0; max-width: 100%; padding: 6px 8px; border: 1px solid var(--board-border); border-radius: 6px; background: var(--board-surface); color: var(--board-text); font: inherit; }
+
 .evolution-list-actions { display: flex; align-items: center; gap: 12px; min-width: 0; max-width: 100%; margin-left: auto; }
 .evolution-list-actions > .board-button { flex-shrink: 0; }
 .evolution-list-updated { min-width: 0; margin: 0; color: var(--board-muted); font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
@@ -75,7 +78,10 @@
   .evolution-summary { grid-template-columns: minmax(0, 1fr); }
   .evolution-card { padding: 18px; }
   .evolution-list-toolbar { padding: 8px 12px; }
-  .evolution-list-actions { gap: 8px; }
+  .evolution-category { display: inline-flex; align-items: center; gap: 8px; color: var(--board-muted); font-size: 12px; max-width: 100%; }
+.evolution-category select { min-width: 0; max-width: 100%; padding: 6px 8px; border: 1px solid var(--board-border); border-radius: 6px; background: var(--board-surface); color: var(--board-text); font: inherit; }
+
+.evolution-list-actions { gap: 8px; }
   .evolution-list-label { display: none; }
   .evolution-table colgroup { display: none; }
   .evolution-table thead { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }

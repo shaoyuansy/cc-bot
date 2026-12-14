@@ -1,3 +1,4 @@
+import { projectContextWindow } from "./context-window.ts";
 import { nativeToolResultId } from "./failures.ts";
 
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
@@ -184,16 +185,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
   const operator = options.env?.CC_BOT_CONSOLE_OPERATOR || "Operator";
   const taskAt = (id: string) => ledger.task(decodeURIComponent(id)) ?? webError(404, "TASK_NOT_FOUND");
   const contexts = (scope: "router" | "work", task?: Task) => {
-    const h = history.pageScope(scope, { taskId: task?.id, limit: 50 });
-    const e = h.events.find(x => x.contextWindow);
-    const provider = h.events.find(x => x.usage?.source === "provider" && x.usage.inputTokens);
-    const token = e?.contextWindow;
-    return token ? { status: "ready", basis: scope === "router" ? "router-request-estimate" : "work-request-estimate",
-      tokens: token.estimatedTokens, contextWindow: token.maxTokens, requestAt: e.at,
-      ...(provider && { providerInput: { tokens: provider.usage!.inputTokens, at: provider.at,
-        sameRequest: !!provider.requestId && provider.requestId === e.requestId } }) }
-      : { status: "unavailable", reason: task && !task.sessions.work ? "task-not-started"
-        : h.events[0]?.compact ? "awaiting-model-usage" : undefined };
+    return projectContextWindow(history.contextEvents(scope, task?.id), task && !task.sessions.work ? "task-not-started" : undefined);
   };
   const webapi: WebAPI = async request => {
     const { path, query, method, body, sessionId } = request;
@@ -481,7 +473,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         : { conversationId: webRoom, accepted: true, status: "accepted" }, 202);
     }
     if (get && (path === "/evolution" || path.startsWith("/evolution/items/"))) {
-      const files = await inventory(knowledge.memoryEntriesDir, knowledge.skillsDir);
+      const { files, categories } = await inventory(knowledge.memoryIndexPath, knowledge.skillsDir);
       if (path !== "/evolution") {
         const row = files.find(x => x.data.id === path.split("/").at(-1));
         if (!row) return webError(404, "EVOLUTION_CONTENT_UNAVAILABLE");
@@ -491,12 +483,18 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       }
       const kind = query.get("kind");
       const search = (query.get("q") ?? "").toLowerCase();
+      const category = kind !== "skill" ? query.get("category") : null;
       const rows = files.map(x => x.data).filter(x => (kind !== "memory" && kind !== "skill" || x.kind === kind)
+        && (!category || x.categories.includes(category))
         && (!search || (x.name + " " + (x.summary ?? "")).toLowerCase().includes(search)));
+      if (!query.has("sort") || query.get("sort") === "updated") {
+        const direction = query.get("direction") === "asc" ? 1 : -1;
+        rows.sort((a, b) => direction * a.updatedAt.localeCompare(b.updatedAt) || a.id.localeCompare(b.id));
+      }
       const memories = files.filter(x => x.data.kind === "memory").length;
       const skills = files.length - memories;
       return ok({ ...page(rows, offset, limit), limit, status: "ready", coverage: "bot-shared-current-state",
-        memory: { acceptedCount: memories, candidateCount: 0, readCount: null, searchCount: null, lastUsedAt: null, trackingSince: null },
+        memory: { categories, acceptedCount: memories, candidateCount: 0, readCount: null, searchCount: null, lastUsedAt: null, trackingSince: null },
         skills: { activeCount: skills, candidateCount: 0, loadCount: null, lastUsedAt: null, trackingSince: null,
           coverage: "bot-installed-and-learned", totalCount: skills, installedCount: skills, inventoryComplete: true } });
     }
