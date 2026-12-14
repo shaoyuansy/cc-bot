@@ -68,7 +68,7 @@
 .task-dialogue .execution-transcript .message-user { width: fit-content; max-width: 90%; align-self: flex-end; }
 .task-dialogue .execution-transcript .message-user > .message-body { max-width: none; }
 .task-dialogue .execution-transcript .message-assistant:not(:has(.thinking-message)) { width: fit-content; max-width: 90%; align-self: flex-start; }
-.task-dialogue .execution-transcript .message-assistant:not(:has(.thinking-message)) > .message-body { max-width: none; }
+.task-dialogue .execution-transcript .message-assistant:not(:has(.thinking-message)) > .message-body { max-width: 100%; }
 @media (max-width: 520px) {
   .task-dialogue .execution-transcript .message-user,
   .task-dialogue .execution-transcript .message-assistant:not(:has(.thinking-message)) { max-width: 96%; }
