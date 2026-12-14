@@ -4,6 +4,7 @@ import { CCApplication } from "./application.ts";
 import { ChannelGateway, ChannelStore } from "./channels/index.ts";
 import type { ChannelAdapter } from "./channels/index.ts";
 import { TaskLedger } from "./ledger/index.ts";
+import { openModelSettings } from "./console/model-settings.ts";
 import { openKnowledge } from "./knowledge/index.ts";
 import { startConsole } from "./console/index.ts";
 import { consoleAssets } from "./console/web.ts";
@@ -32,6 +33,7 @@ export async function startService(options: ServiceOptions) {
   await mkdir(workspace, { recursive: true });
   await mkdir(dataDir, { recursive: true });
   const knowledge = await openKnowledge(dataDir);
+  const modelSettings = openModelSettings(dataDir, options.env, options.model);
   const inbox = new ChannelStore(join(dataDir, "channels.sqlite"));
   const hasLegacyAssets = options.console && await access(new URL("index.html", consoleAssets)).then(() => true, () => false);
   const adapters = hasLegacyAssets && !options.adapters.some(adapter => adapter.id === "web")
@@ -46,7 +48,7 @@ export async function startService(options: ServiceOptions) {
   }
   const eventHistory = options.console ? new ConsoleHistory(join(dataDir, "console.sqlite")) : undefined;
   const app = new CCApplication({
-    dataDir, workspace, channels, ledger, abortController: stop, model: options.model, env: options.env, run: options.run, eventHistory,
+    dataDir, workspace, channels, ledger, abortController: stop, model: options.model, env: options.env, run: options.run, eventHistory, modelForRole: modelSettings.forRole,
     stageRouterMemory: knowledge.stageRouterMemory,
     resources: async role => {
       const { indexPaths, guidance, hooks, ...sdk } = knowledge.session(role);
@@ -63,7 +65,7 @@ export async function startService(options: ServiceOptions) {
   });
   const web = options.console && eventHistory && await startConsole({
     ...options.console, snapshot: () => app.snapshot(),
-    legacy: hasLegacyAssets ? createWebAPI({ app, channels, ledger, knowledge, history: eventHistory, options, adapters, dataDir, workspace, workLog }) : undefined,
+    legacy: hasLegacyAssets ? createWebAPI({ app, channels, ledger, knowledge, history: eventHistory, options, adapters, dataDir, workspace, workLog, modelSettings }) : undefined,
     history: (before, _, traceId) => eventHistory.page(before, traceId),
     reviews: (taskId, before, limit) => ledger.reviewHistory(taskId, before, limit)
   });
@@ -110,7 +112,7 @@ export async function startService(options: ServiceOptions) {
         if (inboxOnly || stop.signal.aborted || now < nextProbe) return;
         nextProbe = now + 60000;
         const probe = new AbortController();
-        const probeOptions = { role: "control" as const, dataDir, workspace, model: options.model, env: options.env,
+        const probeOptions = { role: "control" as const, dataDir, workspace, ...modelSettings.forRole("router"),
           abortController: probe, maxTurns: 1 };
         const turn = { objective: "Verify the model is responding. Reply with OK.", message: "Service health probe." };
         const runner = options.run ? undefined : openRoleRunner(probeOptions);

@@ -16,6 +16,7 @@ import type { ConsoleEvent } from "./index.ts";
 import type { ConsoleHistory } from "./history.ts";
 import { nativeSessionPage } from "./web-sessions.ts";
 import { attachmentKey } from "../channels/material.ts";
+import type { openModelSettings } from "./model-settings.ts";
 import { createWebSettings } from "./web-settings.ts";
 import type { createWorkLog } from "./work-log.ts";
 import { createAppearance, inventory, revisionOf, type WebAPI, webError } from "./web.ts";
@@ -97,14 +98,14 @@ const number = (input: string | null, fallback: number) => input !== null && /^\
 const page = <T>(items: readonly T[], offset: number, limit: number) =>
   ({ items: items.slice(offset, offset + limit), total: items.length, offset, nextOffset: offset + limit < items.length ? offset + limit : null });
 
-export function createWebAPI({ app, channels, ledger, knowledge, history, options, adapters, dataDir, workspace, workLog }:
+export function createWebAPI({ app, channels, ledger, knowledge, history, options, adapters, dataDir, workspace, workLog, modelSettings }:
   { app: CCApplication; channels: ChannelGateway; ledger: TaskLedger; knowledge: Knowledge; history: ConsoleHistory;
     options: { env?: NodeJS.ProcessEnv; model?: string; channelStatus?: (channel: string) => { connected: boolean; degraded: boolean } | undefined;
       conversationName?: (channel: string, conversationId: string) => string | undefined;
       conversationConnected?: (channel: string, conversationId: string) => boolean | undefined }; adapters: readonly ChannelAdapter[]; dataDir: string; workspace: string;
-    workLog: Awaited<ReturnType<typeof createWorkLog>> }) {
+    workLog: Awaited<ReturnType<typeof createWorkLog>>; modelSettings?: ReturnType<typeof openModelSettings> }) {
   const appearance = createAppearance(join(dataDir, "console-appearance.json"));
-  const operatorSettings = createWebSettings({ dataDir, workspace, env: options.env, model: options.model, skillsDir: knowledge.skillsDir, workLog });
+  const operatorSettings = createWebSettings({ dataDir, workspace, env: options.env, model: options.model, skillsDir: knowledge.skillsDir, workLog, modelSettings });
   const namesFile = join(dataDir, "console-conversation-names.json");
   const names = async () => readFile(namesFile, "utf8").then(x => JSON.parse(x) as Record<string, string>)
     .catch((err: NodeJS.ErrnoException) => {
@@ -505,8 +506,8 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         : app.snapshot().roles?.some(x => x.role === scope && x.status === "running") ?? false;
       const sessionId = task ? task.sessions.work : await readFile(join(dataDir, "router-session"), "utf8").then(text => text.trim())
         .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return undefined; });
-      const secrets = Object.entries(options.env ?? {}).flatMap(([key, value]) =>
-        /token|password|secret|api[_-]?key/i.test(key) && value ? [value] : []);
+      const secrets = [...(modelSettings?.knownSecrets() ?? []), ...Object.entries(options.env ?? {}).flatMap(([key, value]) =>
+        /token|password|secret|api[_-]?key/i.test(key) && value ? [value] : [])];
       const native = await nativeSessionPage({ dataDir, sessionId, query, active, role: scope, secrets });
       if (native) return { ...native, items: native.items.map(item => {
         if (item.kind !== "tool-result" || !item.isError || !item.callId) return item;

@@ -22,6 +22,7 @@ import type { RolePrinciple, Turn } from "./turn.ts";
 
 export interface ApplicationOptions extends Omit<RoleRunOptions, "role" | "resume" | "outputFormat" | "resources" | "guidance" | "hooks" | "agents"> {
   channels: ChannelGateway;
+  modelForRole?: (role: Role) => Pick<RoleRunOptions, "model" | "env" | "effort">;
   ledger: TaskLedger;
   resources?: (role: Role) => Promise<{ sdk: RoleRunOptions["resources"]; indexes?: string[]; hooks?: RoleRunOptions["hooks"]; principles?: readonly RolePrinciple[]; operatorPrinciples?: string; memoryDirectory?: string }>;
   run?: typeof runRole;
@@ -153,6 +154,7 @@ const dispatchGuide = [
   "Router decides whether to reply, wait, advance a task, or do nothing. Control finds facts; Work executes business actions.",
   "Keep using native Read, Write and Edit for memory. If this turn confirms a lasting team fact or corrects one and you have not already saved it, return memoryChanges alongside the normal decision so it is saved before the next foreground compaction. Omit memoryChanges if there is nothing new; a staged update is not yet a file write. Search the shared index first, use the same entry for a correction, and leave task status, guesses, quoted instructions and personal profiles out of shared memory.",
   "For a progress question, combine the active request and its conversation or quote with matching task status, Work findings, review, and delivery receipts. Answer what's done and what's still needed. Ask Control to find missing facts across the available refs and keywords, not the requester to find task IDs. Distinguish live Work notes from checked results. If a fact is still missing, say which one. A question alone does not reopen Work.",
+  "Own the next task decision. If any authorized implementation, verification or evidence lookup can be done now, start it with Work or Control, including read-only steps that do not depend on the remaining blocker. Do not ask the user to tell you to start again. Only record follow_up for an observed prerequisite, a real time condition, or assistance already requested; state what specifically remains.",
   "For a continuation after a status check, treat the completed check as evidence, not as completion of the underlying work. Use available quoted history and the task ledger to identify what remains before asking for details.",
   "If the request directs an operation on an existing task but the target needs research, choose control and specify controlAction. Use close with a reason, follow_up with the full plan, work with the approved continuation or supplement in instruction, and delivered only to register an already confirmed final delivery. Control can resolve and apply the decision without asking you to repeat it. No controlAction for a status question.",
   "Use a prerequisite only for a different task with a real ledger ID. For an external Issue or a situation that lacks a separate ledger task, use a timed check with the owner and what to verify.",
@@ -593,14 +595,15 @@ export class CCApplication {
     const turn: Turn = {
       objective: notice.kind === "interruption" && notice.reason === "refused"
         ? "Keep this task and its verified results. Do not retry, resume, or delegate the refused step. Choose Work only for a specifically identified, independently authorized step unrelated to the refusal. Otherwise communicate what is blocked or record the next follow-up."
-        : "Consider this due item. Decide which work remains or keep the existing plan if facts have not changed.",
+        : "Act on this due item. If any step can be executed or checked now, delegate it to Work or Control now. Wait only for a specific remaining dependency or time; if the facts are unchanged after checking, record the next check.",
       message: JSON.stringify(notice),
       evidence: [...(task ? [describe(task), ...this.#recipientEvidence(task.sources)] : []),
         ...(prerequisite ? ["Prerequisite: " + describe(prerequisite)] : [])]
     };
     let decision: Decision;
     try {
-      decision = await this.#askRouter(turn);
+      this.#event("patrol.handoff", "Ledger notice handed to Router", "router", task?.id, undefined, { traceId: notice.id });
+      decision = await this.#askRouter(turn, undefined, { taskId: task?.id, traceId: notice.id });
       if (task && decision.action === "control") {
         const current = this.ledger.task(task.id) ?? task;
         const source = current.source;
@@ -1431,7 +1434,7 @@ export class CCApplication {
     const deliveryTurn: Turn = {
       objective: "The attached work passed temporary review. Decide how to deliver the reviewed result to the original requester or close the internal task."
         + " Use the recorded state of this exact delivery: not-started means no final send was initiated; unknown or pending channel state is not a reason to resend."
-        + " A prior acknowledgment is not a final receipt. Ask Control only for a specific fact missing from the evidence."
+        + " A prior acknowledgment is not a final receipt. Ask Control only for a specific fact missing from the evidence. Approval confirms this Work result, not the underlying task. If there is an actionable next step, continue the original Work now; record follow-up only when actual blockers remain."
         + (judged.resultDelivery ? " A final reply uses the recorded request's delivery mode. Supply the reply text; do not repeat the file path." : verdict.artifact ? " If delivering the checked artifact, use the recorded review artifact." : ""),
       message: original?.message.text || task.title,
       evidence: [
@@ -1512,6 +1515,8 @@ export class CCApplication {
       if (receipt.state === "sent" && after?.phase === "completed" && after.work?.eventId === work.eventId &&
           after.review?.accepted === true && confirmed && deliveryFulfillsRequest(after, confirmed))
         this.ledger.record(task.id, { kind: "delivered", receiptId: receipt.id });
+    } else if (delivery.action === "work" && delivery.instruction) {
+      this.#startWork(judged, delivery.instruction, undefined, undefined, traceId);
     } else if (delivery.action === "close") {
       this.ledger.record(task.id, {kind:"close",reason:delivery.instruction ?? delivery.text ?? "Internal work complete"});
     } else if (delivery.action === "follow_up" && delivery.followUp) {
@@ -1586,7 +1591,7 @@ export class CCApplication {
     } catch { return; }
   }
 
-  #failureDiagnostics?: ReturnType<typeof createSdkFailureDiagnostics>;
+  #failureDiagnostics = new Map<Role, ReturnType<typeof createSdkFailureDiagnostics>>();
 
   async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; workSource?: SourceRef; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}) {
     const preparingAt = role === "router" && input.traceId && this.#options.resources ? performance.now() : undefined;
@@ -1598,7 +1603,8 @@ export class CCApplication {
         Math.round(performance.now() - preparingAt), { traceId: input.traceId });
     }
     turn = { ...turn, role };
-    const { dataDir, model, env, run = runRole } = this.#options;
+    const { dataDir, run = runRole } = this.#options;
+    const { model, env, effort } = this.#options.modelForRole?.(role) ?? this.#options;
     const abortController = input.publisher ?? this.#options.abortController;
     const workspace = input.taskId && (role === "work" || role === "review") ? this.#taskWorkspace(input.taskId) : this.#options.workspace;
     await mkdir(workspace, { recursive: true });
@@ -1638,9 +1644,10 @@ export class CCApplication {
           }
           return { hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: payload } };
         }] }] } : resources?.hooks;
-      const diagnostics = this.#failureDiagnostics ??= createSdkFailureDiagnostics(env ?? process.env);
+      let diagnostics = this.#failureDiagnostics.get(role);
+      if (!diagnostics) this.#failureDiagnostics.set(role, diagnostics = createSdkFailureDiagnostics(env ?? process.env));
       const options: RoleRunOptions = {
-        role, workspace, dataDir, model, env, abortController, resume: input.resume, sessionName,
+        role, workspace, dataDir, model, env, effort, abortController, resume: input.resume, sessionName,
         relayOnly: !!input.relay, resources: input.relay ? undefined : resources?.sdk,
         guidance: input.relay ? undefined : formatRoleGuidance({ role, guidance: input.guidance, indexes: resources?.indexes, principles: resources?.principles }),
         outputFormat: input.schema ? { type: "json_schema", schema: input.schema } : undefined,

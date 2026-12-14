@@ -411,3 +411,43 @@ test("missing old Bot quote is read in its original room, used to find the conti
   assert.deepEqual(reads, ["old-original-not-in-inbox", "other-room"]);
   assert.equal(f.ledger.tasks().length, 1);
 });
+
+test("due work starts without another request and a self prerequisite remains on the ledger", async t => {
+  const now = new Date().toISOString();
+  const next = new Date(Date.now()+3600000).toISOString();
+  let workStarts=0;
+  const f=await fixture(t,async (options,turn)=>{
+    if(options.role==="work"){workStarts++;assert.match(turn.objective,/Verify current evidence/);return result("work-self-plan","Evidence is still missing.");}
+    if(options.role==="review")return result("review-self-plan","",{accepted:true,reason:"Evidence was checked"});
+    if(turn.objective.startsWith("Act on this due item"))return result("router-self-plan","",{action:"work",instruction:"Verify current evidence"});
+    if(turn.objective.includes("passed temporary review"))return result("router-self-plan","",{action:"follow_up",followUp:{
+      kind:"prerequisite",taskId:"actionable-now",nextStep:"Check external release evidence",assignee:"CC Bot",checkAt:next
+    }});
+    return result("router-self-plan","",{action:"ignore"});
+  });
+  const task=f.ledger.createTask({id:"actionable-now",title:"Actionable task"});
+  f.ledger.record(task.id,{kind:"follow-up",plan:{kind:"time",checkAt:now,nextStep:"Verify current evidence",assignee:"CC Bot"}});
+  await f.app.patrol(now);
+  await f.app.waitForWork();
+  assert.equal(workStarts,1);
+  assert.equal(f.ledger.task(task.id)?.review?.accepted,true);
+  assert.deepEqual(f.ledger.task(task.id)?.followUp?.plan,{kind:"time",checkAt:next,nextStep:"Check external release evidence",assignee:"CC Bot"});
+});
+
+test("approved interim evidence can advance the same Work without waiting for another user command", async t=>{
+  const seen: (string|undefined)[]=[];
+  const f=await fixture(t,async(o,turn)=>{
+    if(o.role==="work"){seen.push(o.resume);return result("work-auto","result-"+seen.length);}
+    if(o.role==="review")return result("review-auto-"+seen.length,"",{accepted:true,reason:"Verified"});
+    if(turn.objective.includes("passed temporary review")){
+      return result("router-auto","",seen.length===1?{action:"work",instruction:"Now independently verify the remaining evidence"}:{action:"close",instruction:"Both authorized steps verified"});
+    }
+    return result("router-auto","",{action:"work",title:"Proactive continuation",instruction:"Collect first evidence"});
+  });
+  f.channels.receive(message("proactive-task","Do both evidence checks"));
+  await f.app.poll();
+  await f.app.waitForWork();
+  assert.deepEqual(seen,[undefined,"work-auto"]);
+  assert.equal(f.ledger.tasks().length,1);
+  assert.equal(f.ledger.tasks()[0]?.phase,"closed");
+});

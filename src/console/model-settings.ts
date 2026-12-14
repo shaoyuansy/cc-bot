@@ -1,0 +1,190 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { rename, unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { Role, SessionOptions } from "../runtime.ts";
+import { webError } from "./web.ts";
+
+const roles = { router: "router", control: "control", review: "review", task: "work" } as const;
+type RoleName = keyof typeof roles;
+const supported = ["low", "medium", "high", "xhigh", "max"] as const;
+type Effort = typeof supported[number];
+type Selection = { provider: string; model: string; reasoningEffort?: Effort };
+type Model = { id: string; name: string | null; input: ("text" | "image")[] | null; efforts: false | Record<string,string | null> | null };
+type Provider = { id: string; endpoint: string; secret?: string | null; models: Model[] };
+type Config = { version: string; providers: Provider[]; roles: Partial<Record<RoleName, Selection>> };
+
+const invalid = () => webError(400, "SETTINGS_INPUT_INVALID");
+const effortSet = new Set<string>(supported);
+const comparable = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const modelName = (name: unknown): string => typeof name === "string" && name.length > 0 && name.length <= 256 && name.trim() === name && !/[\x00-\x1f\x7f]/.test(name) ? name : invalid();
+
+function endpoint(value: unknown, editing: boolean): string {
+  if (value === "") return "";
+  if (typeof value !== "string" || value.length > 1024) return invalid();
+  try {
+    const u = new URL(value);
+    if (u.username || u.password || u.search || u.hash || (u.protocol !== "https:" && (u.protocol !== "http:" ||
+      (editing && !["127.0.0.1","localhost","[::1]"].includes(u.hostname))))) return invalid();
+    return u.href.replace(/\/$/, "");
+  } catch { return invalid(); }
+}
+const origin = (value: string) => new URL(value || "https://api.anthropic.com").origin;
+
+export function openModelSettings(dataDir: string, env: NodeJS.ProcessEnv = process.env, model?: string) {
+  const file = join(dataDir, "credentials.model-settings.json");
+  const defaultModel = model || env.CC_BOT_MODEL || env.ANTHROPIC_MODEL || "";
+  let defaultEndpoint = "";
+  try { defaultEndpoint = endpoint(env.ANTHROPIC_BASE_URL || "", false); } catch {}
+  const entry = (id: string): Model => ({ id, name: null, input: null, efforts: null });
+  const defaults: Config = {version: "deployment", providers: [{id:"claude", endpoint:defaultEndpoint,
+    models: defaultModel ? [entry(defaultModel)] : []}], roles:{}};
+  const load = (): Config => {
+    try { return JSON.parse(readFileSync(file, "utf8")) as Config; }
+    catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; return structuredClone(defaults); }
+  };
+  let saved = load();
+  const running = structuredClone(saved);
+  let queue = Promise.resolve();
+  const auth = (p: Provider): {name: "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"; value: string; source: string} | undefined => {
+    if (p.secret === null) return;
+    if (p.secret) return {name: p.id === "claude" && env.ANTHROPIC_AUTH_TOKEN ? "ANTHROPIC_AUTH_TOKEN" : "ANTHROPIC_API_KEY", value:p.secret, source:"console"};
+    if (p.id !== "claude" || origin(p.endpoint) !== origin(defaultEndpoint)) return;
+    if (env.ANTHROPIC_AUTH_TOKEN) return {name:"ANTHROPIC_AUTH_TOKEN", value:env.ANTHROPIC_AUTH_TOKEN, source:"environment"};
+    if (env.ANTHROPIC_API_KEY) return {name:"ANTHROPIC_API_KEY", value:env.ANTHROPIC_API_KEY, source:"environment"};
+  };
+  const getProvider = (config: Config, id: unknown) => config.providers.find(p=>p.id===id);
+  const selection = (config: Config, role: RoleName): Selection =>
+    config.roles[role] ?? {provider: "claude", model: defaultModel};
+  const runtime = (config: Config, role: RoleName): Pick<SessionOptions,"env" | "model" | "effort"> => {
+    const s = selection(config,role), p = getProvider(config,s.provider)!;
+    if (p.id==="claude" && p.endpoint===defaultEndpoint && p.secret===undefined) return {env,model:s.model || undefined,effort:s.reasoningEffort};
+    const e = {...env};
+    for (const key of ["ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_BASE_URL","ANTHROPIC_CUSTOM_HEADERS","ANTHROPIC_MODEL",
+      "ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_SMALL_FAST_MODEL"]) delete e[key];
+    // Preserve the existing route's deployment headers only on its original origin.
+    if (p.id==="claude" && origin(p.endpoint)===origin(defaultEndpoint) && env.ANTHROPIC_CUSTOM_HEADERS)
+      e.ANTHROPIC_CUSTOM_HEADERS=env.ANTHROPIC_CUSTOM_HEADERS;
+    if (p.endpoint) e.ANTHROPIC_BASE_URL=p.endpoint;
+    const a=auth(p);
+    if (a) e[a.name]=a.value;
+    return {env:e, model:s.model || undefined, effort:s.reasoningEffort};
+  };
+  const affects = (r: RoleName) => !comparable(runtime(saved,r),runtime(running,r));
+  const restart = () => (Object.keys(roles) as RoleName[]).some(affects);
+  const secretState = (p: Provider) => ({configured:!!auth(p),writable:true,source:auth(p)?.source ?? "not-configured"});
+  const references = (config: Config, provider: string, id: string) => [
+    ...(provider==="claude"&&id===defaultModel?["default"]:[]),
+    ...(Object.keys(roles) as RoleName[]).filter(role=>selection(config,role).provider===provider&&selection(config,role).model===id).map(role=>"role:"+role)
+  ];
+  const entries = (config: Config) => config.providers.map(p=>({provider:p.id,name:p.id==="claude"?"Claude Agent SDK":p.id,
+    api:"anthropic-messages",baseURL:p.endpoint,baseURLConfigured:!!p.endpoint,secret:secretState(p),
+    models:p.models.map(m=>({id:m.id,name:m.name??m.id,configuredName:m.name,configuredInput:m.input,input:m.input??[],
+      configuredReasoningEfforts:m.efforts,reasoningEfforts:m.efforts?Object.keys(m.efforts).filter(x=>effortSet.has(x)):[],
+      references:references(config,p.id,m.id)}))}));
+  const role = (r: RoleName) => ({role:r,editable:true,saved:selection(saved,r),savedExplicit:!!saved.roles[r],
+    running:selection(running,r),nextStart:selection(saved,r),environmentOverrides:[],restartRequired:affects(r)});
+  const catalog = () => ({version:saved.version,editable:true,providers:entries(saved)});
+  function project() {
+    const route=selection(running,"router"), provider=getProvider(running,route.provider)!;
+    const limit=Number(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW);
+    return { modelVersion:saved.version, model:{...route,api:"anthropic-messages",baseURL:provider.endpoint,
+      contextWindow:Number.isSafeInteger(limit)&&limit>0?limit:null},
+      roleModels:{catalog:entries(saved),roles:(Object.keys(roles) as RoleName[]).map(role)},
+      secrets:{model:secretState(getProvider(saved,"claude")!),github:{configured:false,writable:false,source:"not-configured"}},
+      restartRequired:restart() };
+  }
+  async function change(input: Record<string,unknown>, update: (draft: Config) => void) {
+    const next = queue.then(async () => {
+      if (input.expectedVersion!==saved.version) webError(409,"SETTINGS_VERSION_CONFLICT");
+      const draft=structuredClone(saved);
+      update(draft);
+      if (comparable(draft,saved)) return false;
+      draft.version=randomUUID();
+      const tmp=file+"."+draft.version+".tmp";
+      try { await writeFile(tmp,JSON.stringify(draft),{encoding:"utf8",mode:0o600,flag:"wx"}); await rename(tmp,file); }
+      finally { await unlink(tmp).catch(()=>{}); }
+      saved=draft;
+      return true;
+    });
+    queue=next.then(()=>{},()=>{});
+    return next;
+  }
+  const savedReceipt = (changed: boolean) => ({ok:true,changed,checkOnly:false,version:saved.version,restartRequired:restart(),liveApplied:false});
+  async function saveProvider(b: Record<string,unknown>) {
+    return savedReceipt(await change(b,c=>{
+      if (b.api!==undefined&&b.api!=="anthropic-messages"&&b.api!=="") return invalid();
+      if (typeof b.provider!=="string"||!(/^[a-z][a-z0-9-]{0,63}$/).test(b.provider)) return invalid();
+      const p=getProvider(c,b.provider);
+      if (b.action==="create") {
+        if (p) return webError(409,"SETTINGS_MODEL_EXISTS");
+        if (!b.baseURL) return invalid();
+        c.providers.push({id:b.provider, endpoint:endpoint(b.baseURL,true),models:[entry(modelName(b.model))]});
+      } else {
+        if (!p) return invalid();
+        if (b.baseURL!==undefined) {
+          const next=endpoint(b.baseURL,true);
+          // A stored key is specific to its original API origin.
+          if (p.secret && origin(p.endpoint)!==origin(next)) p.secret=null;
+          p.endpoint=next;
+        }
+      }
+    }));
+  }
+  async function saveCatalog(b: Record<string,unknown>) {
+    return savedReceipt(await change(b,c=>{
+      const p=getProvider(c,b.provider);
+      if(!p) return invalid();
+      const prior=p.models.find(m=>m.id===b.id);
+      if(b.action==="remove"){
+        if(!prior || b.confirm!==true || references(c,p.id,prior.id).length) return invalid();
+        p.models=p.models.filter(m=>m!==prior); return;
+      }
+      if (b.action!=="add"&&b.action!=="edit" || b.action==="edit"&&!prior) return invalid();
+      const id=modelName(b.model);
+      if(prior&&id!==prior.id&&references(c,p.id,prior.id).length) return invalid();
+      if(p.models.some(m=>m.id===id&&m!==prior)) return webError(409,"SETTINGS_MODEL_EXISTS");
+      const m:Model=prior??entry(id);
+      m.id=id;
+      if(b.name!==undefined) m.name=typeof b.name==="string"&&b.name.trim() ? modelName(b.name.trim()) : null;
+      if(b.input!==undefined) {
+        if(b.input!==null&&(!Array.isArray(b.input)||!b.input.every(x=>x==="text"||x==="image"))) return invalid();
+        m.input=b.input as Model["input"];
+      }
+      if(b.reasoningEfforts!==undefined) {
+        const e=b.reasoningEfforts;
+        if(e!==false&&e!==null&&(typeof e!=="object"||Array.isArray(e)||!Object.entries(e as object).every(([k,v])=>effortSet.has(k)&&(v===null||v===k)))) return invalid();
+        m.efforts=e as Model["efforts"];
+      }
+      if(!prior)p.models.push(m);
+    }));
+  }
+  async function saveRole(b: Record<string,unknown>) {
+    if(typeof b.role!=="string"||!Object.hasOwn(roles,b.role)) return invalid();
+    const r=b.role as RoleName;
+    const changed=await change(b,c=>{
+      const p=getProvider(c,b.provider), m=p?.models.find(m=>m.id===b.model);
+      if(!p||!m) return invalid();
+      const selected:Selection={provider:p.id,model:m.id};
+      if(b.reasoningEffort&&b.reasoningEffort!=="model-default") {
+        if(typeof b.reasoningEffort!=="string"||!effortSet.has(b.reasoningEffort)||!m.efforts||!Object.hasOwn(m.efforts,b.reasoningEffort)) return invalid();
+        selected.reasoningEffort=b.reasoningEffort as Effort;
+      }
+      c.roles[r]=selected;
+    });
+    return {...savedReceipt(changed),role:role(r)};
+  }
+  async function saveSecret(b: Record<string,unknown>) {
+    const id=b.provider??"claude";
+    await change(b,c=>{
+      const p=getProvider(c,id);
+      if(!p||b.confirm!==true) return invalid();
+      if(b.action==="clear")p.secret=null;
+      else if(b.action==="replace"&&typeof b.value==="string"&&b.value.trim()===b.value&&b.value.length>0&&b.value.length<=8192&&!/[\x00-\x1f\x7f]/.test(b.value))p.secret=b.value;
+      else return invalid();
+    });
+    return {ok:true,state:secretState(getProvider(saved,id)!)};
+  }
+  const knownSecrets = () => [...new Set([saved,running].flatMap(c=>c.providers.flatMap(p=>auth(p)?.value??[])))];
+  return { project,catalog,saveCatalog,saveProvider,saveRole,saveSecret,knownSecrets,forRole: (r: Role) => runtime(running,r==="work"?"task":r) };
+}

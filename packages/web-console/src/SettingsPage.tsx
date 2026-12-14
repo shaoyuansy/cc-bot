@@ -82,10 +82,11 @@ export default function SettingsPage({onClose,registerClose}:{onClose?:()=>void;
     </div></aside>
     <div className="settings-panels" ref={panels}>
      <div role="tabpanel" id="settings-panel-models" aria-labelledby="settings-tab-models" hidden={section!=='models'} tabIndex={0}><ReadErrorVisibility active={section==='models'}>
-      <ModelCatalogEditor key={`catalog-${refreshKey}`} settingsVersion={query.data.version} defaultProvider={query.data.model.provider} onSaved={query.refresh} onStateChange={onRoleState}/>
+      {query.data.model.contextWindow != null && <p className="muted">当前上下文上限：{query.data.model.contextWindow.toLocaleString('zh-CN')} tokens</p>}
+      <ModelCatalogEditor key={`catalog-${refreshKey}`} settingsVersion={query.data.modelVersion??query.data.version} defaultProvider={query.data.model.provider} onSaved={query.refresh} onStateChange={onRoleState}/>
      </ReadErrorVisibility></div>
      <div role="tabpanel" id="settings-panel-roles" aria-labelledby="settings-tab-roles" hidden={section!=='roles'} tabIndex={0}><ReadErrorVisibility active={section==='roles'}>
-      <div className="settings-role-stack">{query.data.roleModels?.roles.map(role=><RoleModelEditor key={`${role.role}-${refreshKey}`} state={role} onStateChange={onRoleState} catalog={query.data!.roleModels.catalog} version={query.data!.version} onSaved={query.refresh} onReload={reload} reloading={query.loading||busyRoles}/>)}</div></ReadErrorVisibility>
+      <div className="settings-role-stack">{query.data.roleModels?.roles.map(role=><RoleModelEditor key={`${role.role}-${refreshKey}`} state={role} onStateChange={onRoleState} catalog={query.data!.roleModels.catalog} version={query.data!.modelVersion??query.data!.version} onSaved={query.refresh} onReload={reload} reloading={query.loading||busyRoles}/>)}</div></ReadErrorVisibility>
      </div>
      <div role="tabpanel" id="settings-panel-principles" aria-labelledby="settings-tab-principles" hidden={section!=='principles'} tabIndex={0}><ReadErrorVisibility active={section==='principles'}>
       <WorkPrinciplesEditor role="router" active={section==='principles'} onStateChange={onRoleState}/>

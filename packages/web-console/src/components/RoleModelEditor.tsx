@@ -4,7 +4,7 @@ import {api, ApiError, errorText, type RoleModelCatalog, type RoleModelSelection
 import {Badge, Button} from './BoardPrimitives';
 import {Confirm} from './ConfirmDialog';
 
-const labels = {router:'Router',task:'任务执行'};
+const labels = {router:'Router',control:'Control',review:'临时审核',task:'任务执行'};
 const effortLabels:Record<string,string> = {'model-default':'模型默认',off:'关闭',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高'};
 const sourceLabels:Record<string,string> = {process:'进程环境', 'project-env':'安装环境文件', 'user-env':'用户环境文件',environment:'启动环境'};
 const describe = (selection:RoleModelSelection) => `${selection.provider} / ${selection.model||'SDK 默认'} · ${effortLabels[selection.reasoningEffort??'model-default']??selection.reasoningEffort}`;
@@ -30,7 +30,7 @@ export function RoleModelEditor({state,catalog,version,onSaved,onReload,reloadin
    // A write acknowledgement alone does not prove this is still the saved version.
    const latest=await api<import('../api').OperatorSettings>('/settings');
    const saved=latest.roleModels?.roles.find(row=>row.role===state.role);
-   if(latest.version!==receipt.version||!saved||!same(saved.saved,draft))throw new Error('UNKNOWN_SAVE');
+   if((latest.modelVersion??latest.version)!==receipt.version||!saved||!same(saved.saved,draft))throw new Error('UNKNOWN_SAVE');
    if(!mounted.current)return;
    pendingBaseVersion.current=draftVersion;setDirty(false);setDraftVersion(receipt.version);setPendingVersion(receipt.version);
    setFeedback(saved.environmentError?`${label}配置已保存，但与当前环境变量不兼容。请修改或移除环境变量后再重启。`:receipt.role.environmentOverrides.length?`${label}配置已保存。环境变量仍会覆盖对应字段，请修改或移除环境变量后正常重启。`:receipt.changed?`${label}配置已保存，正常重启后生效。`:`${label}配置未变化。${saved.restartRequired?'仍需正常重启后生效。':''}`);
@@ -46,6 +46,7 @@ export function RoleModelEditor({state,catalog,version,onSaved,onReload,reloadin
   <h2 id={`${prefix}-title`}>{label}</h2>
   {managed&&<p>当前模型：{describe(state.running)}。Router 与执行会话使用同一套 SDK 启动配置，网页只读。</p>}
   {!managed&&!state.nextStart&&!state.environmentOverrides.length&&<p role="alert">无法核验下次启动模型，请检查路由与推理深度配置。</p>}
+  {!managed&&<p className="muted">当前运行：{describe(state.running)}</p>}
   {state.restartRequired&&<Badge tone="warning">待重启</Badge>}
   {!managed&&state.environmentOverrides.length>0&&<div className="role-model-environment"><p>环境变量优先于保存配置，重启仍会覆盖对应字段。请修改或移除环境变量后再重启。</p>{state.nextStart?<p>按当前环境重启：{describe(state.nextStart)}</p>:<p role="alert">当前环境变量与保存配置不兼容，需修改或移除后才能正常启动。</p>}<ul>{state.environmentOverrides.map(item=><li key={item.name}>{item.name} · {sourceLabels[item.source]??'启动环境'}</li>)}</ul></div>}
   <form noValidate onKeyDown={event=>{if(event.key==='Enter'&&(event.nativeEvent.isComposing||event.nativeEvent.keyCode===229))event.preventDefault()}} onSubmit={event=>{event.preventDefault();if(disabled)return;if(invalid){setError('请选择此路由支持的模型与推理深度。');document.getElementById(`${prefix}-model`)?.focus();return}setConfirm(true)}}>

@@ -246,7 +246,7 @@ export function operationErrorText(error: unknown) {
     ? '无法确认操作结果，请先核对当前状态；不会自动重试。' : text;
 }
 
-export type ModelRole = 'router'|'task';
+export type ModelRole = 'router'|'control'|'review'|'task';
 export interface RoleModelSelection {provider:string;model:string;reasoningEffort?:string}
 export interface RoleModelState {
  role:ModelRole;editable?:boolean;saved:RoleModelSelection;savedExplicit:boolean;running:RoleModelSelection;nextStart:RoleModelSelection|null;environmentError?:boolean;
@@ -266,8 +266,9 @@ export interface WorkLogState {version?:string;appliesImmediately?:boolean;lastR
 export interface OperatorSettings {
  workLog?: WorkLogState;
  roleModels: {catalog:RoleModelCatalog[];roles:RoleModelState[]};
+ modelVersion?: string;
  version: string; appearance: import('./components/AssistantBrand').AssistantBrand;
- model: {provider:string;model:string;api:string;baseURL:string};
+ model: {provider:string;model:string;api:string;baseURL:string;contextWindow?:number|null};
  secrets: Record<'model'|'github',{configured:boolean;writable:boolean;source:string}>;
  restartRequired:boolean; githubScope:string;
 }

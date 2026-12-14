@@ -45,6 +45,7 @@ export interface SessionOptions {
   dataDir: string;
   input: string | AsyncIterable<SDKUserMessage>;
   model?: string;
+  effort?: Options["effort"];
   resume?: string;
   sessionName?: string;
   env?: NodeJS.ProcessEnv;
@@ -59,7 +60,7 @@ export interface SessionOptions {
 }
 
 export function startSession({
-  role, workspace, dataDir, input, model, resume, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, resources, hooks, agents, guidance
+  role, workspace, dataDir, input, model, effort, resume, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, resources, hooks, agents, guidance
 }: SessionOptions): Query {
   if (!isAbsolute(workspace) || !isAbsolute(dataDir)) {
     throw new TypeError("workspace and dataDir must be absolute paths");
@@ -72,7 +73,9 @@ export function startSession({
     cwd: workspace,
     env: { ...env, CLAUDE_CONFIG_DIR: join(dataDir, "claude") },
     settingSources: [],
-    settings: { idleCompaction: false, switchModelsOnFlag: false },
+    settings: { idleCompaction: false, switchModelsOnFlag: false, permissions: { deny: [
+      ...["Read", "Edit", "Write", "Grep"].map(tool => tool + "(" + join(dataDir, "credentials.model-settings.json").replaceAll("\\", "/") + ")")
+    ] } },
     ...(resources && { additionalDirectories: resources.additionalDirectories, plugins: resources.plugins, skills: resources.skills }),
     systemPrompt: { type: "preset", preset: "claude_code", append: instructions },
     tools: relayOnly ? ["SendMessage"] : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
@@ -84,6 +87,7 @@ export function startSession({
     ...(hooks && { hooks }),
     ...(agents && { agents }),
     ...(model && { model }),
+    ...(effort && { effort }),
     ...(resume && { resume }),
     extraArgs: { "replay-user-messages": null, ...(sessionName && { name: sessionName }) },
     ...(abortController && { abortController }),

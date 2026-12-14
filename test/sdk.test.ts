@@ -732,3 +732,22 @@ test("temporary review returns to original Work by SDK input and leaves a busy R
 
 });
 });
+
+test("saved model role reaches the official SDK on the next service start", {timeout:60000}, async t => {
+  const f=await fixture(t,()=>({type:"tool_use",id:"toolu_model_settings",name:"StructuredOutput",input:{action:"reply",text:"Fixture response"}}));
+  const {openModelSettings}=await import("../src/console/model-settings.ts");
+  const {startService}=await import("../src/service.ts");
+  const cfg=openModelSettings(f.dataDir,f.env,f.model);
+  const version=()=>cfg.project().modelVersion;
+  await cfg.saveCatalog({provider:"claude",action:"add",model:"fixture-saved-model",expectedVersion:version()});
+  await cfg.saveRole({role:"router",provider:"claude",model:"fixture-saved-model",expectedVersion:version()});
+  let sent=0;
+  const service=await startService({...f,adapters:[{id:"fixture",async send(i){sent++;return {id:i.id,state:"sent",channel:i.channel,conversationId:i.conversationId,messageId:"fixture-ack"};}}]});
+  try{
+    service.channels.receive({channel:"fixture",conversationId:"fixture-room",messageId:"model-settings-input",senderId:"fixture-author",kind:"message",revision:"1",text:"Test the role model selection.",occurredAt:Date.now()});
+    for(let i=0;i<100&&!sent;i++)await new Promise(r=>setTimeout(r,100));
+    assert.equal(sent,1);
+    const req=f.requests.find(r=>JSON.stringify(r.system).includes("You are Router"));
+    assert.equal((req as any)?.model,"fixture-saved-model");
+  }finally{await service.close();}
+});
