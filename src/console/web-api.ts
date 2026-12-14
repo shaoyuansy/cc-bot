@@ -125,12 +125,15 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
   const listRooms = async () => {
     const aliases = await names();
     const rooms = new Map<string, { channel: string; conversationId: string; updatedAt?: number }>();
-    for (const room of channels.store.conversationSummaries()) if (room.channel !== webChannel && knownChannels.includes(room.channel))
-      rooms.set(roomKey(room.channel, room.conversationId), room);
+    const history = new Map(channels.store.conversationSummaries()
+      .filter(room => room.channel !== webChannel && knownChannels.includes(room.channel))
+      .map(room => [roomKey(room.channel, room.conversationId), room]));
+    // Keep the saved channel order; recent activity changes timestamps, not card positions.
     for (const channel of knownChannels) for (const room of configuredRooms(channel)) {
       const key = roomKey(channel, room.id);
-      if (!rooms.has(key)) rooms.set(key, { channel, conversationId: room.id });
+      if (!rooms.has(key)) rooms.set(key, history.get(key) ?? { channel, conversationId: room.id });
     }
+    for (const [key, room] of history) if (!rooms.has(key)) rooms.set(key, room);
     return [...rooms].map(([id, { channel, conversationId, updatedAt }]) => {
       const subscribed = configuredRooms(channel).some(room => room.id === conversationId);
       const connection = options.conversationConnected?.(channel, conversationId);
