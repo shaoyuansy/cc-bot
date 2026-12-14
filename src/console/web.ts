@@ -161,7 +161,7 @@ export async function inventory(memoryIndex: string, skillsDir: string) {
     const lines = text.split(/\r?\n/);
     return { text, data: {
       id: revisionOf(JSON.stringify([kind, key])), kind, name: index?.label ?? lines.find(s => s.startsWith("# "))?.slice(2) ?? fallback,
-      summary: index ? index.description : lines.find(s => s.startsWith("> "))?.slice(2), scope: "bot", status: "applied", revision: revisionOf(text), updatedAt,
+      summary: index ? index.description ?? (lines[0]?.startsWith("> ") ? index.label : undefined) : lines.find(s => s.startsWith("> "))?.slice(2), scope: "bot", status: "applied", revision: revisionOf(text), updatedAt,
       categories, ...(kind === "skill" && { origin: "installed" })
     } };
   };

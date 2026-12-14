@@ -8,12 +8,10 @@ The instance data directory contains three independent sources:
 | `contacts/people/` | Private Markdown profiles, one stable person ID per file |
 | `skillset/skills/` | Native SDK skills, one `<slug>/SKILL.md` per skill |
 
-Start from empty directories. No files or data from another bot are required. The source Markdown file is authoritative. Memory and contact records put a title and a short lookup description before the body:
+Start from empty directories. No files or data from another bot are required. The source Markdown file is authoritative. A memory starts with one short lookup description and no separate title:
 
 ```md
-# Example topic
-
-> A brief description for the index.
+> A brief description naming the topic and when to use this record.
 
 Summary: The complete lasting conclusion or preference.
 
@@ -24,7 +22,7 @@ Summary: The complete lasting conclusion or preference.
 **Clues:** Optional links or identifiers for checking the source.
 ```
 
-For memory, the blockquote is a separately written one- or two-sentence index description, not a copy or truncation of Summary. The console shows only the actual index description as memory row text and shows the title and full body only when opened. Internal category indexes support retrieval but are not displayed as filters. Contact profiles keep their own format.
+For memory, the blockquote is a separately written one- or two-sentence index description, not a copy or truncation of Summary. The console shows only the actual index description as memory row text and opens the description once above the body, which starts at Summary. Internal category indexes support retrieval but are not displayed as filters. Contact profiles keep their own title and description format.
 
 When sender identity, forms of address or responsibility matter, Router uses the private index and reads the relevant profile. Use verified actor IDs and source evidence to distinguish people with the same display name. Correct the same file when a known person's details change rather than adding a second file. Keep verified identity, roles and preferences in a profile; team-wide conventions belong in memory, and temporary assignments in the task ledger. The Router can use the matching facts in a response; the private profile body is not a message attachment.
 

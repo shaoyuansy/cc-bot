@@ -15,6 +15,12 @@ export default function EvolutionContent({ item, onClose, onRefreshList }: {
   const query = useResource<EvolutionBody>(`/evolution/items/${encodeURIComponent(item.id)}?revision=${encodeURIComponent(String(item.revision))}`);
   // Hide cached bodies during every revalidation, including retries after revoked access.
   const body = !query.loading && !query.error ? query.data : null;
+  const rawText = body?.current.text;
+  // Keep the original file available to the revision viewer, but do not repeat
+  // the index description and any legacy title in the current-reading view.
+  const currentText = item.kind === 'memory'
+    ? rawText?.replace(/^(?:# [^\r\n]+\r?\n(?:\r?\n)*)?> [^\r\n]+\r?\n(?:\r?\n)+(?=Summary:)/, '')
+    : rawText;
   const code = query.error instanceof ApiError ? query.error.code : '';
   const refreshNeeded = ['EVOLUTION_VERSION_STALE', 'EVOLUTION_ITEM_NOT_FOUND'].includes(code);
   useEffect(() => { heading.current?.focus(); }, []);
@@ -27,8 +33,7 @@ export default function EvolutionContent({ item, onClose, onRefreshList }: {
   return <section className={`evolution-content evolution-content--${item.kind}`} aria-labelledby="evolution-content-title">
     <div className="evolution-reader-toolbar"><Button variant="ghost" icon={<RiArrowLeftLine size={16}/>} onClick={onClose}>返回列表</Button><Button variant="ghost" icon={<RiRefreshLine size={16}/>} busy={query.loading} onClick={query.refresh}>刷新内容</Button></div>
     <header className="evolution-content-heading">
-      <h2 id="evolution-content-title" ref={heading} tabIndex={-1}>{item.name || '未命名记录'}</h2>
-      {item.kind === 'memory' && item.summary && item.summary !== item.name && <p className="evolution-content-summary">{item.summary}</p>}
+      <h2 id="evolution-content-title" ref={heading} tabIndex={-1}>{item.kind === 'memory' ? item.summary || '未填写索引描述' : item.name || '未命名记录'}</h2>
     </header>
     <div className="evolution-reader-tabs"><div className="evolution-content-switch" role="group" aria-label="内容视图">
       <Button variant="ghost" aria-pressed={view === 'current'} onClick={() => setView('current')}>当前内容</Button>
@@ -41,7 +46,7 @@ export default function EvolutionContent({ item, onClose, onRefreshList }: {
       </> : body && <>
         {body.comparison.basis === 'observed' && <p className="muted">比较范围：上次采集 → 当前</p>}
         {body.redacted && <p role="status" className="muted">敏感信息已隐藏</p>}
-        {view === 'current' ? <>{body.current.text ? <pre className="evolution-plain-text">{body.current.text}</pre> : <EmptyState title="当前内容为空" />}</>
+        {view === 'current' ? <>{currentText ? <pre className="evolution-plain-text">{currentText}</pre> : <EmptyState title="当前内容为空" />}</>
           : body.comparison.status === 'no_previous' ? <EmptyState title={body.comparison.reason === 'unsafe_previous' ? '上次内容不可安全展示' : '暂无可比较的上次内容'} />
           : <><div className="evolution-diff-summary"><span>新增 {body.comparison.added} 行</span><span>删除 {body.comparison.removed} 行</span></div><p className="evolution-content-meta">上次版本 {String(body.previous?.revision ?? '未记录')} → 最新版本 {String(body.current.revision)}</p>
             {!body.comparison.added && !body.comparison.removed && <p role="status">可展示的内容没有变化。</p>}
