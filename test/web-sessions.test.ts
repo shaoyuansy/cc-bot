@@ -94,3 +94,24 @@ test("Router history labels each message from its own trusted envelope", async t
     resolveOrigin:origin=>routerOriginLabel(origin,names)});
   assert.ok(workPage?.items.every(x=>x.originLabel===undefined));
 });
+
+test("Work history distinguishes two assignments carrying the same original message", async t => {
+  const {formatTurn}=await import("../src/turn.ts");
+  const dataDir=await mkdtemp(join(tmpdir(),"cc-work-instructions-"));
+  t.after(()=>rm(dataDir,{recursive:true,force:true}));
+  const sessionId="23bbf8a1-3919-4563-b939-1e72f2fa678c";
+  const dir=join(dataDir,"claude","projects","fixture");
+  await mkdir(dir,{recursive:true});
+  const message="Investigate the job failure";
+  const instructions=["Locate the first failed step","Compare only the new receipt"];
+  await writeFile(join(dir,sessionId+".jsonl"),instructions.map((objective,i)=>JSON.stringify({
+    type:"user",uuid:"w"+i,sessionId,message:{content:formatTurn({role:"work",objective,message,currentFacts:["not for display"]})}
+  })).join("\n")+"\n");
+  const page=await nativeSessionPage({dataDir,sessionId,query:new URLSearchParams(),active:false,role:"work"});
+  assert.equal(page?.items.length,2);
+  instructions.forEach((instruction,i)=>{
+    assert.ok(page?.items[i]?.text.includes(instruction));
+    assert.ok(page?.items[i]?.text.includes(message));
+    assert.ok(!page?.items[i]?.text.includes("not for display"));
+  });
+});
