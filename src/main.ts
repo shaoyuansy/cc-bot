@@ -3,6 +3,8 @@ import { resolve } from "node:path";
 import type { Server } from "node:http";
 import { configuredDingTalk, configuredFeishu } from "./channels/config.ts";
 import type { ChannelAdapter } from "./channels/index.ts";
+import type { DingTalkSubscription } from "./channels/dingtalk.ts";
+import { openDingTalkSubscriptions } from "./channels/dingtalk-subscriptions.ts";
 import { startService } from "./service.ts";
 
 const env = process.env;
@@ -10,6 +12,9 @@ const dataDir = resolve(env.CC_BOT_DATA_DIR ?? "data");
 const adapters: ChannelAdapter[] = [];
 const ding = configuredDingTalk(env);
 if (ding) adapters.push(ding.adapter);
+const dingConfig = ding ? await openDingTalkSubscriptions(dataDir, env.CC_DINGTALK_SELF_ID!, ding.adapter, ding.subscriptions)
+  .catch(() => { console.error("Could not read web-managed DingTalk subscriptions; keeping deployment subscriptions."); return undefined; }) : undefined;
+const subscriptions = () => [...(ding?.subscriptions ?? []), ...(dingConfig?.rows().map(row => row.subscription) ?? [])];
 const feishu = configuredFeishu(env)?.adapter;
 if (feishu) adapters.push(feishu);
 
@@ -22,14 +27,15 @@ const service = await startService({
   model: env.CC_BOT_MODEL,
   env,
   adapters,
+  dingtalkSubscriptions: dingConfig,
   channelStatus: channel => {
-    if (channel !== ding?.adapter.id || !ding.subscriptions.length) return;
+    if (channel !== ding?.adapter.id || !subscriptions().length) return;
     const connected = [...connection.values()].filter(Boolean).length;
-    return { connected: connected === ding.subscriptions.length, degraded: [...connection.values()].includes(false) };
+    return { connected: connected === subscriptions().length, degraded: [...connection.values()].includes(false) };
   },
   conversationName: (channel, id) => channel === ding?.adapter.id ? conversationNames.get(id) : undefined,
   conversationConnected: (channel, id) => {
-    const subscription = channel === ding?.adapter.id && ding.subscriptions.find(s => "conversationId" in s && s.conversationId === id);
+    const subscription = channel === ding?.adapter.id && subscriptions().find(s => "conversationId" in s && s.conversationId === id);
     return subscription ? connection.get(subscription) : undefined;
   },
   console: {
@@ -77,14 +83,14 @@ function loadDingTalkName(id: string) {
   }).catch(() => {}).finally(() => loadingNames.delete(id));
 }
 
-if (ding) for (const subscription of ding.subscriptions) {
-  const recoverFrom = "conversationId" in subscription ? subscription.recoverFrom : undefined;
+function startDingTalkListener(subscription: DingTalkSubscription, recoverFrom?: string, receiveOnly = false) {
+  if (!ding) return;
   const since = recoverFrom === undefined ? Date.now() : Date.parse(recoverFrom);
   if (!Number.isFinite(since)) throw new Error("DingTalk recoverFrom must be a timestamp, for example 2026-01-01T12:00:00Z.");
   const recover = "conversationId" in subscription
     ? () => service.channels.catchUp(ding.adapter.id, subscription.conversationId, since) : undefined;
   void ding.adapter.listen(subscription, message => { service.channels.receive(message); }, {
-    recover, signal: service.signal,
+    recover, exactTarget: receiveOnly, signal: service.signal,
     onConnection: connected => {
       connection.set(subscription, connected);
       if (connected && "conversationId" in subscription) loadDingTalkName(subscription.conversationId);
@@ -97,6 +103,13 @@ if (ding) for (const subscription of ding.subscriptions) {
   }).catch(() => { if (!service.signal.aborted) console.error("DingTalk stream stopped"); });
   if ("conversationId" in subscription) loadDingTalkName(subscription.conversationId);
 }
+
+if (ding) for (const subscription of ding.subscriptions)
+  startDingTalkListener(subscription, "conversationId" in subscription ? subscription.recoverFrom : undefined);
+dingConfig?.start(row => {
+  if (row.resolvedName) conversationNames.set(row.subscription.conversationId, row.resolvedName);
+  startDingTalkListener(row.subscription, row.savedAt, true);
+});
 
 console.log("CC Bot running at", service.consoleUrl);
 const close = async () => {

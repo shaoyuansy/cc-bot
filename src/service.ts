@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { CCApplication } from "./application.ts";
 import { ChannelGateway, ChannelStore } from "./channels/index.ts";
 import type { ChannelAdapter } from "./channels/index.ts";
+import type { DingTalkSubscriptionConfig } from "./channels/dingtalk-subscriptions.ts";
 import { TaskLedger } from "./ledger/index.ts";
 import { openModelSettings } from "./console/model-settings.ts";
 import { openKnowledge } from "./knowledge/index.ts";
@@ -18,6 +19,7 @@ export interface ServiceOptions {
   dataDir: string;
   workspace: string;
   adapters: readonly ChannelAdapter[];
+  dingtalkSubscriptions?: DingTalkSubscriptionConfig;
   env?: NodeJS.ProcessEnv;
   model?: string;
   channelStatus?: (channel: string) => { connected: boolean; degraded: boolean } | undefined;

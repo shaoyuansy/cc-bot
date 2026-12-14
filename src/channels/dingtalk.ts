@@ -188,6 +188,12 @@ export interface DingTalkOptions {
   transport?: DingTalkTransport;
 }
 
+export type ScopedDingTalkSubscription = Extract<DingTalkSubscription, { conversationId: string }>;
+export class DingTalkConfigError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string) { super(code); this.status = status; this.code = code; }
+}
 export type DingTalkSubscription =
   | { kind: "group"; conversationId: string }
   | { kind: "direct"; conversationId: string; peerId: string }
@@ -220,6 +226,7 @@ export class DingTalkChannel implements ChannelAdapter {
   readonly #transport: DingTalkTransport;
   readonly #self: string;
   readonly #peers: Map<string, string>;
+  readonly #receiveOnly = new Set<string>();
 
   constructor(options: DingTalkOptions) {
     this.id = options.id ?? "dingtalk";
@@ -228,7 +235,45 @@ export class DingTalkChannel implements ChannelAdapter {
     this.#transport = options.transport ?? processTransport(options.binary ?? "dws", options.profile);
   }
 
-  message(value: unknown, fallbackConversation?: string): InboundMessage | undefined {
+  registerReceiveOnly(subscription: ScopedDingTalkSubscription): void {
+    this.#receiveOnly.add(subscription.conversationId);
+    if (subscription.kind === "direct") this.#peers.set(subscription.conversationId, subscription.peerId);
+  }
+
+  async resolveSubscription(type: "chat" | "chat-room", targetKind: "id" | "name", target: string,
+    signal?: AbortSignal): Promise<{ subscription: ScopedDingTalkSubscription; name?: string }> {
+    const query = async (args: string[]) => {
+      const timeout = AbortSignal.timeout(7500);
+      try { return fields(await this.#transport.run(args, undefined, signal ? AbortSignal.any([signal, timeout]) : timeout)); }
+      catch { throw new DingTalkConfigError(503, "DINGTALK_QUERY_FAILED"); }
+    };
+    const nameOf = (row: Record<string, unknown>) => text(row.name, row.orgUserName, row.title);
+    let id = target, display: string | undefined;
+    if (targetKind === "name") {
+      const group = type === "chat-room";
+      const raw = await query(group ? ["chat", "+chat-search", "--query", target, "--page-all"] : ["contact", "+search-user", "--query", target]);
+      const result = outcome(raw), projected = group ? result.data.chats : result.data.users;
+      const results = Array.isArray(projected) ? projected.map(fields) : [];
+      const idOf = (row: Record<string, unknown>) => text(group ? row.openConversationId : row.openDingTalkId);
+      const count = result.data.count ?? raw.count;
+      if (!Array.isArray(projected) || count !== results.length || results.some(row => !idOf(row)) || result.error ||
+        raw.complete === false || result.data.complete === false || raw.partial === true || result.data.partial === true ||
+        (group ? (result.data.complete ?? raw.complete) !== true || (result.data.hasMore ?? raw.hasMore) !== false : !result.success))
+        throw new DingTalkConfigError(503, "DINGTALK_QUERY_INCOMPLETE");
+      const exact = new Map(results.filter(row => nameOf(row)?.normalize("NFKC").trim() === target.normalize("NFKC"))
+        .map(row => [idOf(row)!, nameOf(row)] as const));
+      if (exact.size !== 1) throw new DingTalkConfigError(exact.size ? 409 : 404, exact.size ? "DINGTALK_TARGET_AMBIGUOUS" : "DINGTALK_TARGET_NOT_FOUND");
+      [id, display] = exact.entries().next().value!;
+    }
+    const infoResult = outcome(await query(["chat", "+conversation-info", type === "chat" ? "--open-dingtalk-id" : "--group", id, "--timeout", "6"]));
+    const info = fields(infoResult.data.conversationInfo);
+    const room = text(info.openConversationId);
+    if (!infoResult.success || !room || info.singleChat !== (type === "chat") || (type === "chat-room" && room !== id))
+      throw new DingTalkConfigError(404, "DINGTALK_TARGET_NOT_FOUND");
+    return { subscription: type === "chat" ? { kind: "direct", conversationId: room, peerId: id } : { kind: "group", conversationId: room },
+      name: display ?? text(info.title) };
+  }
+  message(value: unknown, fallbackConversation?: string, trackPeers = true): InboundMessage | undefined {
     const m = fields(value), data = fields(m.payload);
     const type = text(m.type, m.event_type) ?? "";
     const conversationId = text(m.conversation_id, m.conversationId, m.openConversationId, data.conversation_id, fallbackConversation);
@@ -237,7 +282,7 @@ export class DingTalkChannel implements ChannelAdapter {
     const sender = fields(m.sender);
     const senderId = text(m.sender_open_dingtalk_id, m.senderId, m.senderOpenDingTalkId,
       m.recaller_open_dingtalk_id, m.operator_open_dingtalk_id, sender.openDingTalkId, data.sender_open_dingtalk_id) ?? "";
-    if (type.includes("_o2o") && senderId && senderId !== this.#self) this.#peers.set(conversationId, senderId);
+    if (trackPeers && !this.#receiveOnly.has(conversationId) && type.includes("_o2o") && senderId && senderId !== this.#self) this.#peers.set(conversationId, senderId);
     const kind = type.includes("recall") ? "recall" : type.includes("reaction") ? "reaction" : "message";
     if (type.includes("_read")) return undefined;
     const senderName = kind === "message" ? text(m.senderName, m.sender)?.trim() : undefined;
@@ -273,6 +318,7 @@ export class DingTalkChannel implements ChannelAdapter {
 
   async listen(subscription: DingTalkSubscription, receive: (message: InboundMessage) => void | Promise<void>, options: {
     recover?: () => Promise<unknown>;
+    exactTarget?: boolean;
     onDisconnect?: (error: unknown) => void;
     onConnection?: (connected: boolean) => void;
     onRecoveryError?: (error: unknown) => void;
@@ -302,8 +348,11 @@ export class DingTalkChannel implements ChannelAdapter {
           await recover;
           const frame = fields(row);
           const value = (frame.type === "event" ? projectScopedFallback(frame, subscription, this.#self) : undefined) ?? row;
-          const message = this.message(value, "conversationId" in subscription ? subscription.conversationId : undefined);
-          if (message) await receive({ ...message, origin: "live" });
+          const message = this.message(value, "conversationId" in subscription ? subscription.conversationId : undefined, !options.exactTarget);
+          if (message && (!options.exactTarget || !("conversationId" in subscription) ||
+            message.conversationId === subscription.conversationId &&
+            (subscription.kind !== "direct" || message.senderId === subscription.peerId || message.senderId === this.#self)))
+            await receive({ ...message, origin: "live" });
         }
         await recover;
         if (!options.signal?.aborted) options.onDisconnect?.(new Error("DingTalk event connection ended"));
@@ -348,6 +397,7 @@ export class DingTalkChannel implements ChannelAdapter {
 
   async send(intent: SendIntent): Promise<DeliveryReceipt> {
     const base: DeliveryReceipt = { id: intent.id, channel: this.id, conversationId: intent.conversationId, state: "unknown" };
+    if (this.#receiveOnly.has(intent.conversationId)) return { ...base, state: "failed" };
     const target = this.#recipient(intent.conversationId);
     const key = dedupeKey(intent.id);
     const groupMentions = target[0] === "--group" ? [...new Set(intent.mentions ?? [])] : [];
@@ -392,7 +442,7 @@ export class DingTalkChannel implements ChannelAdapter {
   }
 
   async recall(receipt: DeliveryReceipt): Promise<DeliveryReceipt> {
-    if (!receipt.messageId) return receipt;
+    if (this.#receiveOnly.has(receipt.conversationId) || !receipt.messageId) return receipt;
     const result = outcome(await this.#transport.run(["chat", "+messages-recall", "--conversation-id", receipt.conversationId,
       "--msg-id", receipt.messageId, "--yes"]));
     return result.success ? { ...receipt, state: "recalled" } : { ...receipt, state: "recall-unknown" };

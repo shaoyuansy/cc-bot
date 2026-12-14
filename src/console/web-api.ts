@@ -7,6 +7,8 @@ import { join } from "node:path";
 import type { CCApplication } from "../application.ts";
 import type { ChannelGateway } from "../channels/gateway.ts";
 import type { ChannelStore } from "../channels/store.ts";
+import { DingTalkConfigError } from "../channels/dingtalk.ts";
+import type { DingTalkSubscriptionConfig } from "../channels/dingtalk-subscriptions.ts";
 import type { ChannelAdapter, InboxEntry } from "../channels/types.ts";
 import type { Knowledge } from "../knowledge/index.ts";
 import { OperatorPrinciplesError } from "../knowledge/operator-principles.ts";
@@ -101,7 +103,7 @@ const page = <T>(items: readonly T[], offset: number, limit: number) =>
 
 export function createWebAPI({ app, channels, ledger, knowledge, history, options, adapters, dataDir, workspace, workLog, modelSettings }:
   { app: CCApplication; channels: ChannelGateway; ledger: TaskLedger; knowledge: Knowledge; history: ConsoleHistory;
-    options: { env?: NodeJS.ProcessEnv; model?: string; channelStatus?: (channel: string) => { connected: boolean; degraded: boolean } | undefined;
+    options: { env?: NodeJS.ProcessEnv; model?: string; dingtalkSubscriptions?: DingTalkSubscriptionConfig; channelStatus?: (channel: string) => { connected: boolean; degraded: boolean } | undefined;
       conversationName?: (channel: string, conversationId: string) => string | undefined;
       conversationConnected?: (channel: string, conversationId: string) => boolean | undefined }; adapters: readonly ChannelAdapter[]; dataDir: string; workspace: string;
     workLog: Awaited<ReturnType<typeof createWorkLog>>; modelSettings?: ReturnType<typeof openModelSettings> }) {
@@ -142,7 +144,8 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     return [...rooms].map(([id, { channel, conversationId, updatedAt }]) => {
       const subscribed = configuredRooms(channel).some(room => room.id === conversationId);
       const connection = options.conversationConnected?.(channel, conversationId);
-      return { id, channelId: channel, type: roomType(channel, conversationId), name: aliases[id] || roomName(channel, conversationId),
+      const saved = channel === "dingtalk" ? options.dingtalkSubscriptions?.rows().find(row => row.subscription.conversationId === conversationId) : undefined;
+      return { id, channelId: channel, type: roomType(channel, conversationId), name: aliases[id] || saved?.name || roomName(channel, conversationId),
         customName: aliases[id] ?? null, updatedAt: updatedAt === undefined ? undefined : new Date(updatedAt).toISOString(),
         ...(subscribed && { subscriptionState: channels.store.intake(channel).paused ? "paused" : connection === true ? "ready" : connection === false ? "reconnecting" : "unknown" }) };
     });
@@ -163,8 +166,11 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     if (id === "feishu") return (options.env?.CC_FEISHU_RECOVERY_ROOMS ?? "").split(",").map(r => r.trim()).filter(Boolean).map(id => ({ id }));
     if (id !== "dingtalk") return [];
     const configured: unknown = JSON.parse(options.env?.CC_DINGTALK_SUBSCRIPTIONS ?? "[]");
-    return Array.isArray(configured) ? configured.flatMap(room => typeof room?.conversationId === "string"
+    const deployed = Array.isArray(configured) ? configured.flatMap(room => typeof room?.conversationId === "string"
       ? [{ id: room.conversationId, type: room.kind === "direct" ? "chat" as const : "chat-room" as const }] : []) : [];
+    return [...deployed, ...(options.dingtalkSubscriptions?.rows().map(row => ({
+      id: row.subscription.conversationId, type: row.conversationType
+    })) ?? [])];
   };
   const listChannels = async () => {
     const custom = await names();
@@ -257,7 +263,23 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const rows = await listChannels();
       return ok({ version: revisionOf(JSON.stringify(rows.map(x => x.channelId))),
         items: rows.map(x => ({ type: x.type, name: x.name, configurable: false, fields: null })),
+        dingtalkReceiveOnlyCreate: !!options.dingtalkSubscriptions,
         channels: rows.map(x => ({ type: x.type, channelId: x.channelId, enabled: x.enabled, editable: false, config: null })) });
+    }
+    if (method === "POST" && path === "/channels/dingtalk") {
+      if (!options.dingtalkSubscriptions || !knownChannels.includes("dingtalk"))
+        return webError(501, "DINGTALK_CHANNEL_CREATE_UNAVAILABLE");
+      try {
+        const { row, changed, liveApplied } = await options.dingtalkSubscriptions.add(await body());
+        const version = revisionOf(JSON.stringify(row));
+        const channel = { channelId: row.channelId, name: row.name ?? row.resolvedName ?? row.channelId,
+          type: "dingtalk-dws", conversationType: row.conversationType, enabled: true, savedVersion: version,
+          runningVersion: liveApplied ? version : null, restartRequired: false, liveApplied };
+        return ok({ ok: true, changed, liveApplied, restartRequired: false, channel }, changed ? 201 : 200);
+      } catch (error) {
+        if (error instanceof DingTalkConfigError) return webError(error.status, error.code);
+        throw error;
+      }
     }
     // The legacy edit form is also the UI for managed subscriptions. Only their
     // display name is writable in this deployment; provider bindings are unchanged.
@@ -266,16 +288,21 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const id = decodeURIComponent(dingtalkDetail[1]!);
       const route = decodeRoom(id);
       const raw: unknown = JSON.parse(options.env?.CC_DINGTALK_SUBSCRIPTIONS ?? "[]");
+      const added = options.dingtalkSubscriptions?.rows().find(row => row.channelId === id ||
+        route?.[0] === "dingtalk" && row.subscription.conversationId === route[1]);
       const room = route?.[0] === "dingtalk" && knownChannels.includes("dingtalk") && Array.isArray(raw)
         ? raw.find(row => row?.conversationId === route[1]) : undefined;
-      if (!room || !route) return webError(404, "CHANNEL_NOT_FOUND");
-      const conversationType = room.kind === "direct" ? "chat" : "chat-room";
-      const target = typeof room.peerId === "string" && conversationType === "chat" ? room.peerId : route[1];
-      const writesAuthorized = typeof adapters.find(adapter => adapter.id === "dingtalk")?.send === "function";
+      if (!added && (!room || !route)) return webError(404, "CHANNEL_NOT_FOUND");
+      const conversationId = added?.subscription.conversationId ?? route![1];
+      const aliasKey = roomKey("dingtalk", conversationId);
+      const conversationType = added?.conversationType ?? (room.kind === "direct" ? "chat" : "chat-room");
+      const targetKind = added?.targetKind ?? "id";
+      const target = added?.target ?? (typeof room.peerId === "string" && conversationType === "chat" ? room.peerId : conversationId);
+      const writesAuthorized = !added && typeof adapters.find(adapter => adapter.id === "dingtalk")?.send === "function";
       const describe = (aliases: Record<string, string>) => ({
-        channelId: id, name: aliases[id] ?? roomName("dingtalk", route[1]), conversationType,
-        targetKind: "id", target, writesAuthorized,
-        version: revisionOf(JSON.stringify([id, target, conversationType, writesAuthorized, aliases[id] ?? null]))
+        channelId: id, name: aliases[aliasKey] ?? (added ? added.name ?? "" : roomName("dingtalk", conversationId)), conversationType,
+        targetKind, target, writesAuthorized,
+        version: revisionOf(JSON.stringify([id, targetKind, target, conversationType, writesAuthorized, aliases[aliasKey] ?? null]))
       });
       if (get) return ok(describe(await names()));
       const next = await body();
@@ -283,15 +310,15 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         const aliases = await names();
         const before = describe(aliases);
         if (next.expectedVersion !== before.version) return webError(409, "DINGTALK_CHANNEL_VERSION_CONFLICT");
-        if (next.conversationType !== conversationType || next.targetKind !== "id" || next.target !== target ||
+        if (next.conversationType !== conversationType || next.targetKind !== targetKind || next.target !== target ||
             next.writesAuthorized !== writesAuthorized) return webError(400, "CHANNEL_CONFIGURATION_UNAVAILABLE");
         if (typeof next.name !== "string" || next.name.length > 80 || next.name.includes("\0"))
           return webError(400, "SETTINGS_INPUT_INVALID");
         const label = next.name.trim();
         const changed = label !== before.name;
         if (changed) {
-          if (label) aliases[id] = label;
-          else delete aliases[id];
+          if (label) aliases[aliasKey] = label;
+          else delete aliases[aliasKey];
           await writeFile(namesFile, JSON.stringify(aliases), { mode: 0o600 });
         }
         const detail = describe(aliases);

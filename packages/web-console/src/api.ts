@@ -206,6 +206,13 @@ export function errorText(error: unknown) {
     if (error.code === 'DINGTALK_CHANNEL_VERSION_CONFLICT') return '渠道配置已被修改，未覆盖新版本。原草稿已保留，请明确重新加载最新配置后再编辑。';
     if (error.code === 'DINGTALK_CHANNEL_SWITCH_BLOCKED') return '旧目标仍有未决任务、输入或投递依赖，暂不能切换目标。请先处理这些依赖；原草稿已保留。';
     if (error.code === 'DINGTALK_CHANNEL_NOT_FOUND') return '未找到这条钉钉渠道配置。原草稿已保留，请重新核对渠道列表。';
+    if (error.code === 'DINGTALK_CHANNEL_CREATE_UNAVAILABLE' || error.code === 'CC_CONSOLE_CAPABILITY_UNAVAILABLE') return '当前部署不能在网页新增钉钉订阅；未保存，也没有改动现有渠道。';
+    if (error.code === 'DINGTALK_SELF_DIRECT_UNAVAILABLE') return '目标是 Bot 当前登录的钉钉账号，不能把同一个账号再添加为私聊对象。请选择另一个联系人或群聊。';
+    if (error.code === 'DINGTALK_TARGET_AMBIGUOUS') return '找到多个同名的钉钉目标，请改用目标的准确 ID。未保存。';
+    if (error.code === 'DINGTALK_TARGET_NOT_FOUND') return '未找到可访问的精确钉钉目标。请核对名称、ID 或会话类型；未保存。';
+    if (error.code === 'DINGTALK_TARGET_ALREADY_SUBSCRIBED') return '这个钉钉会话已有订阅，未重复添加。';
+    if (error.code === 'DINGTALK_CHANNEL_RECEIVE_ONLY') return '网页新增的钉钉渠道仅接收消息；未启用外发，也未保存本次配置。';
+    if (error.code === 'DINGTALK_CHANNEL_STORE_UNAVAILABLE') return '订阅配置未保存，现有渠道未变。请稍后重试。';
     if (error.code === 'DINGTALK_CHANNEL_EXISTS') return '此渠道标识已存在，未覆盖原配置。请使用新的渠道标识。';
     if (['DINGTALK_CONFIG_INVALID', 'DINGTALK_CHANNEL_REQUEST_INVALID'].includes(error.code)) return '钉钉渠道配置未被接纳，请检查渠道标识和目标。';
     if (error.code === 'CHANNEL_CONFIGURATION_UNAVAILABLE') return '当前安装暂不支持保存渠道配置。请检查运行方式或稍后重试。';
@@ -273,4 +280,4 @@ export interface OperatorSettings {
  restartRequired:boolean; githubScope:string;
 }
 export interface ChannelField {name:string;label:string;type:'string'|'boolean'|'credential-ref';required:boolean}
-export interface ChannelSettings {version:string;items:{type:string;name:string;configurable:boolean;fields:ChannelField[]|null}[];channels:{type:string;channelId:string;enabled:boolean;editable:boolean;config:Record<string,string|boolean>|null}[]}
+export interface ChannelSettings {version:string;dingtalkReceiveOnlyCreate?:boolean;items:{type:string;name:string;configurable:boolean;fields:ChannelField[]|null}[];channels:{type:string;channelId:string;enabled:boolean;editable:boolean;config:Record<string,string|boolean>|null}[]}
