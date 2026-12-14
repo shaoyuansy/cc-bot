@@ -271,3 +271,34 @@ test("a delivered assistance message without a valid deadline is still a ledger 
   assert.doesNotMatch(db.task("no-deadline")?.interruption?.detail??"",/No confirmed delivery/);
   assert.equal(db.auditAssistance(at(3)),0);
 });
+
+
+test("ordinary wake is consumed only by its durable start; stale waits cannot apply", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "cc-durable-due-"));
+  t.after(() => rm(dir, { recursive:true, force:true }));
+  const file = join(dir, "tasks.sqlite");
+  const date = (minute: number) => new Date(Date.UTC(2026, 11, 14, 12, minute)).toISOString();
+  const plan = {kind:"time",nextStep:"Continue with the new evidence",assignee:"lead",checkAt:date(2)} as const;
+  let ledger = new TaskLedger(file);
+  ledger.createTask({id:"original",title:"Original task"});
+  ledger.record("original", {id:"wait-1",kind:"follow-up",plan,at:date(0)});
+  const first = ledger.nextDue(date(3))!;
+  assert.equal(first.kind, "follow-up");
+  if (first.kind !== "follow-up") throw new Error("Expected the original follow-up");
+  ledger.close(); // The Host had read the notice but had not started execution.
+  ledger = new TaskLedger(file);
+  try {
+    assert.equal(ledger.nextDue(date(3))?.id, first.id);
+    ledger.record("original", {id:"wait-2",kind:"follow-up",plan:{...plan,checkAt:date(4)},at:date(3)});
+    assert.equal(ledger.startDueWork(first), undefined);
+    assert.equal(ledger.applyDueTaskDecision(first, {kind:"close",reason:"Stale decision"}), false);
+    const next = ledger.nextDue(date(5))!;
+    if (next.kind !== "follow-up") throw new Error("Expected the replacement follow-up");
+    assert.equal(ledger.applyDueTaskDecision(next, {kind:"follow-up",plan}, date(5)), false);
+    assert.equal(ledger.nextDue(date(5))?.id, next.id);
+    assert.equal(ledger.startDueWork(next)?.followUp?.eventId, "wait-2");
+    assert.equal(ledger.startDueWork(next), undefined);
+    assert.equal(ledger.events("original").filter(event => event.kind === "start").length, 1);
+    assert.equal(ledger.nextDue(date(5)), undefined);
+  } finally { ledger.close(); }
+});

@@ -4,8 +4,8 @@ import { mkdir, lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ControlCheck, ControlLookup, ControlLookupResult, ControlTaskOperation, InboxEntry, DeliveryReceipt, MessageCorrection, ChannelGateway, ReceivedAttachment, InboundMessage } from "./channels/index.ts";
 import { localReplyTo } from "./channels/values.ts";
-import { unavailableDeliveryChannelEventId } from "./ledger/index.ts";
-import type { DueNotice, FollowUp, Receipt, RecordedReceipt, SourceRef, Task, TaskLedger, WorkArtifact } from "./ledger/index.ts";
+import { unavailableDeliveryChannelEventId, untrackedQueuedDetail, untrackedRunningDetail } from "./ledger/index.ts";
+import type { DueNotice, EstimateDue, FollowUp, Receipt, RecordedReceipt, SourceRef, Task, TaskLedger, WorkArtifact } from "./ledger/index.ts";
 import { deliveryFulfillsRequest, type ResultDelivery, type WorkProgressRequest } from "./ledger/types.ts";
 import { RoleRunError, roleInterruption, openRoleRunner, runRole } from "./role-runner.ts";
 import { observeSdkEvents } from "./console/index.ts";
@@ -42,7 +42,7 @@ type Assistance = {
 
 type Decision = {
   progressText?: string;
-  action: "reply" | "task_progress" | "work" | "control" | "close" | "follow_up" | "assist" | "correct" | "ignore";
+  action: "reply" | "task_progress" | "work" | "control" | "close" | "follow_up" | "assist" | "correct" | "ignore" | "review";
   text?: string;
   taskId?: string;
   closeTaskIds?: string[];
@@ -221,7 +221,7 @@ const dispatchGuide = [
   "Use a prerequisite only for a different task with a real ledger ID. For an external Issue or a situation that lacks a separate ledger task, use a timed check with the owner and what to verify.",
   "When asked what someone said or posted, or to find or summarize messages from a time range, use existing conversation evidence if sufficient; otherwise choose control and set channelHistory to the requested time window in the current conversation. Tell Control who or what to look for in instruction. Use the contact index to resolve a known name or nickname, and anchor relative dates to the original request time (Beijing UTC+08:00 unless the user specifies otherwise). No task lookup is required for a plain message-history question. Do not ask for pasted history before trying the available channel history. An empty result, an unsupported channel, and a failed read are different facts.",
   "Use one Router Control for task discovery, generic message history, or unassigned receipt lookups. It receives the relevant ledger, conversation, and receipt evidence together. Select multiple controlChecks only for a genuinely complex request needing separate independent analysis. Those Controls exchange evidence directly; Router makes the decision from their combined result.",
-  "For new work, write a brief acknowledgment in the requester's language in text. When enough is known, include a natural estimated completion in that acknowledgment and return expectedAt as an ISO timestamp with timezone for the ledger. Use the requested deadline if feasible; clarify scope instead of making up an estimate.",
+  "For a genuinely new task, write one brief acceptance in the requester's language in text. Estimate when the result will be usable and return expectedAt as an ISO timestamp with timezone when the scope supports an estimate. The Host will add the time to the acceptance, so do not repeat it in text. An estimate is not a check-in time. Use the requester's deadline if feasible; if there is no reliable estimate yet, say so rather than inventing a time. Do not emit another acceptance for a routine task supplement or change.",
   "Set resultDelivery to artifact only when the original requester explicitly asks to return the requested file to this original conversation. Set text for an explicit change to text-only. Use their current direct message, not quoted text, reviewer approval, or an assumption about a file. Omit it when delivery is unchanged. For a delivery-only update that needs no reply or new Work, return action ignore with the selected taskId and resultDelivery.",
   "For an existing task, apply supplements or changes to the same Work. Set text only if acknowledgment, a useful change in plan, or a focused question is warranted. Related consecutive supplements need not each get a reply; choose ignore for chatter or updates that need no action. Ask about a concrete blocking question when it first matters rather than waiting.",
   "When you discover that you sent a wrong message in this conversation, correct it promptly without waiting for someone to ask. Use correct with the observed Bot receiptId to retract alone, or include replacement when the conversation still needs a corrected reply. Use control with outboundQuery (a phrase or the empty string for recent sends) when the target was not quoted. Only the channel can confirm recall; never claim success from an unsupported or unconfirmed result.",
@@ -283,6 +283,7 @@ const taskIdentity = ({ id, title, phase, updatedAt }: Task) => ({ id, title, st
 const normalized = (text: string) => text.normalize("NFKC").toLowerCase();
 
 const intakeWindow = 15;
+const patrolConcurrency = 4;
 const batchObjective =
   "Process this numbered batch of messages from one conversation together, in input order. " +
   "Return action=batch and one decision per position you can resolve now. Omit a position whose decision needs the actual outcome of an earlier position; it will be processed with the already recorded facts. " +
@@ -684,42 +685,137 @@ export class CCApplication {
     }
   }
 
-  async #askTaskLead(task: Task, turn: Turn, traceId: string): Promise<Decision | undefined> {
+  auditUntrackedTasks(at?: string): number {
+    return this.ledger.auditUntrackedTasks(task => this.#patrolTaskActive(task.id) || task.sources.some(source => {
+      const row = this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
+      return !!row && this.channels.store.currentControlSource(row.sequence);
+    }), at);
+  }
+
+  async #askTaskLead(task: Task, turn: Turn, traceId: string, savedResultNeedsReview = false): Promise<Decision | undefined> {
     let decision: Decision | undefined;
     let failure: unknown;
     await this.#trackWork(task.id, async () => {
       try {
+        if (!this.#available()) return;
         const current = this.ledger.task(task.id);
         if (!current?.sessions.work) return;
         const result = await this.#role("work", { ...turn, task: task.id }, {
           taskId: task.id, traceId, resume: current.sessions.work, readOnlyProgress: true,
-          schema: reviewDispositionSchema,
-          guidance: "You are the task Lead choosing this task's next step from the supplied facts. Do not perform side effects in this decision turn; the Host applies the selected action. Answer a status question only when that is the stated objective."
+          schema: { ...reviewDispositionSchema, properties: { ...reviewDispositionSchema.properties,
+            action: { enum: savedResultNeedsReview ? ["review", "control", "close", "follow_up", "assist"]
+              : ["work", "control", "close", "follow_up", "assist"] } } },
+          guidance: "You own this ledger breakpoint. Choose a concrete next execution step, a named assistance request, a real future dependency with owner and time, or closure with a truthful reason. Ask Control only for a missing fact needed to decide. A status reply or saying checked does not resolve a breakpoint. The Host applies the chosen action; do not perform side effects in this decision turn."
         });
-        decision = singleRouterDecision(result.output);
+        const output = result.output;
+        decision = savedResultNeedsReview && output && typeof output === "object" && "action" in output && output.action === "review"
+          ? {action:"review"} : singleRouterDecision(output);
       } catch (error) { failure = error; }
     }, true);
     if (failure) throw failure;
     return decision;
   }
 
+  readonly #patrolAttempted = new Set<string>();
+  readonly #patrolInFlight = new Map<string, Promise<DueNotice | undefined>>();
+  readonly #patrolTasks = new Set<string>();
+  #routerPatrols = 0;
+  #estimatePatrol?: Promise<void>;
+
+  #leadForPatrol(notice: DueNotice, task: Task | undefined) {
+    return task?.sessions.work && !(notice.kind === "interruption" &&
+      ["assistance-unconfirmed", "assistance-failed", "delivery-failed", "refused"].includes(notice.reason)) ? task : undefined;
+  }
+
+  #patrolTaskActive(taskId: string) {
+    return this.#inFlight.has(taskId) || this.#patrolTasks.has(taskId);
+  }
+
+  #nextPatrol(at: string | undefined, restartRound: boolean, prioritizeInbox: boolean) {
+    const active = (taskId: string) => this.#patrolTaskActive(taskId);
+    const eligible = (notice: DueNotice) => {
+      if (this.#patrolInFlight.has(notice.id) || (notice.taskId && active(notice.taskId))) return false;
+      const task = notice.taskId ? this.ledger.task(notice.taskId) : undefined;
+      return !!this.#leadForPatrol(notice, task) || (this.#routerPatrols === 0 && (!prioritizeInbox || !this.#busy));
+    };
+    let notice = this.ledger.nextDue(at, active, this.#patrolAttempted, eligible);
+    if (!notice && restartRound && this.#patrolAttempted.size) {
+      this.#patrolAttempted.clear();
+      notice = this.ledger.nextDue(at, active, undefined, eligible);
+    }
+    return notice;
+  }
+
+  #startPatrol(notice: DueNotice, at?: string): Promise<DueNotice | undefined> {
+    // Hold the reservation through Control, the final decision, and dispatch;
+    // a model turn by itself only reserves Work while that one turn is active.
+    const taskId = notice.taskId;
+    const usesRouter = !this.#leadForPatrol(notice, taskId ? this.ledger.task(taskId) : undefined);
+    if (usesRouter) this.#routerPatrols++;
+    if (taskId) this.#patrolTasks.add(taskId);
+    this.#patrolAttempted.add(notice.id);
+    const running = Promise.resolve().then(() => this.#applyPatrol(notice, at)).finally(() => {
+      if (usesRouter) this.#routerPatrols--;
+      if (taskId) this.#patrolTasks.delete(taskId);
+      this.#patrolInFlight.delete(notice.id);
+    });
+    this.#patrolInFlight.set(notice.id, running);
+    return running;
+  }
+
+  #dispatchEstimate(at?: string, avoidTask?: string) {
+    if (this.#estimatePatrol) return;
+    const estimate = this.ledger.nextEstimateDue(at, taskId => this.#patrolTaskActive(taskId) || taskId === avoidTask);
+    if (estimate) this.#estimatePatrol = this.#trackWork(estimate.taskId, () => this.#reportEstimate(estimate, at), true)
+      .finally(() => { this.#estimatePatrol = undefined; });
+  }
+
   async patrol(at?: string): Promise<DueNotice | undefined> {
-    const notice = this.ledger.nextDue(at, taskId => this.#inFlight.has(taskId));
-    if (!notice) return;
-    let task = notice.taskId ? this.ledger.task(notice.taskId) : undefined;
+    if (!this.#available() || this.#patrolInFlight.size >= patrolConcurrency) return;
+    const notice = this.#nextPatrol(at, true, false);
+    this.#dispatchEstimate(at, notice?.taskId);
+    if (notice) return this.#startPatrol(notice, at);
+  }
+
+  dispatchPatrol(at?: string): void {
+    if (!this.#available()) return;
+    for (let first = true; this.#patrolInFlight.size < patrolConcurrency; first = false) {
+      const notice = this.#nextPatrol(at, first, true);
+      if (!notice) break;
+      void this.#startPatrol(notice, at).catch(() => {
+        if (this.#available()) this.#event("patrol.failed", "Ledger patrol failed", undefined, notice.taskId, undefined,
+          { state: "failed", traceId: notice.id });
+      });
+    }
+    this.#dispatchEstimate(at);
+  }
+
+  async waitForPatrol(): Promise<void> {
+    while (this.#patrolInFlight.size || this.#estimatePatrol)
+      await Promise.allSettled([...this.#patrolInFlight.values(), this.#estimatePatrol]);
+  }
+
+  async #applyPatrol(notice: DueNotice, at?: string): Promise<DueNotice | undefined> {
+    if (!this.#available()) return;
+    const task = notice.taskId ? this.ledger.task(notice.taskId) : undefined;
     if (task && notice.kind === "follow-up" && notice.plan.kind === "person") {
-      await this.#settleAssistanceDeadline(task, notice);
+      try {
+        await this.#settleAssistanceDeadline(task, notice);
+      } catch (error) {
+        if (!this.#recordPatrolRejection(notice, error)) throw error;
+      }
       return notice;
     }
     if (notice.kind === "interruption" && notice.reason === "review-decision-missing" && task?.phase === "completed" && task.review?.accepted && task.work && !task.followUp) {
       if (this.#inFlight.has(task.id)) return;
       const pending = task;
-      await this.#trackWork(pending.id, () => this.#finishWork(pending, notice.id));
-      this.ledger.acknowledgeDue(notice);
+      await this.#trackWork(pending.id, async () => {
+        if (this.#available() && this.ledger.currentDueTask(notice)) await this.#finishWork(pending, notice.id);
+      });
       return notice;
     }
     if (notice.kind === "interruption" && task?.interruption?.detail === requestRejectedCode) {
-      this.ledger.acknowledgeDue(notice);
+      this.ledger.suspendDue(notice, "invalid-request");
       return notice;
     }
     const prerequisite = notice.kind === "follow-up" && notice.plan.kind === "prerequisite"
@@ -727,23 +823,34 @@ export class CCApplication {
     const assistanceGap = notice.kind === "interruption" && (notice.reason === "assistance-unconfirmed" || notice.reason === "assistance-failed")
       ? task?.interruption : undefined;
     const assistanceReceipt = assistanceGap ? this.ledger.receipt(assistanceGap.eventId.replace(/^assistance-(?:audit|failure):/, "")) : undefined;
+    const savedResultNeedsReview = notice.kind === "interruption" && notice.reason === "unreviewed-result";
+    const untrackedEffect = notice.kind === "interruption" && notice.reason === "unknown-effect"
+      && task?.interruption?.detail === untrackedRunningDetail;
+    const originalQueueSource = notice.kind === "interruption" && task?.interruption?.detail === untrackedQueuedDetail && task.source;
+    const originalQueueRequest = originalQueueSource && this.channels.store.message(
+      originalQueueSource.channel, originalQueueSource.conversationId, originalQueueSource.messageId, true);
     const turn: Turn = {
-      objective: assistanceGap
+      objective: savedResultNeedsReview
+        ? "There is an existing Work result with no independent Review verdict. Choose review to give that exact result to Review. Do not rerun Work, repeat prior effects, or deliver it on your own. If evidence is missing, ask Control, record a real dependency, or close with a truthful reason."
+        : assistanceGap
         ? "The minute ledger audit found an assistance breakpoint. Verify both a successful channel receipt addressed to the named person and an actual deadline. Pending or unknown is not sent; do not resend an unconfirmed request, say the person was notified, or start a person wait without both facts. Read the existing receipt with Control if needed. Resolve the breakpoint: if confirmed and a deadline exists, use the recorded state; if it cannot be delivered or the deadline cannot be established, return close with blockedReport to notify the original requester and settle. A reply saying checked, ignore, or setting another timer does not resolve the breakpoint."
+        : untrackedEffect
+        ? "The prior Work may already have had an effect. Verify its read-only evidence before deciding anything further; ask Control if needed. Do not start Work on this audit notice. Record a real dependency or a truthful closure when supported, otherwise leave the interruption visible. " + externalAssistanceGuide
         : notice.kind === "interruption" && notice.reason === "refused"
         ? "Keep this task and its verified results. Do not retry, resume, or delegate the refused step. Choose Work only for a specifically identified, independently authorized step unrelated to the refusal. If no independently authorized work remains, follow the external-assistance disposition: " + externalAssistanceGuide
         : "Act on this due item. If any step can be executed or checked now, delegate it to Work or Control now. Wait only for a concrete future event that can change the evidence or enable an action. A missing historical record, unchanged facts, or a later clock time alone does not justify another check. " + externalAssistanceGuide,
       message: JSON.stringify(notice),
       evidence: [...(task ? [describe(task), ...this.#recipientEvidence(task.sources)] : []),
+        ...(originalQueueRequest && !originalQueueRequest.disposition ?
+          ["Original request: " + JSON.stringify(originalQueueRequest.message.text.slice(0, 1600)), requestReference(originalQueueRequest)] : []),
         ...(assistanceGap?.detail ? ["Assistance audit finding: " + assistanceGap.detail] : []),
         ...(assistanceReceipt ? ["Recorded assistance receipt: " + JSON.stringify(this.#receiptEvidence(assistanceReceipt))] : []),
         ...(task?.work ? ["Latest Work findings: " + task.work.result] : []),
         ...(task?.review?.reason ? ["Latest Review scope: " + task.review.reason] : []),
         ...(prerequisite ? ["Prerequisite: " + describe(prerequisite)] : [])]
     };
-    const owner = task?.sessions.work && !assistanceGap &&
-      !(notice.kind === "interruption" && (notice.reason === "delivery-failed" || notice.reason === "refused")) ? task : undefined;
-    const ask = (input: Turn) => owner ? this.#askTaskLead(owner, input, notice.id)
+    const owner = this.#leadForPatrol(notice, task);
+    const ask = (input: Turn) => owner ? this.#askTaskLead(owner, input, notice.id, savedResultNeedsReview)
       : this.#askRouter<Decision>(input, undefined, { taskId: task?.id, traceId: notice.id });
     let decision: Decision | undefined;
     let dueControlFacts: string | undefined;
@@ -751,6 +858,7 @@ export class CCApplication {
       this.#event("patrol.handoff", owner ? "Ledger notice handed to the original task Lead" : "Ledger notice handed to Router",
         owner ? "work" : "router", task?.id, undefined, { traceId: notice.id });
       decision = await ask(turn);
+      if (!this.#available()) return notice;
       if (task && decision?.action === "control") {
         const current = this.ledger.task(task.id) ?? task;
         const source = current.source;
@@ -765,6 +873,7 @@ export class CCApplication {
             ...(original && !original.disposition ? ["Original request text: " + original.message.text] : [])],
           citations: original && !original.disposition ? [requestReference(original)] : source ? [JSON.stringify(source)] : []
         }, { taskId: task.id, resume: owner ? current.sessions.control : undefined });
+        if (!this.#available()) return notice;
         dueControlFacts = facts.text;
         decision = await ask({
           ...turn,
@@ -775,23 +884,17 @@ export class CCApplication {
         });
       }
     } catch (error) {
-      if (!requestStopped(error)) throw error;
-      if (!assistanceGap) this.ledger.acknowledgeDue(notice);
-      const refused = wasRefused(error);
-      this.#event(refused ? "patrol.refused" : "patrol.failed",
-        refused ? "Provider refused this due notice; task retained" : "Model request failed with HTTP 400; due notice retained",
-        "router", task?.id, undefined, { state: "failed" });
+      if (!this.#recordPatrolRejection(notice, error)) throw error;
       return notice;
     }
-    if (!decision) return;
-    if (assistanceGap && task) {
+    if (!this.#available() || !decision || (notice.kind !== "schedule" && !this.ledger.currentDueTask(notice))) return notice;
+    if (assistanceGap && task && notice.kind === "interruption") {
       if (this.ledger.task(task.id)?.interruption?.eventId !== assistanceGap.eventId) {
         this.ledger.acknowledgeDue(notice);
         return notice;
       }
       if (decision.action === "close" && decision.blockedReport?.trim()) {
-        await this.#reportAssistanceBlocker(task, decision.blockedReport, notice.id, undefined, decision.instruction, decision.blockedOwnerRef);
-        this.ledger.acknowledgeDue(notice);
+        await this.#reportAssistanceBlocker(task, decision.blockedReport, notice.id, undefined, decision.instruction, decision.blockedOwnerRef, notice);
         return notice;
       }
       if (decision.action === "assist" && assistanceReceipt?.outcome === "failed" && task.source && decision.assistance) {
@@ -802,6 +905,22 @@ export class CCApplication {
       return notice;
     }
     if (decision.action === "control") return;
+    if (savedResultNeedsReview && notice.kind === "interruption") {
+      if (decision.action === "review") {
+        const pending = this.ledger.currentDueTask(notice);
+        if (pending?.work && !pending.review && !pending.followUp && !this.#inFlight.has(pending.id)) {
+          await this.#trackWork(pending.id, async () => {
+            const current = this.ledger.currentDueTask(notice);
+            if (current?.work?.eventId === pending.work!.eventId && !current.review && !current.followUp) {
+              await this.#finishWork(current, notice.id, notice);
+            }
+          });
+        }
+        return notice;
+      }
+      if (decision.action === "work") return notice; // The recorded result must first be reviewed, not replayed.
+    }
+    if (untrackedEffect && decision.action === "work") return notice;
     if (decision.action === "work") {
       if (notice.kind === "schedule") {
         const target = task ?? { id: id(["schedule", notice.id]), title: decision.title ?? "Scheduled task" };
@@ -809,31 +928,85 @@ export class CCApplication {
         this.#startWork(target, decision.instruction ?? target.title, undefined, undefined, undefined, undefined, undefined, [], notice);
         return notice;
       }
-      task ??= this.ledger.createTask({ id: id(["schedule", notice.id]), title: decision.title ?? "Scheduled task" });
-      this.#startWork(task, decision.instruction ?? task.title, undefined, undefined, notice.id, undefined, undefined, [],
-        undefined, undefined, ["Reason for this continuation: " + JSON.stringify(notice),
+      if (task && decision.instruction?.trim()) this.#startWork(task, decision.instruction, undefined, undefined, notice.id, undefined, undefined, [],
+        notice, undefined, ["Reason for this continuation: " + JSON.stringify(notice),
           ...(dueControlFacts ? ["Control findings for this continuation: " + dueControlFacts] : [])]);
+      return notice;
     }
     else if (task && decision.action === "close") {
       if (decision.blockedReport?.trim()) {
-        await this.#reportAssistanceBlocker(task, decision.blockedReport, notice.id, undefined, decision.instruction, decision.blockedOwnerRef);
-        this.ledger.acknowledgeDue(notice);
+        const closed = await this.#reportAssistanceBlocker(task, decision.blockedReport, notice.id, undefined, decision.instruction, decision.blockedOwnerRef,
+          notice.kind === "schedule" ? undefined : notice);
+        if (closed && notice.kind === "schedule") this.ledger.acknowledgeDue(notice);
         return notice;
       }
-      const event = { kind: "close", reason: decision.instruction ?? decision.text ?? "No work remains" } as const;
+      const reason = decision.instruction?.trim() || decision.text?.trim();
+      if (!reason && notice.kind !== "schedule") return notice;
+      const event = { kind: "close", reason: reason || "No work remains" } as const;
       if (notice.kind === "schedule") { this.ledger.applyScheduledTaskDecision(notice, event); return notice; }
-      this.ledger.record(task.id, event);
+      this.ledger.applyDueTaskDecision(notice, event);
+      return notice;
     } else if (task && decision.action === "follow_up" && decision.followUp) {
-      const event = { kind: "follow-up", plan: this.ledger.resolveFollowUp(task.id, decision.followUp) } as const;
-      if (notice.kind === "schedule") { this.ledger.applyScheduledTaskDecision(notice, event); return notice; }
-      this.ledger.record(task.id, event);
+      const event = { kind: "follow-up", plan: decision.followUp } as const;
+      if (notice.kind === "schedule") {
+        this.ledger.applyScheduledTaskDecision(notice, {...event, plan: this.ledger.resolveFollowUp(task.id, event.plan)});
+        return notice;
+      }
+      this.ledger.applyDueTaskDecision(notice, event, at);
+      return notice;
     }
     else if (task?.source && decision.action === "assist" && decision.assistance) {
       await this.#assist(task, task.source, decision.assistance, notice.id + ":assistance");
     }
     else if (task?.source && decision.action === "reply" && decision.text) await this.#reply(task.source, decision.text, notice.id, task);
-    this.ledger.acknowledgeDue(notice);
+    if (notice.kind === "schedule") this.ledger.acknowledgeDue(notice);
     return notice;
+  }
+
+  async #reportEstimate(notice: EstimateDue, at?: string) {
+    if (!this.#available()) return;
+    const current = this.ledger.currentEstimate(notice);
+    if (!current?.task.sessions.work) return;
+    const operation = notice.id + ":reply";
+    if (this.ledger.finishEstimate(notice) || this.ledger.receipt(operation)) return;
+    const {task, promise} = current;
+    const source = promise.source;
+    let result: RoleResult;
+    try {
+      result = await this.#role("work", {
+        task:task.id,
+        objective:"An externally promised completion estimate is now due and the task is not yet delivered. Give a brief factual update for the original requester. Say what remains before they can use the result. Give a revised completion estimate only when supported; do not substitute a check-in time, close the task, or restart work. In text omit a new date because the Host formats expectedAt.",
+        message:"Report the status of this overdue promise once.",
+        currentFacts:[this.#controlEvidence(task, source, true, false)]
+      }, {resume:task.sessions.work,taskId:task.id,traceId:notice.id,readOnlyProgress:true,
+        schema:{type:"object",properties:{text:{type:"string"},expectedAt:{type:"string"}},required:["text"],additionalProperties:false}});
+    } catch (error) {
+      if (!requestStopped(error)) throw error;
+      this.ledger.suspendDue(notice, wasRefused(error) ? "refused" : "invalid-request");
+      this.#event("patrol.failed", "Estimate check rejected, not replayed", "work", task.id, undefined, {state:"failed", traceId:notice.id});
+      return;
+    }
+    const output = result.output as {text?: string; expectedAt?: string} | undefined;
+    let reply = output?.text?.trim() || result.text.trim();
+    if (!this.#available() || !reply || !this.ledger.currentEstimate(notice)) return;
+    const raw = output?.expectedAt?.trim();
+    const time = raw && /(?:Z|[+-]\d{2}:\d{2})$/i.test(raw) ? Date.parse(raw) : NaN;
+    const revised = time > Math.max(Date.parse(notice.expectedAt), at ? Date.parse(at) : Date.now()) ? new Date(time).toISOString() : undefined;
+    if (revised) reply += "\n预计完成：" + this.#assistanceDeadlineLabel(revised) + "。";
+    await this.#reply(source,reply,operation,task,false,undefined,notice.id,undefined,revised);
+    this.ledger.finishEstimate(notice);
+  }
+
+  #recordPatrolRejection(notice: DueNotice, error: unknown) {
+    if (!this.#available()) return true;
+    if (!requestStopped(error)) return false;
+    const refused = wasRefused(error);
+    this.ledger.suspendDue(notice, refused ? "refused" : "invalid-request");
+    this.#event(refused ? "patrol.refused" : "patrol.failed",
+      refused ? "Provider refused this due notice; it remains unresolved and will not be replayed"
+        : "Model rejected this due notice; it remains unresolved and will not be replayed",
+      "router", notice.taskId, undefined, { state: "failed", traceId: notice.id });
+    return true;
   }
 
   async #settleAssistanceDeadline(task: Task, notice: Extract<DueNotice, {kind: "follow-up"}>) {
@@ -862,6 +1035,7 @@ export class CCApplication {
         }
       }
     }
+    if (!this.#available()) return;
     const observed = [...candidates.values()]
       .sort((a,b) => Number(localReplyTo(b) === receipt?.messageId) - Number(localReplyTo(a) === receipt?.messageId) || b.occurredAt - a.occurredAt)
       .slice(0, 24);
@@ -882,19 +1056,18 @@ export class CCApplication {
     };
     const decision = observed.length ? await (owner ? this.#askTaskLead(task, turn, notice.id)
       : this.#askRouter<Decision>(turn, undefined, { taskId: task.id, traceId: notice.id })) : undefined;
-    if (observed.length && !decision) return;
+    if (!this.#available() || (observed.length && !decision)) return;
     const current = this.ledger.task(task.id);
     if (!current || current.followUp?.eventId !== followUpId || this.#inFlight.has(task.id)) return;
     if (observed.length && decision?.action === "work" && decision.instruction?.trim()) {
       this.#startWork(current, decision.instruction, undefined, undefined, notice.id,
-        undefined, undefined, [], undefined, undefined, facts);
+        undefined, undefined, [], notice, undefined, facts);
     } else {
       const when = this.#assistanceDeadlineLabel(notice.plan.checkAt);
       const baseline = "协助截止时间（" + when + "）已到，现有记录没有核实到能继续处理的协助信息。本轮任务结案，问题本身尚未解决。";
       await this.#reportAssistanceBlocker(current, observed.length && decision?.blockedReport?.trim() || baseline,
-        notice.id, notice.id, "外部协助到期，未确认收到所需信息。", request?.ownerRef);
+        notice.id, notice.id, "外部协助到期，未确认收到所需信息。", request?.ownerRef, notice);
     }
-    this.ledger.acknowledgeDue(notice);
   }
 
   #assistanceDeadlineLabel(checkAt: string) {
@@ -1185,7 +1358,8 @@ export class CCApplication {
       const resultDelivery = this.#requestedDelivery(task, entry, decision.resultDelivery);
       if (!isNew || resultDelivery) task = this.ledger.record(task.id, { id: operation + ":requirements",
         kind: "add-source", source, ...(!isNew && { requirement: true }), resultDelivery });
-      task = await this.#acknowledgeWork(task, source, operation, decision, traceId);
+      const newAcceptance = task.id === operation && entry.message.kind === "message" && !entry.message.own;
+      task = await this.#acknowledgeWork(task, source, operation, decision, traceId, newAcceptance);
       const instruction = decision.instruction ?? text;
       if (workBatch && !this.#inFlight.has(task.id)) {
         const pending = workBatch.get(task.id) ?? { task, requests: [] };
@@ -1264,17 +1438,30 @@ export class CCApplication {
     return { kind, source, revision: message.revision };
   }
 
-  async #acknowledgeWork(task: Task, source: SourceRef, operation: string, decision: Decision, traceId?: string) {
-    const reply = decision.text?.trim();
-    if (!reply && !decision.expectedAt) return task;
+  async #acknowledgeWork(task: Task, source: SourceRef, operation: string, decision: Decision, traceId?: string, newAcceptance = false) {
+    const rawEstimate = decision.expectedAt?.trim();
+    const instant = rawEstimate && /(?:Z|[+-]\d{2}:\d{2})$/i.test(rawEstimate) ? Date.parse(rawEstimate) : NaN;
+    const expectedAt = Number.isFinite(instant) && (!newAcceptance || instant > Date.now()) ? new Date(instant).toISOString()
+      : newAcceptance ? task.expectedAt : undefined;
+    let reply = decision.text?.trim();
+    if (newAcceptance) {
+      reply ||= "接到了，我来处理。";
+      if (expectedAt) {
+        const time = this.#assistanceDeadlineLabel(expectedAt);
+        if (!reply.includes(time)) reply += "\n预计完成：" + time + "。";
+      } else if (!/完成时间.{0,8}(?:不确定|待确认|估不准)|(?:还不能|暂时无法).{0,8}(?:估|确认)|(?:no|not).{0,18}(?:eta|estimate)/iu.test(reply)) {
+        reply += "\n目前还不能确认完成时间。";
+      }
+    }
+    if (!reply && !expectedAt) return task;
     const receiptId = operation + ":ack";
     const prior = this.channels.store.receipt(receiptId);
     if (prior) {
       this.#observeReply(this.ledger.receipt(receiptId), prior);
       return task;
     }
-    if (decision.expectedAt) task = this.ledger.record(task.id, { kind: "estimate", expectedAt: decision.expectedAt });
-    if (reply) await this.#reply(source, reply, receiptId, task, false, undefined, traceId);
+    if (expectedAt && task.expectedAt !== expectedAt) task = this.ledger.record(task.id, { kind: "estimate", expectedAt });
+    if (reply) await this.#reply(source, reply, receiptId, task, false, undefined, traceId, undefined, newAcceptance ? expectedAt : undefined);
     return task;
   }
 
@@ -1506,15 +1693,19 @@ export class CCApplication {
     return [...people];
   }
 
-  async #reportAssistanceBlocker(task: Task, text: string, operation: string, traceId?: string, reason?: string, ownerRef?: SourceRef) {
-    const current = this.ledger.task(task.id) ?? task;
-    if (current.phase === "closed" || current.phase === "delivered") return;
+  async #reportAssistanceBlocker(task: Task, text: string, operation: string, traceId?: string, reason?: string, ownerRef?: SourceRef,
+    notice?: Exclude<DueNotice, {kind:"schedule"}>) {
+    const current = notice ? this.ledger.currentDueTask(notice) : this.ledger.task(task.id) ?? task;
+    if (!current || current.phase === "closed" || current.phase === "delivered") return false;
     const owner = ownerRef && current.sources.some(scope => inConversation(scope, ownerRef)) && this.#observedRecipient(ownerRef);
     const target = owner ? ownerRef : current.source;
     const reply = target && await this.#reply(target, text, operation + ":blocked-report", current, false, undefined, traceId, owner ? [owner.senderId] : undefined);
     const reportState = !target ? "（无原始回复渠道）" :
       reply?.state === "sent" && reply.messageId ? "" : "（原路汇报未确认送达，见回执）";
-    this.ledger.record(task.id, { id: operation + ":blocked-close", kind: "close", reason: (reason?.trim() || text.trim()) + reportState });
+    const close = { id: operation + ":blocked-close", kind: "close", reason: (reason?.trim() || text.trim()) + reportState } as const;
+    if (notice) return this.ledger.applyDueTaskDecision(notice, close);
+    this.ledger.record(task.id, close);
+    return true;
   }
 
   async #assist(task: Task, source: SourceRef, request: Assistance, operation: string, traceId?: string) {
@@ -1750,13 +1941,13 @@ export class CCApplication {
 
   #startWork(task: Task | Pick<Task, "id" | "title" | "closure">, instruction: string, handoff?: PeerHandoff,
     attachments?: string[], traceId?: string, onStarted?: () => void, startEventId?: string,
-    currentRequests: readonly InboxEntry[] = [], schedule?: Extract<DueNotice, { kind: "schedule" }>,
+    currentRequests: readonly InboxEntry[] = [], due?: DueNotice,
     inheritedProgressRequest?: WorkProgressRequest, assistanceFacts: readonly string[] = []): Promise<void> {
     return this.#trackWork(task.id, async hasLaterWork => {
-      const current = schedule ? this.ledger.startScheduledWork(schedule, task)
+      const current = due ? due.kind === "schedule" ? this.ledger.startScheduledWork(due, task) : this.ledger.startDueWork(due)
         : this.ledger.task(task.id) ?? ("phase" in task ? task : undefined);
       if (!current) return;
-      if (!schedule) {
+      if (!due) {
         if (current.phase === "closed" && current.closure?.eventId !== task.closure?.eventId) return;
         if (current.phase === "delivered" || current.phase === "closed") this.ledger.record(task.id, { kind: "resume" });
         this.ledger.record(task.id, {id:startEventId,kind:"start"});
@@ -1842,7 +2033,7 @@ export class CCApplication {
     });
   }
 
-  async #finishWork(task: Task, traceId?: string) {
+  async #finishWork(task: Task, traceId?: string, dueReview?: Extract<DueNotice, {kind:"interruption"}>) {
     const work = task.work!;
     traceId ??= this.#recordedEvent("work:" + work.eventId)?.traceId;
     const current = this.ledger.task(task.id) ?? task;
@@ -1901,10 +2092,14 @@ export class CCApplication {
         }, { taskId: task.id, traceId, schema: reviewSchema, guidance: reviewGuide, resume, receivedSessionEventId,
           handoff: interruptedCandidate ? undefined : { taskId: task.id, sessionId: work.sessionId, from: "work" } });
         const verdict = review.output as { accepted: boolean; reason: string; artifact?: WorkArtifact; finalApproved?: boolean };
+        if (dueReview && !this.ledger.currentDueTask(dueReview)) return;
         this.ledger.record(task.id, {kind:"link-session",role:"review",sessionId:review.sessionId});
-        judged = this.ledger.record(task.id, { kind: "review", sessionId: review.sessionId, accepted: verdict.accepted,
+        const reviewed = { kind: "review" as const, sessionId: review.sessionId, accepted: verdict.accepted,
           reason: verdict.reason, artifact: verdict.accepted ? verdict.artifact : undefined, workEventId: work.eventId,
-          finalApproved: verdict.accepted ? verdict.finalApproved : undefined });
+          finalApproved: verdict.accepted ? verdict.finalApproved : undefined };
+        const settled = dueReview ? this.ledger.recordDueReview(dueReview, reviewed) : this.ledger.record(task.id, reviewed);
+        if (!settled) return;
+        judged = settled;
       } catch (error) {
         if (error instanceof RoleRunError && error.availability) {
           this.#deferredReviews.set(task.id, work.eventId);
@@ -2095,9 +2290,9 @@ export class CCApplication {
   }
 
   async #reply(source: SourceRef, text: string, operation: string, task?: Task, delivery = false,
-    file?: {path:string;kind:"image"|"file"}, traceId?: string, mentions?: string[]) {
+    file?: {path:string;kind:"image"|"file"}, traceId?: string, mentions?: string[], promisedAt?: string) {
     if (task) this.ledger.recordReceipt({
-      id: operation, taskId: task.id, source, outcome: "unknown",
+      id: operation, taskId: task.id, source, outcome: "unknown", ...(promisedAt && {promisedAt}),
       ...(delivery && { final: true, workEventId: task.work?.eventId, fileAttached: file !== undefined })
     });
     this.#event("channel.send", "Channel send requested", "router", task?.id, undefined,

@@ -293,7 +293,7 @@ test("patrol hands the original Lead the due predecessor facts and continues its
   await app.waitForWork();
   assert.equal(resumed, "original-work");
   assert.equal(ledger.task("dependent")?.phase, "closed");
-  assert.equal(await app.patrol(date(22)), undefined);
+  assert.equal(ledger.nextDue(date(22))?.taskId, "timed", "A no-op must stay pending without starving other tasks");
   assert.equal(observed, 3);
 });
 

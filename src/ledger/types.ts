@@ -14,7 +14,7 @@ export type FollowUp = FollowUpDetails & (
   | { kind: "person"; receiptId: string }
   | { kind: "prerequisite"; taskId: string }
 );
-export type InterruptionReason = "disconnected" | "model-unavailable" | "model-quota" | "refused" | "unknown-effect" | "assistance-failed" | "assistance-unconfirmed" | "delivery-failed" | "review-decision-missing";
+export type InterruptionReason = "disconnected" | "model-unavailable" | "model-quota" | "refused" | "unknown-effect" | "assistance-failed" | "assistance-unconfirmed" | "delivery-failed" | "review-decision-missing" | "unreviewed-result";
 
 export type WorkProgressRequest = { source: SourceRef; sequence: number };
 export type WorkArtifact = { name: string; kind: "image" | "file" };
@@ -84,6 +84,7 @@ export interface Receipt {
   };
   assistanceIntentSeq?: number;
   workEventId?: string;
+  promisedAt?: string;
   final?: boolean;
   fileAttached?: boolean;
   messageId?: string;

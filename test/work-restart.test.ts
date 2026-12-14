@@ -19,7 +19,10 @@ const crashWorker = `
   };
   const result = (sessionId, text = "", output) => ({ sessionId, text, output, durationMs: 0 });
   const service = await startService({ dataDir, workspace:join(dataDir,"workspace"), adapters:[{
-    id:"fixture", async send() { await checkpoint(); }
+    id:"fixture", async send(intent) {
+      if (intent.id.endsWith(":ack")) return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"early-ack"};
+      await checkpoint();
+    }
   }], run: async (options, turn, observe) => {
     if (options.role === "router") {
       if (turn.objective.startsWith("The attached work")) {
@@ -36,7 +39,10 @@ const crashWorker = `
     if (stage === "returned") await checkpoint();
     return result("before-exit-review", "", {accepted:true, reason:"Verified"});
   }});
-  if (stage === "delivery-not-started") service.channels.send = checkpoint;
+  if (stage === "delivery-not-started") {
+    const send = service.channels.send.bind(service.channels);
+    service.channels.send = async intent => intent.id.endsWith(":ack") ? send(intent) : checkpoint();
+  }
   service.channels.receive({channel:"fixture",conversationId:"room",messageId:"original",senderId:"user",
     text:"Start",kind:"message",revision:"1",occurredAt:Date.now()});
 `;

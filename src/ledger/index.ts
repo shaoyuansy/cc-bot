@@ -13,6 +13,18 @@ export type * from "./types.ts";
 export const unavailableDeliveryChannelEventId = (workEventId: string) => workEventId + ":delivery-channel-unavailable";
 
 type BodyRow = { body: string };
+type TaskDue = Exclude<DueNotice, {kind: "schedule"}>;
+const untrackedGraceMs = 60_000;
+const untrackedPageSize = 80;
+const untrackedCandidateFilter = `
+  json_extract(body, '$.followUp') IS NULL AND json_extract(body, '$.interruption') IS NULL
+  AND (json_extract(body, '$.phase') IN ('queued','running') OR
+      (json_extract(body, '$.phase')='completed' AND json_extract(body, '$.work.eventId') IS NOT NULL
+       AND json_extract(body, '$.review') IS NULL))
+`;
+export const untrackedQueuedDetail = "Ledger audit: the queued task has no active dispatch, pending source, or schedule.";
+export const untrackedRunningDetail = "Ledger audit: the task was running without a live owner. Verify the prior operation's result; do not replay an unconfirmed operation.";
+export type EstimateDue = { id: string; taskId: string; expectedAt: string; promiseReceiptId: string };
 const bodyOf = <T>(row: BodyRow | undefined): T | undefined =>
   row ? JSON.parse(row.body) as T : undefined;
 const timestamp = (at?: string) => at === undefined ? new Date().toISOString() : new Date(at).toISOString();
@@ -33,6 +45,7 @@ const assistanceDeadline = (at: unknown) => typeof at === "string" &&
 
 export class TaskLedger {
   readonly #db: DatabaseSync;
+  #untrackedCursor = "";
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
@@ -41,6 +54,7 @@ export class TaskLedger {
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 1000;
       CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS untracked_task_candidates ON tasks(id) WHERE ${untrackedCandidateFilter};
       CREATE TABLE IF NOT EXISTS task_events (
         seq INTEGER PRIMARY KEY,
         id TEXT NOT NULL UNIQUE,
@@ -56,6 +70,7 @@ export class TaskLedger {
         ON receipts (json_extract(body, '$.taskId'), json_extract(body, '$.at') DESC);
       CREATE TABLE IF NOT EXISTS schedules (id TEXT PRIMARY KEY, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS due_acknowledgements (id TEXT PRIMARY KEY, at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS due_suspensions (id TEXT PRIMARY KEY, reason TEXT NOT NULL, at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS model_availability (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         status TEXT NOT NULL,
@@ -134,6 +149,44 @@ export class TaskLedger {
     const laterRequest = this.#db.prepare(`SELECT 1 FROM receipts WHERE rowid > (SELECT rowid FROM receipts WHERE id=?)
       AND json_extract(body,'$.taskId')=? AND json_extract(body,'$.assistance') IS NOT NULL LIMIT 1`).get(receipt.id, receipt.taskId);
     return !laterDecision && !laterRequest;
+  }
+
+  auditUntrackedTasks(isOwned: (task: Task) => boolean, at?: string): number {
+    const now = timestamp(at);
+    const before = new Date(Date.parse(now) - untrackedGraceMs).toISOString();
+    return this.#transaction(() => {
+      const candidates = this.#db.prepare(`
+        SELECT t.id, t.body FROM tasks t INDEXED BY untracked_task_candidates
+        WHERE t.id > ? AND json_extract(t.body, '$.updatedAt') <= ? AND (${untrackedCandidateFilter})
+          AND NOT EXISTS (
+            SELECT 1 FROM schedules s
+            WHERE json_extract(s.body, '$.enabled')=1 AND json_extract(s.body, '$.taskId')=t.id
+              AND NOT EXISTS (SELECT 1 FROM due_acknowledgements a
+                  WHERE a.id='schedule:' || json_extract(s.body, '$.revision'))
+          )
+        ORDER BY t.id LIMIT ?
+      `).all(this.#untrackedCursor, before, untrackedPageSize) as Array<BodyRow & {id:string}>;
+      let detected = 0;
+      const priorOutcome = this.#db.prepare(`
+        SELECT 1 FROM receipts
+        WHERE json_extract(body,'$.taskId')=? AND json_extract(body,'$.workEventId')=?
+          AND json_extract(body,'$.final')=1 AND json_extract(body,'$.outcome') IN ('unknown','sent')
+        LIMIT 1
+      `);
+      for (const row of candidates) {
+        const task = bodyOf<Task>(row)!;
+        if (isOwned(task) || task.work && priorOutcome.get(task.id, task.work.eventId)) continue;
+        const next = task.phase === "queued"
+          ? {reason:"disconnected" as const, detail:untrackedQueuedDetail}
+          : task.phase === "running"
+            ? {reason:"unknown-effect" as const, detail:untrackedRunningDetail}
+            : {reason:"unreviewed-result" as const, detail:"Ledger audit: a saved result has no independent Review verdict. Review that result without rerunning the original work."};
+        this.#record(task, {kind:"interrupted", ...next, at:now});
+        detected++;
+      }
+      this.#untrackedCursor = candidates.length < untrackedPageSize ? "" : candidates.at(-1)!.id;
+      return detected;
+    });
   }
 
   auditAssistance(at?: string): number {
@@ -296,6 +349,57 @@ export class TaskLedger {
     });
   }
 
+  currentDueTask(notice: TaskDue): Task | undefined {
+    if (this.#db.prepare("SELECT 1 FROM due_acknowledgements WHERE id=? UNION ALL SELECT 1 FROM due_suspensions WHERE id=?").get(notice.id, notice.id)) return;
+    const task = this.task(notice.taskId);
+    if (!task || isTerminal(task)) return;
+    if (notice.kind === "interruption") {
+      return task.interruption && notice.id === "interruption:" + task.interruption.eventId ? task : undefined;
+    }
+    if (!task.followUp) return;
+    const id = "follow-up:" + task.followUp.eventId;
+    if (notice.trigger === "time") return notice.id === id ? task : undefined;
+    const priorId = task.followUp.plan.kind === "prerequisite" ? task.followUp.plan.taskId : undefined;
+    const prior = priorId ? this.task(priorId) : undefined;
+    const result = prior?.phase === "delivered" ? prior.delivery : prior?.closure;
+    return result && notice.id === id + ":" + result.eventId ? task : undefined;
+  }
+
+  startDueWork(notice: TaskDue): Task | undefined {
+    return this.#transaction(() => {
+      const task = this.currentDueTask(notice);
+      if (!task) return;
+      const beforeStart = structuredClone(task);
+      this.#record(task, {id: notice.id + ":start", kind:"start"});
+      this.#acknowledgeDue(notice.id, timestamp());
+      return beforeStart;
+    });
+  }
+
+  applyDueTaskDecision(notice: TaskDue, event: Extract<TaskEvent, {kind:"close" | "follow-up"}>, at?: string): boolean {
+    return this.#transaction(() => {
+      const task = this.currentDueTask(notice);
+      if (!task) return false;
+      if (event.kind === "follow-up" && (!event.plan || !(Date.parse(event.plan.checkAt) > Date.parse(timestamp(at))) ||
+          event.plan.kind === "prerequisite" && (event.plan.taskId === task.id || !this.task(event.plan.taskId) ||
+            isTerminal(this.#requireTask(event.plan.taskId))))) return false;
+      this.#record(task, event);
+      this.#acknowledgeDue(notice.id, timestamp());
+      return true;
+    });
+  }
+
+  recordDueReview(notice: Extract<TaskDue, {kind:"interruption"}>, review: Extract<TaskEvent, {kind:"review"}>): Task | undefined {
+    return this.#transaction(() => {
+      const current = this.currentDueTask(notice);
+      if (current?.interruption?.reason !== "unreviewed-result" || current.phase !== "completed" ||
+          !current.work || current.work.eventId !== review.workEventId || current.review || current.followUp) return;
+      const judged = this.#record(current, review);
+      this.#acknowledgeDue(notice.id, timestamp());
+      return judged;
+    });
+  }
+
   #pendingScheduleNotice(notice: Extract<DueNotice, { kind: "schedule" }>): boolean {
     const schedule = this.#schedule(notice.scheduleId);
     return !!schedule?.enabled && notice.id === "schedule:" + schedule.revision && schedule.taskId === notice.taskId
@@ -388,6 +492,7 @@ export class TaskLedger {
         );
       }
       if (next.purpose === "reply") {
+        if (current?.promisedAt) next.promisedAt = current.promisedAt;
         const workEventId = current?.workEventId ?? next.workEventId;
         next.final = current?.final ?? next.final;
         if (current?.fileAttached !== undefined) next.fileAttached = current.fileAttached;
@@ -469,7 +574,52 @@ export class TaskLedger {
     return rows.map(row => this.#withScheduleAcknowledgement(bodyOf<Schedule>(row)!));
   }
 
-  nextDue(at?: string, hasActiveWork?: (taskId: string) => boolean): DueNotice | undefined {
+  nextEstimateDue(at?: string, busy?: (taskId: string) => boolean): EstimateDue | undefined {
+    if (this.modelAvailability() !== "available") return;
+    const rows = this.#db.prepare(`
+      WITH promises AS (
+        SELECT t.id taskId, json_extract(t.body, '$.expectedAt') expectedAt, r.id promiseReceiptId,
+               'estimate:' || t.id || ':' || json_extract(t.body, '$.expectedAt') id
+        FROM tasks t JOIN receipts r ON json_extract(r.body, '$.taskId')=t.id
+        WHERE json_extract(t.body, '$.phase') NOT IN ('closed','delivered')
+          AND json_extract(t.body, '$.sessions.work') IS NOT NULL
+          AND json_extract(t.body, '$.expectedAt') <= ?
+          AND json_extract(r.body, '$.promisedAt')=json_extract(t.body, '$.expectedAt')
+          AND json_extract(r.body, '$.outcome')='sent'
+          AND json_extract(r.body, '$.messageId') IS NOT NULL
+        ORDER BY expectedAt, r.rowid DESC
+      )
+      SELECT p.* FROM promises p
+      LEFT JOIN receipts n ON n.id=p.id || ':reply'
+      WHERE NOT EXISTS (SELECT 1 FROM due_acknowledgements a WHERE a.id=p.id)
+        AND NOT EXISTS (SELECT 1 FROM due_suspensions a WHERE a.id=p.id)
+        AND (n.id IS NULL OR json_extract(n.body, '$.outcome')='sent')
+    `).all(timestamp(at)) as EstimateDue[];
+    return rows.find(entry => !busy?.(entry.taskId));
+  }
+
+  currentEstimate(notice: EstimateDue): {task: Task; promise: RecordedReceipt} | undefined {
+    if (this.#db.prepare("SELECT 1 FROM due_acknowledgements WHERE id=?").get(notice.id)) return;
+    const task = this.task(notice.taskId), promise = this.receipt(notice.promiseReceiptId);
+    if (!task || isTerminal(task) || task.expectedAt !== notice.expectedAt || promise?.taskId !== task.id ||
+        promise.promisedAt !== notice.expectedAt || promise.outcome !== "sent" || !promise.messageId) return;
+    return {task, promise};
+  }
+
+  finishEstimate(notice: EstimateDue): boolean {
+    return this.#transaction(() => {
+      const current = this.currentEstimate(notice), reply = this.receipt(notice.id + ":reply");
+      if (!current || reply?.taskId !== current.task.id || reply.outcome !== "sent" || !reply.messageId ||
+          !sameSource(reply.source, current.promise.source)) return false;
+      if (reply.promisedAt && reply.promisedAt > notice.expectedAt)
+        this.#record(current.task, {kind:"estimate", expectedAt:reply.promisedAt});
+      this.#acknowledgeDue(notice.id, timestamp());
+      return true;
+    });
+  }
+
+  nextDue(at?: string, hasActiveWork?: (taskId: string) => boolean, alreadyTried?: ReadonlySet<string>,
+    eligible?: (notice: DueNotice) => boolean): DueNotice | undefined {
     if (this.modelAvailability() !== "available") return undefined;
     const now = timestamp(at);
     const unresolved: DueNotice[] = [];
@@ -522,8 +672,15 @@ export class TaskLedger {
       add({ id: "schedule:" + schedule.revision, kind: "schedule", dueAt: schedule.checkAt,
         scheduleId: schedule.id, taskId: schedule.taskId, instruction: schedule.instruction });
     }
+    const suspension = this.#db.prepare("SELECT 1 FROM due_suspensions WHERE id=?");
     return unresolved.sort((a, b) => a.dueAt.localeCompare(b.dueAt))
-      .find(notice => !acknowledgement.get(notice.id));
+      .find(notice => !alreadyTried?.has(notice.id) && !acknowledgement.get(notice.id) && !suspension.get(notice.id) &&
+        (!eligible || eligible(notice)));
+  }
+
+  suspendDue(notice: Pick<DueNotice, "id">, reason: "refused" | "invalid-request"): void {
+    this.#db.prepare("INSERT OR IGNORE INTO due_suspensions (id,reason,at) VALUES (?,?,?)")
+      .run(notice.id, reason, timestamp());
   }
 
   acknowledgeDue(notice: DueNotice, at?: string): void {
@@ -581,6 +738,7 @@ export class TaskLedger {
         task.review = { sessionId: event.sessionId, accepted: event.accepted, reason: event.reason,
           ...(event.accepted && event.artifact && { artifact: event.artifact }),
           ...(event.accepted && event.finalApproved !== undefined && { finalApproved: event.finalApproved }), at };
+        if (task.interruption?.reason === "unreviewed-result") task.interruption = undefined;
         return;
       case "interrupted":
         if (isTerminal(task)) throw new Error("Cannot interrupt a closed task");
@@ -639,7 +797,8 @@ export class TaskLedger {
           this.#requireTask(plan.taskId);
         }
         if (!isDeepStrictEqual(plan, task.followUp?.plan)) task.followUp = { eventId: event.id, plan };
-        if (task.interruption?.reason === "review-decision-missing") task.interruption = undefined;
+        if (task.interruption?.reason === "review-decision-missing" || task.interruption?.reason === "unreviewed-result")
+          task.interruption = undefined;
         return;
       }
     }

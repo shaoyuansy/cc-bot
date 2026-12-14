@@ -77,6 +77,8 @@ export async function startService(options: ServiceOptions) {
   let activeAssistance: Promise<void> | undefined;
   let activeCorrections: Promise<void> | undefined;
   let routerWake: NodeJS.Immediate | undefined;
+  let patrolWake: NodeJS.Immediate | undefined;
+  let nextIndexRefresh = 0;
   let nextPatrol = 0;
   let nextProbe = 0;
   let lastProblem: string | undefined;
@@ -113,6 +115,18 @@ export async function startService(options: ServiceOptions) {
       activeCorrections ??= app.reconcileCorrections().catch(() => {
         if (!stop.signal.aborted) console.error("Message correction check failed");
       }).finally(() => { activeCorrections = undefined; });
+      if (!patrolWake && now >= nextPatrol && ledger.modelAvailability() === "available") {
+        nextPatrol = now + 60000;
+        // Let inbox polling claim Router first, without joining its promise.
+        patrolWake = setImmediate(() => {
+          patrolWake = undefined;
+          if (stop.signal.aborted) return;
+          try { app.auditUntrackedTasks(); }
+          catch { if (!stop.signal.aborted) console.error("Untracked task ledger audit failed"); }
+          try { app.dispatchPatrol(); }
+          catch { if (!stop.signal.aborted) console.error("Ledger patrol dispatch failed"); }
+        });
+      }
     }
     if (active) return;
     active = (async () => {
@@ -145,10 +159,9 @@ export async function startService(options: ServiceOptions) {
         return;
       }
       await app.poll();
-      const patrolAt = Date.now();
-      if (!inboxOnly && patrolAt >= nextPatrol) {
-        nextPatrol = patrolAt + 60000;
-        await app.patrol();
+      const refreshAt = Date.now();
+      if (!inboxOnly && !stop.signal.aborted && refreshAt >= nextIndexRefresh) {
+        nextIndexRefresh = refreshAt + 60000;
         await knowledge.refreshIndexes();
       }
       lastProblem = undefined;
@@ -171,7 +184,9 @@ export async function startService(options: ServiceOptions) {
       stop.abort();
       clearInterval(timer);
       if (routerWake) clearImmediate(routerWake);
-      await Promise.all([active, activeReplies, activeDeliveries, activeAssistance, activeCorrections]);
+      if (patrolWake) clearImmediate(patrolWake);
+      await Promise.all([active, activeReplies, activeDeliveries, activeAssistance, activeCorrections,
+        app.waitForPatrol()]);
       await app.waitForWork();
       await app.close();
       await web?.close();
