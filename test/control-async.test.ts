@@ -211,3 +211,58 @@ test("an empty callback reply does not acknowledge the original or rerun the loo
     assert.deepEqual([lookups, callbacks], [1, 1]);
   } finally { await f.close(); }
 });
+
+test("slow Control lookup can send one meaningful interim reply; a direct no-change question still gets the result", async t => {
+  const { open, sent } = await fixture(t);
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  let lookups = 0;
+  const f = open(async (options, turn) => {
+    if (options.role === "control") {
+      lookups++;
+      started.resolve();
+      await release.promise;
+      return result("control", "No change; the release is still waiting on acceptance.");
+    }
+    assert.match(options.guidance ?? "", /direct question/);
+    assert.match(turn.evidence?.join("\n") ?? "", /Reply clues for this source/);
+    return turn.evidence?.includes("No change; the release is still waiting on acceptance.")
+      ? reply("No change yet. Acceptance is still pending.")
+      : result("router", "", { action: "control", instruction: "Check recorded release acceptance.", progressText: "I’m checking whether release acceptance has changed." });
+  });
+  try {
+    f.channels.receive(incoming("room", "Bot, any update on release acceptance?"));
+    await f.app.poll();
+    await started.promise;
+    assert.deepEqual(sent.map(x => [x.replyTo, x.text]), [["question", "I’m checking whether release acceptance has changed."]]);
+    await f.app.poll();
+    assert.equal(lookups, 1);
+    assert.equal(sent.length, 1);
+    release.resolve();
+    await f.app.waitForControl();
+    assert.deepEqual(sent.map(x => [x.replyTo, x.text]), [
+      ["question", "I’m checking whether release acceptance has changed."],
+      ["question", "No change yet. Acceptance is still pending."]
+    ]);
+    assert.equal(f.store.pendingCount(), 0);
+  } finally { release.resolve(); await f.close(); }
+});
+
+test("same-room batch keeps ordinary conversation silent while replying to the adjacent direct question", async t => {
+  const { open, sent } = await fixture(t);
+  const f = open(async (options, turn) => {
+    assert.equal(options.role, "router");
+    assert.match(turn.objective, /Assess each batch item separately/);
+    assert.match(turn.evidence?.join("\n") ?? "", /Position 2: Reply clues/);
+    return result("router", "", { action: "batch", decisions: [
+      {position: 1, decision: {action: "ignore"}},
+      {position: 2, decision: {action: "reply", text: "The current candidate has not passed acceptance yet."}}
+    ] });
+  });
+  try {
+    f.channels.receive({...incoming("room", "Thanks for the update, everyone."), messageId: "chatter"});
+    f.channels.receive(incoming("room", "Bot, did the current candidate pass acceptance?"));
+    await f.app.poll();
+    assert.deepEqual(sent.map(x => [x.replyTo, x.text]), [["question", "The current candidate has not passed acceptance yet."]]);
+    assert.equal(f.store.pendingCount(), 0);
+  } finally { await f.close(); }
+});
