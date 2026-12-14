@@ -21,10 +21,12 @@ export function EvolutionListActions({ cache, sessionsRead, loading, onRefresh }
 }
 
 export function UsageSummary({ data }: { data: Summary }) {
+  const memoryTracking = data.memory.trackingSince
+    ? "自 " + dateTime(data.memory.trackingSince) + " 起，仅统计成功的记忆工具调用" : "暂无可核实的统计记录";
   return <div className="evolution-summary">
     <section className="evolution-card" aria-labelledby="memory-summary">
       <header><RiBrainLine size={20} aria-hidden="true" /><h2 id="memory-summary">记忆</h2></header>
-      <dl className="evolution-metrics"><div><dt>已应用</dt><dd>{number(data.memory.acceptedCount)}</dd></div><div><dt>读取次数</dt><dd>{number(data.memory.readCount)}</dd></div><div><dt>今日更新</dt><dd>{number(data.memory.todayUpdatedCount)}</dd></div><div><dt>搜索次数</dt><dd>{number(data.memory.searchCount)}</dd></div></dl>
+      <dl className="evolution-metrics"><div><dt>已应用</dt><dd>{number(data.memory.acceptedCount)}</dd></div><div><dt title={memoryTracking}>读取次数</dt><dd>{number(data.memory.readCount)}</dd></div><div><dt title="按北京时间统计已应用的记忆正文；不含索引刷新">今日更新</dt><dd>{number(data.memory.todayUpdatedCount)}</dd></div><div><dt title={memoryTracking}>搜索次数</dt><dd>{number(data.memory.searchCount)}</dd></div></dl>
     </section>
     <section className="evolution-card" aria-labelledby="skill-summary">
       <header><RiBookOpenLine size={20} aria-hidden="true" /><h2 id="skill-summary">Skills</h2></header>

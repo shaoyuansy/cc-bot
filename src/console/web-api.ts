@@ -11,6 +11,7 @@ import { DingTalkConfigError } from "../channels/dingtalk.ts";
 import type { DingTalkSubscriptionConfig } from "../channels/dingtalk-subscriptions.ts";
 import type { ChannelAdapter, InboxEntry } from "../channels/types.ts";
 import type { Knowledge } from "../knowledge/index.ts";
+import { countMemoryUpdatesToday } from "../knowledge/memory-usage.ts";
 import { OperatorPrinciplesError } from "../knowledge/operator-principles.ts";
 import type { TaskLedger } from "../ledger/index.ts";
 import type { Task } from "../ledger/types.ts";
@@ -536,10 +537,14 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         const direction = query.get("direction") === "asc" ? 1 : -1;
         rows.sort((a, b) => direction * a.updatedAt.localeCompare(b.updatedAt) || a.id.localeCompare(b.id));
       }
-      const memories = files.filter(x => x.data.kind === "memory").length;
+      const memories = files.filter(x => x.data.kind === "memory");
+      const usage = knowledge.readMemoryUsage();
       const skills = files.filter(x => x.data.kind === "skill").length;
       return ok({ ...page(rows, offset, limit), limit, status: "ready", coverage: "bot-shared-current-state",
-        memory: { categories, acceptedCount: memories, candidateCount: 0, readCount: null, searchCount: null, lastUsedAt: null, trackingSince: null },
+        memory: { categories, acceptedCount: memories.length, candidateCount: 0,
+          todayUpdatedCount: countMemoryUpdatesToday(memories.map(x => x.data.updatedAt)),
+          readCount: usage?.readCount ?? null, searchCount: usage?.searchCount ?? null,
+          lastUsedAt: usage?.lastUsedAt ?? null, trackingSince: usage?.trackingSince ?? null },
         skills: { activeCount: skills, candidateCount: 0, loadCount: null, lastUsedAt: null, trackingSince: null,
           coverage: "bot-installed-and-learned", totalCount: skills, installedCount: skills, inventoryComplete: true } });
     }

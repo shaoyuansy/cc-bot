@@ -7,6 +7,7 @@ import type { DingTalkSubscriptionConfig } from "./channels/dingtalk-subscriptio
 import { TaskLedger } from "./ledger/index.ts";
 import { openModelSettings } from "./console/model-settings.ts";
 import { contactFactsForTurn, openKnowledge } from "./knowledge/index.ts";
+import { MemoryUsageStore } from "./knowledge/memory-usage.ts";
 import { startConsole } from "./console/index.ts";
 import { consoleAssets } from "./console/web.ts";
 import { createWorkLog } from "./console/work-log.ts";
@@ -34,7 +35,10 @@ export async function startService(options: ServiceOptions) {
   const workspace = resolve(options.workspace);
   await mkdir(workspace, { recursive: true });
   await mkdir(dataDir, { recursive: true });
-  const knowledge = await openKnowledge(dataDir);
+  let memoryUsage: MemoryUsageStore | undefined;
+  try { memoryUsage = new MemoryUsageStore(join(dataDir, "memory-usage.sqlite")); }
+  catch { console.error("Memory usage tracking unavailable"); }
+  const knowledge = await openKnowledge(dataDir, memoryUsage).catch(error => { memoryUsage?.close(); throw error; });
   const modelSettings = openModelSettings(dataDir, options.env, options.model);
   const inbox = new ChannelStore(join(dataDir, "channels.sqlite"));
   const hasLegacyAssets = options.console && await access(new URL("index.html", consoleAssets)).then(() => true, () => false);
@@ -206,6 +210,7 @@ export async function startService(options: ServiceOptions) {
       await app.close();
       await web?.close();
       eventHistory?.close();
+      memoryUsage?.close();
       inbox.close();
       await workLog.close();
       ledger.close();
