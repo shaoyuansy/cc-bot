@@ -120,12 +120,17 @@ export type AttachmentReceipt = ReceivedAttachment & (
   | { state: "store-failed"; bytes: number; at: number }
 );
 
+export interface AssistanceRecipient extends Destination {
+  recipientId: string;
+}
+
 export interface ChannelAdapter {
   id: string;
   send(intent: SendIntent): Promise<DeliveryReceipt>;
   status?(receipt: DeliveryReceipt, signal?: AbortSignal): Promise<DeliveryReceipt>;
   recall?(receipt: DeliveryReceipt): Promise<DeliveryReceipt>;
   readMessage?(source: Omit<ReceiveResource, "attachment">): Promise<InboundMessage | undefined>;
+  resolveDirectAssistanceRecipient?(name: string, signal?: AbortSignal): Promise<AssistanceRecipient | undefined>;
   history?(conversationId: string, from: number, to: number): Promise<InboundMessage[]>;
   verifyOwnMessage?(message: InboundMessage, signal?: AbortSignal): Promise<boolean>;
   discoverResources?(source: Omit<ReceiveResource, "attachment">): Promise<Attachment[]>;

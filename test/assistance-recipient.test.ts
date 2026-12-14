@@ -1,0 +1,133 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { CCApplication, type ApplicationOptions } from "../src/application.ts";
+import { ChannelGateway, ChannelStore, DingTalkChannel } from "../src/channels/index.ts";
+import type { ChannelAdapter, DingTalkTransport, InboundMessage, SendIntent } from "../src/channels/index.ts";
+import { TaskLedger } from "../src/ledger/index.ts";
+
+const room = {channel:"fixture",conversationId:"request-room"};
+const historical = {...room,messageId:"historical-contact"};
+const date = (delta: number) => new Date(Date.now() + delta).toISOString();
+const incoming = (messageId: string, text: string, extra: Partial<InboundMessage> = {}): InboundMessage => ({
+  ...room, messageId, text, kind:"message", revision:"1", senderId:"requester", occurredAt:Date.now(), ...extra
+});
+const result = (output?: unknown, text = "") => ({sessionId:"session",output,text,durationMs:1});
+const outreach = (target: {recipientName: string} | {recipientRef: typeof historical}) => ({
+  action: "assist", title: "Verify contact information",
+  assistance: {...target, text:"What name and role do you use for work?", nextStep:"Verify and record the reply",checkAt:date(60_000)}
+});
+async function fixture(t: import("node:test").TestContext, run: ApplicationOptions["run"], extra?: Partial<ChannelAdapter>) {
+  const dir = await mkdtemp(join(tmpdir(),"cc-assistance-recipient-"));
+  const ledger = new TaskLedger(join(dir,"tasks.sqlite")), store = new ChannelStore(join(dir,"channels.sqlite"));
+  const sends: SendIntent[] = [];
+  const adapter: ChannelAdapter = {id:"fixture",async send(intent) {
+    sends.push(intent);
+    return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"out-"+sends.length};
+  },...extra};
+  const channels = new ChannelGateway({store,adapters:[adapter]});
+  const app = new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run});
+  t.after(async()=>{await app.close();store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
+  return {app,channels,store,ledger,sends};
+}
+
+test("a history-only same-room recipient can be verified and asked without replaying history", async t=>{
+  let reads = 0;
+  let controlReached = false;
+  const earlier = incoming(historical.messageId,"An earlier human reply", {
+    senderId:"known-contact",senderName:"Specific Contact",occurredAt:Date.now()-1000,origin:"history"
+  });
+  const f = await fixture(t,async ({role},turn)=>{
+    if(role==="control"){
+      assert.ok(turn.evidence?.some(line=>line.includes('"recipientRef":'+JSON.stringify(historical))));
+      controlReached = true;
+      return result(undefined,"Specific Contact wrote the linked message.");
+    }
+    if(turn.objective.startsWith("Use the completed Control")) return result(outreach({recipientRef:historical}));
+    return result({action:"control",channelHistory:{from:date(-30_000),to:date(60_000)},instruction:"Find the named contact in the requested room"});
+  },{
+    async history(conversationId){ assert.equal(conversationId,room.conversationId);return [earlier]; },
+    async readMessage(ref){assert.deepEqual(ref,historical);reads++;return earlier;}
+  });
+  f.channels.receive(incoming("asking","Ask the Specific Contact then record their answer"));
+  await f.app.poll();
+  await f.app.waitForControl();
+  assert.ok(controlReached);
+  assert.equal(reads,1);
+  assert.equal(f.store.message(historical.channel,historical.conversationId,historical.messageId,true),undefined);
+  assert.equal(f.store.pendingCount(),0);
+  assert.equal(f.sends.length,1);
+  assert.deepEqual(f.sends[0]?.mentions,["known-contact"]);
+  assert.equal(f.ledger.tasks()[0]?.followUp?.plan.kind,"person");
+});
+
+test("named request uses existing direct route only after linked evidence found no exact person", async t=>{
+  let searches=0;
+  let followedTask:string | undefined;
+  const f = await fixture(t,async (_options,turn)=>{
+    if (turn.message === "My verified work details") {
+      followedTask=JSON.parse(turn.evidence?.[0] ?? "{}").id;
+      return result({action:"ignore"});
+    }
+    return result(outreach({recipientName:"Named Contact"}));
+  },{
+    async resolveDirectAssistanceRecipient(name){ assert.equal(name,"Named Contact");searches++;
+      return {channel:"fixture",conversationId:"known-direct-room",recipientId:"named-actor"}; }
+  });
+  f.channels.receive(incoming("explicit","Ask Named Contact and record the response"));
+  await f.app.poll();
+  assert.equal(searches,1);
+  assert.equal(f.sends[0]?.conversationId,"known-direct-room");
+  assert.equal(f.sends[0]?.replyTo,undefined);
+  const task=f.ledger.tasks()[0]!;
+  assert.equal(task.followUp?.plan.kind,"person");
+  assert.equal(f.ledger.receipt(f.sends[0]!.id)?.recipientId,"named-actor");
+  f.channels.receive(incoming("answer","My verified work details",{conversationId:"known-direct-room",senderId:"named-actor",replyTo:"out-1"}));
+  await f.app.poll();
+  assert.equal(followedTask,task.id);
+  assert.equal(f.sends.length,1);
+});
+
+test("named lookup never guesses between two actors with the same linked display name",async t=>{
+  const f=await fixture(t,async (_options,turn)=>turn.message==="Please ask Named Contact" ? result(outreach({recipientName:"Named Contact"})) : result({action:"ignore"}),{
+    async resolveDirectAssistanceRecipient(){assert.fail("An ambiguous known name must not be rerouted.");}
+  });
+  f.channels.receive(incoming("left","first prior post",{senderId:"actor-a",senderName:"Named Contact"}));
+  await f.app.poll();
+  f.channels.receive(incoming("right","second prior post",{senderId:"actor-b",senderName:"Named Contact"}));
+  await f.app.poll();
+  f.channels.receive(incoming("request","Please ask Named Contact"));
+  await f.app.poll();
+  assert.equal(f.sends.length,1);
+  assert.match(f.sends[0]!.text,/协助请求没有发出/u);
+  assert.equal(f.sends[0]!.replyTo,"request");
+  assert.equal(f.ledger.tasks()[0]?.followUp,undefined);
+});
+
+test("DingTalk exact contact discovery cannot acquire a new outbound private route",async ()=>{
+  let matches=[{openDingTalkId:"actor-a",name:"Named Contact"},{openDingTalkId:"similar",name:"Named Contact Junior"}];
+  let conversationId="known-dm";
+  const calls:string[][]=[];
+  const transport:DingTalkTransport={
+    async run(args){
+      calls.push([...args]);
+      if(args[0]==="contact" && args[1]==="+search-user")return {success:true,data:{users:matches,count:matches.length}};
+      if(args[0]==="chat" && args[1]==="+conversation-info")return {success:true,data:{conversationInfo:{openConversationId:conversationId,singleChat:true}}};
+      assert.fail("Unexpected provider operation "+args.join(" "));
+    },
+    async *events(){ /* No live connection in the fixture. */ }
+  };
+  const channel=new DingTalkChannel({selfSenderId:"bot",directPeers:{"known-dm":"actor-a"},transport});
+  assert.deepEqual(await channel.resolveDirectAssistanceRecipient("Named Contact"),{channel:"dingtalk",conversationId:"known-dm",recipientId:"actor-a"});
+  conversationId="unconfigured-dm";
+  assert.equal(await channel.resolveDirectAssistanceRecipient("Named Contact"),undefined);
+  conversationId="known-dm";
+  matches=[...matches,{openDingTalkId:"actor-b",name:"Named Contact"}];
+  await assert.rejects(channel.resolveDirectAssistanceRecipient("Named Contact"),/DINGTALK_TARGET_AMBIGUOUS/);
+  matches=matches.slice(0,1);
+  channel.setOutboundAuthorization("known-dm",false);
+  assert.equal(await channel.resolveDirectAssistanceRecipient("Named Contact"),undefined);
+  assert.ok(calls.every(args=>args[1]==="+search-user"||args[1]==="+conversation-info"));
+});
