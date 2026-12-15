@@ -16,7 +16,7 @@ export function isTaskState(value: string | undefined): value is TaskState {
   return value !== undefined && Object.hasOwn(taskStates, value);
 }
 
-type TaskPresentation = { state?: TaskState; detail?: string; followUp?: TaskFollowUpPlan; ledgerGap?: true };
+type TaskPresentation = { state?: TaskState; badgeLabel?: string; detail?: string; followUp?: TaskFollowUpPlan; ledgerGap?: true };
 const gapHint = '没有可确认的交付、关闭或跟进记录，需要核对任务去向。';
 
 // Incoming run and control states remain distinct from the task lifecycle.
@@ -29,19 +29,19 @@ export function taskPresentation(task: Task): TaskPresentation {
     && typeof plan.owner === 'string' && plan.owner.trim()
     && typeof plan.expectedAt === 'string' && Number.isFinite(Date.parse(plan.expectedAt))) return {state: 'follow-up', followUp: plan};
   if (task.state === 'queued' && task.lifecycleStage === 'attention' && !task.archivedAt) return {ledgerGap: true, detail: '等前置任务，缺少跟进安排'};
-  if (task.lifecycleStage === 'recovering') return {state: 'running', detail: '恢复中'};
+  if (task.lifecycleStage === 'recovering') return {state: 'running', badgeLabel: '恢复中'};
   if (task.lifecycleStage === 'executing' || !task.lifecycleStage && task.state === 'running') return {state: 'running'};
   if (task.lifecycleStage === 'queued' || !task.lifecycleStage && task.state === 'queued') return {state: 'running', detail: '排队'};
   if (task.lifecycleStage === 'peer-wait') return {state: 'peer-wait'};
   if (task.pendingReview) return {state: 'review'};
-  if (task.state === 'recovering') return {state: 'running', detail: '恢复中'};
+  if (task.state === 'recovering') return {state: 'running', badgeLabel: '恢复中'};
   if (task.state === 'completed' || task.state === 'interrupted') return {ledgerGap: true};
   return {};
 }
 
 export function TaskLifecycleStatus({ presentation, showIcon = false }: { presentation: TaskPresentation; showIcon?: boolean }) {
   return <div className="task-lifecycle-status">
-    {presentation.state && <TaskStateBadge state={presentation.state} showIcon={showIcon} />}
+    {presentation.state && <TaskStateBadge state={presentation.state} showIcon={showIcon} label={presentation.badgeLabel} />}
     {presentation.ledgerGap && <Badge className="task-ledger-gap" tone="warning" title={presentation.detail ?? gapHint} aria-description={presentation.detail ?? gapHint}>账本断点</Badge>}
     {presentation.detail && <span className="task-lifecycle-detail">{presentation.detail}</span>}
   </div>;
@@ -57,10 +57,10 @@ export function TaskLifecycleGlyph({ presentation }: { presentation: TaskPresent
   return <span className={`task-glyph ${stateClass(state)}`} aria-hidden="true"><Icon size={19} /></span>;
 }
 
-export function TaskStateBadge({ state, showIcon = false }: { state: TaskState; showIcon?: boolean }) {
-  const { label, icon: Icon } = taskStates[state];
+export function TaskStateBadge({ state, showIcon = false, label }: { state: TaskState; showIcon?: boolean; label?: string }) {
+  const { label: defaultLabel, icon: Icon } = taskStates[state];
   return <Badge className={stateClass(state)} tone={state === 'running' ? 'info' : state === 'finished' ? 'success' : 'neutral'}>
     {showIcon && state !== 'running' && <span className="task-state-badge-icon" aria-hidden="true"><Icon size={14} /></span>}
-    {label}
+    {label ?? defaultLabel}
   </Badge>;
 }

@@ -457,12 +457,39 @@ export class ChannelStore {
     ) as { message_id: string; text: string | null }[];
     if (candidates.length > 200) return;
     const matching = candidates.filter(candidate => candidate.text && matchesDingTalkReply(text, candidate.text));
-    const messageId = matching.length === 1 ? matching[0]?.message_id : undefined;
+    const messageId = this.#uniqueHistoricalOwnReply(prior, sentAt)
+      ?? (matching.length === 1 ? matching[0]?.message_id : undefined);
     if (!messageId || this.#ownMessage({ channel: prior.channel, conversationId: prior.conversationId, messageId })) return;
     const { echoCheckUntil: _expires, ...retained } = prior;
     const confirmed: DeliveryReceipt = { ...retained, state: "sent", messageId, sentText: text };
     this.record(confirmed);
     return confirmed;
+  }
+
+  #uniqueHistoricalOwnReply(prior: DeliveryReceipt, sentAt: number): string | undefined {
+    // Backfill can be late and render a different body. Use the provider's own-message
+    // decision, reply target and original creation time, never the backfill arrival time.
+    const until = prior.echoCheckUntil;
+    if (!until || !prior.sentText?.trim() || !prior.originalReplyTo) return;
+    const start = sentAt - 999; // Provider timestamps can be truncated to seconds.
+    const rows = this.#db.prepare(`SELECT inbox.message_id, json_extract(inbox.body, '$.origin') origin
+      FROM channel_inbox AS inbox
+      WHERE channel=? AND conversation_id=? AND kind='message' AND NOT (${superseded("inbox")})
+        AND received_at>=? AND json_extract(body, '$.own')=1
+        AND json_extract(body, '$.replyTo')=?
+        AND coalesce(json_extract(body, '$.replyToConversationId'), conversation_id)=conversation_id
+        AND json_extract(body, '$.occurredAt') BETWEEN ? AND ?
+        AND trim(coalesce(json_extract(body, '$.text'), '')) <> ''
+      LIMIT 2`).all(prior.channel, prior.conversationId, sentAt, prior.originalReplyTo, start, until) as
+        {message_id: string; origin: string}[];
+    if (rows.length !== 1 || rows[0]!.origin !== "history") return;
+    const competing = this.#db.prepare(`SELECT 1 FROM channel_receipt WHERE id<>?
+      AND json_extract(body, '$.channel')=? AND json_extract(body, '$.conversationId')=?
+      AND json_extract(body, '$.originalReplyTo')=?
+      AND json_extract(body, '$.state') IN ('pending','unknown')
+      AND json_extract(body, '$.echoCheckUntil') BETWEEN ? AND ? LIMIT 1`)
+      .get(prior.id, prior.channel, prior.conversationId, prior.originalReplyTo, start, until + echoReceiptWindowMs);
+    return competing ? undefined : rows[0]!.message_id;
   }
 
   pendingProviderReceipts(after: string, limit: number): string[] {

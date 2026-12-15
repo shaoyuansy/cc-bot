@@ -454,3 +454,24 @@ test("verified DingTalk echoes confirm narrow line-rendering changes without tre
     assert.deepEqual(store.nextBatch(10).map(x => x.message.messageId),["manual"]);
   } finally {store.close();}
 });
+
+test("a late DingTalk history echo confirms one owned reply by quote and provider time without comparing its rendered text", () => {
+  const sentAt=Date.now()-120_000, until=sentAt+15_000;
+  for(const mode of ["unique","other-pending","other-own","out-of-window","human"]){
+    const store=new ChannelStore(":memory:");
+    try{
+      const prior={id:"unknown",channel:"dingtalk",conversationId:"room",state:"unknown" as const,
+        originalReplyTo:"origin",sentText:"Original markdown with invisible formatting.",echoCheckUntil:until};
+      assert.ok(store.reserve(prior));
+      const echo=(messageId:string,extra={})=>({...msg(messageId,"room"),channel:"dingtalk",origin:"history" as const,
+        own:true as const,replyTo:"origin",occurredAt:sentAt+400,text:"Differently rendered provider message.",...extra});
+      store.receive(echo("unrelated",{replyTo:"other"}),until+400);
+      store.receive(echo("candidate",mode==="human"?{own:undefined,fromChannelAccount:true}:
+        mode==="out-of-window"?{occurredAt:until+500}:{}),until+500);
+      if(mode==="other-own")store.receive(echo("also-bot",{occurredAt:sentAt+600}),until+600);
+      if(mode==="other-pending")store.reserve({...prior,id:"competing",echoCheckUntil:until+300});
+      assert.equal(store.confirmObservedReply(prior.id,prior.sentText,sentAt)?.messageId, mode==="unique"?"candidate":undefined,mode);
+      assert.equal(store.receipt(prior.id)?.state, mode==="unique"?"sent":"unknown",mode);
+    }finally{store.close();}
+  }
+});
