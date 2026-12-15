@@ -106,7 +106,11 @@ test("a service restart closes already-confirmed delivery and persists explicit 
   const service = await startService({
     dataDir, workspace: dataDir, adapters: [adapter],
     run: withReplyReview(async (options, turn ) => {
-      if (options.role === "router" && turn.objective.includes("due item")) notices.push(JSON.parse(turn.message).reason);
+      if (turn.objective.includes("due item")) {
+        assert.equal(options.role, "work");
+        assert.equal(options.resume, "work-rejected");
+        notices.push(JSON.parse(turn.message).reason);
+      }
       return { sessionId: "router", text: "", output: { action: "ignore" }, durationMs: 1 };
     })
   });
