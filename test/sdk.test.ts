@@ -33,7 +33,7 @@ test("official SDK executes the Work Bash call with no interactive approvals", {
   assert.match(JSON.stringify(f.requests[1].messages), /cc-bot-work-bash-ok/);
 });
 
-test("a completed SDK turn persists its result without joining a background Bash command", { timeout: 25000 }, async (t) => {
+test("a pending channel receipt preserves the original native operation owner", { timeout: 25000 }, async (t) => {
   let signalFile: string;
   let markerFile: string;
   const f = await fixture(t, (_, n) => n === 1
@@ -45,26 +45,37 @@ test("a completed SDK turn persists its result without joining a background Bash
     : { type: "text", text: "Background operation started; confirmation is pending." });
   signalFile = join(f.dataDir, "fixture-confirmed");
   markerFile = join(f.dataDir, "fixture-finished");
-  const { runRole } = await import("../src/role-runner.ts");
+  const { openRoleRunner, finishRoleRun } = await import("../src/role-runner.ts");
+  const { retainedOperationDeadline } = await import("../src/operation-lifetime.ts");
   const controller = new AbortController();
   t.after(() => controller.abort());
   let shellId: string | undefined;
   let shellFinished = false;
   let persisted: string | undefined;
-  const result = await runRole({ ...f, role: "work", abortController: controller }, {
+  const runner = openRoleRunner({ ...f, role: "work", abortController: controller });
+  const result = await finishRoleRun(() => runner.run({
     objective: "Start the operation and report its handoff", message: "Do not wait for the command to finish"
   }, event => {
     if (event.type !== "system") return;
     if (event.subtype === "task_started" && event.task_type === "local_bash" && event.is_backgrounded)
       shellId = event.task_id;
     if (event.subtype === "task_notification" && event.task_id === shellId) shellFinished = true;
-  }, undefined, result => {
+  }), () => runner.closeAfterTurn(), result => {
     assert.ok(shellId, "the real SDK did start a background shell");
     assert.equal(shellFinished, false, "report the model turn before shell completion");
     persisted = result.text;
   });
   assert.equal(result.text, "Background operation started; confirmation is pending.");
   assert.equal(persisted, result.text);
+  const expiresAt = new Date(Date.now() + 10000).toISOString();
+  const source = {channel:"fixture",conversationId:"private",messageId:"request"};
+  const task = {id:"attempt", phase:"running", candidateEventId:"candidate",
+    work:{eventId:"candidate",operation:{authorization:{expiresAt}}}} as import("../src/ledger/types.ts").Task;
+  const pending = {id:"candidate:assistance",taskId:"attempt",source,outcome:"unknown",
+    assistance:{...source,authorizationRequester:source,checkAt:expiresAt}} as import("../src/ledger/types.ts").Receipt;
+  assert.equal(retainedOperationDeadline(task,"candidate",{...pending,outcome:"failed"}),undefined);
+  assert.equal(retainedOperationDeadline({...task,candidateEventId:"replacement"},"candidate",pending),undefined);
+  runner.finishStandaloneBy(retainedOperationDeadline(task,"candidate",pending));
   await writeFile(signalFile, "approved");
   const { setTimeout: delay } = await import("node:timers/promises");
   const until = Date.now() + 2500;
@@ -396,7 +407,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     if (system.includes("You are Work")) {
       assert.doesNotMatch(current, /Relay the already recorded Work result/);
       const all = JSON.stringify(request.messages);
-      const intent = current.match(/call SendMessage to (cc-intake-[a-f0-9]+) with message (lead-intent:[a-f0-9-]+)/);
+      const intent = current.match(/call SendMessage to (cc-[a-f0-9]+) with message (lead-intent:[a-f0-9-]+)/);
       if (intent && !all.includes('toolu_work_intent_001')) {
         sentDuringExecution = true;
         return { type:"tool_use", id:"toolu_work_intent_001",name:"SendMessage",
@@ -469,6 +480,8 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
   const { eventPageSize, startConsole } = await import("../src/console/index.ts");
   let dashboard: Awaited<ReturnType<typeof startConsole>> | undefined;
   try {
+    await app.startRouter();
+    assert.equal(f.requests.length,0,"the resident SDK connects at startup without a model turn");
     channels.receive({
       channel: "fixture", conversationId: "fixture-room", messageId: "fixture-original",
       senderId: "operator", occurredAt: Date.now(), revision: "1", kind: "message",
@@ -515,7 +528,9 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     assert.ok(deliveryTrace.stages.some(event => event.kind === "review.input.received" && event.role === "review"));
     assert.ok(!deliveryTrace.stages.some(event => event.kind === "review.return.received" && event.role === "router"));
     assert.ok(deliveryTrace.stages.some(event => event.kind === "router.delivery.received" && event.role === "router"));
-    assert.ok(observed.every(event => event.traceId === deliveredStage.traceId));
+    assert.equal(observed.filter(event=>event.kind==="router.ready").length,1);
+    assert.ok(observed.filter(event=>event.kind!=="router.opening" && event.kind!=="router.ready")
+      .every(event => event.traceId === deliveredStage.traceId));
     const starts = observed.filter(event => event.kind === "model.response");
     assert.equal(starts.filter(event => event.role === "router").length, 1);
     assert.ok(starts.some(event => event.role === "work"));
@@ -750,6 +765,12 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
     const current = JSON.stringify(request.messages.at(-1));
     if (system.includes("You are Work")) {
       assert.doesNotMatch(current, /Relay the already recorded Work result/);
+      const intent=current.match(/call SendMessage to (cc-[a-f0-9]+) with message (lead-intent:[a-f0-9-]+)/);
+      if (current.includes("Address this review in the original task Lead") && intent && !all.includes("toolu_busy_router_intent")) {
+        enteredOriginalWork.resolve();
+        return {type:"tool_use",id:"toolu_busy_router_intent",name:"SendMessage",
+          input:{to:intent[1],message:intent[2],summary:"Lead delivery intent"},wait:releaseWork.promise};
+      }
       if (current.includes("Address this review in the original task Lead")) {
         assert.match(current, /review-handoff:[a-f0-9-]+/);
         assert.match(all, /Initial result preserved/);
@@ -762,6 +783,7 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
         enteredOriginalWork.resolve();
         return { type:"text",text:"Full verified result",wait:releaseWork.promise };
       }
+      if(all.includes("toolu_busy_router_intent")) return {type:"text",text:"Full verified result"};
       return { type:"text",text:"Initial result preserved" };
     }
     if (system.includes("You are a temporary reviewer")) {

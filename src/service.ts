@@ -70,6 +70,7 @@ export async function startService(options: ServiceOptions) {
       };
     }
   });
+  await app.startRouter().catch(() => {}); // Bring up the resident before channel polling; the service tick retries a disconnected session.
   const web = options.console && eventHistory && await startConsole({
     ...options.console, snapshot: () => app.snapshot(),
     legacy: hasLegacyAssets ? createWebAPI({ app, channels, ledger, knowledge, history: eventHistory, options, adapters, dataDir, workspace, workLog, modelSettings }) : undefined,
@@ -103,6 +104,7 @@ export async function startService(options: ServiceOptions) {
 
   const tick = (inboxOnly = false) => {
     if (stop.signal.aborted) return;
+    if (!inboxOnly) void app.startRouter().catch(() => {});
     if (!inboxOnly) {
       const now = Date.now();
       if (!contactScan && now >= nextContactScan) {
