@@ -2610,7 +2610,12 @@ export class CCApplication {
         if (!hasLaterWork() && !recorded.followUp) await this.#finishWork(recorded, traceId);
       } finally {
         const wait = this.ledger.task(task.id)?.followUp?.plan;
-        if (finishStandalone) finishStandalone(wait?.kind === "person" ? wait.checkAt : undefined);
+        if (finishStandalone) {
+          const latest = this.ledger.task(task.id);
+          const authorization = latest?.candidateEventId === workEventId && latest.phase === "running" &&
+            latest.interruption?.reason === "disconnected" ? latest.work?.operation?.authorization : undefined;
+          finishStandalone(wait?.kind === "person" ? wait.checkAt : authorization?.expiresAt);
+        }
       }
     }, !!basedOn);
   }
@@ -2710,7 +2715,7 @@ export class CCApplication {
         const memoryBasis = work.memoryEvidence
           ? ["Work-time injected principles and confirmed native memory reads: " + JSON.stringify(work.memoryEvidence)]
           : ["No Work-time memory trace is recorded for this result. Current memory is not proof of what was in effect."];
-        const review = await this.#role("review", interruptedCandidate ? {
+        const reviewTurn: Turn = interruptedCandidate ? {
           objective: "Continue the unfinished review of the same Work result already received in this session. Use the recorded request and findings; continue incomplete native Workflow checks from their original run.", message: "Resume the previously received native review handoff."
         } : {
           objective: "Independently review the current candidate against the latest user-authorized requirements and actual provider evidence. This is a new candidate; prior verdicts and role-supplied approaches cannot override those requirements.",
@@ -2734,8 +2739,14 @@ export class CCApplication {
             ] : []),
             "Work result to verify: " + work.result
           ]
-        }, { taskId: task.id, traceId, schema: reviewSchema, guidance: reviewGuide, resume, receivedSessionEventId,
-          handoff: interruptedCandidate ? undefined : { taskId: task.id, sessionId: work.sessionId, from: "work" } });
+        };
+        const reviewOptions = { taskId: task.id, traceId, schema: reviewSchema, guidance: reviewGuide, resume, receivedSessionEventId,
+          handoff: interruptedCandidate ? undefined : { taskId: task.id, sessionId: work.sessionId, from: "work" as const } };
+        const review = await this.#role("review", reviewTurn, reviewOptions).catch((error: unknown) => {
+          if (interruptedCandidate || !(error instanceof RoleRunError) || error.code !== "peer-not-received" ||
+              this.ledger.event(receivedSessionEventId) || !currentResult()) throw error;
+          return this.#role("review", reviewTurn, { ...reviewOptions, resume: undefined });
+        });
         const verdict = review.output as { accepted: boolean; reason: string; artifact?: WorkArtifact; finalApproved?: boolean; requesterReply?: string };
         // A rejection can only trigger rework, which reads the latest request. An approval
         // never applies to requirements that arrived after this review was started.
@@ -3187,7 +3198,11 @@ export class CCApplication {
       reads: [...confirmedMemoryReads]
     } : undefined;
     try {
-      const sessionName = input.sessionName ?? (input.relay ? "cc-publisher-" : "cc-") + id([dataDir, role, input.taskId ?? "main"]).slice(0, 12);
+      const stableName = input.sessionName ?? (input.relay ? "cc-publisher-" : "cc-") + id([dataDir, role, input.taskId ?? "main"]).slice(0, 12);
+      // Bind native delivery to this live receiver, not another incarnation of the
+      // same logical role (for example an outgoing-text reviewer closing down).
+      const sessionName = input.handoff && role !== "router" && !this.#options.run
+        ? stableName + randomUUID().slice(0, 8) : stableName;
       let relayToolUseId: string | undefined;
       let relayRejected = false;
       const relayHooks: RoleRunOptions["hooks"] = input.relay || input.supplementRelay || input.controlPeer || role === "router" ? { ...resources?.hooks, PreToolUse: [...(resources?.hooks?.PreToolUse ?? []), { matcher: "^SendMessage$", hooks: [async event => {
