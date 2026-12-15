@@ -2549,6 +2549,9 @@ test("an unfinished operation can send its approved blocker without claiming fin
     if(o.readOnlyProgress) {
       if (++decisions === 1) return result("lead","",{action:"reply",text:report});
       assert.ok(turn.currentFacts?.some(fact=>fact.includes("already reached")));
+      const schema = (o.outputFormat as {schema?: {required?: string[]; properties?: Record<string,unknown>}})?.schema;
+      assert.ok(schema?.required?.includes("instruction"));
+      assert.equal(schema?.properties?.text,undefined);
       return result("lead","",{action:"close",instruction:"Account identity was not observable."});
     }
     executions++;
