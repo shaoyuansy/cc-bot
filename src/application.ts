@@ -1533,11 +1533,16 @@ export class CCApplication {
     const bot = message.channel === "dingtalk" ? env.CC_DINGTALK_SELF_ID : message.channel === "feishu" ? env.CC_FEISHU_BOT_ID : undefined;
     const quote = quoteOf(entry);
     const quoted = quote && this.channels.store.message(quote.channel, quote.conversationId, quote.messageId, true);
+    const reply=this.channels.store.receipt(operationOf(entry)+":reply");
+    const resumed=entry.admittedAt!==undefined && entry.handedOffAt!==undefined && entry.handedOffAt < entry.admittedAt;
     return "Reply clues for this source: " + JSON.stringify({
+      replyForExactSource: reply?.state ?? "no outbound reply recorded",
+      ...(resumed && {resumedInboxSource:true}),
       mentionedConfiguredAccount: !!bot && !!message.mentions?.includes(bot),
       quotesConfirmedBotMessage: quoted?.message.own === true,
       enteredOnExistingTask: !!message.operatorTaskInput
-    }) + ". These are clues, not a reply rule; read the message to decide whether the request is for you.";
+    }) + ". These are clues, not a reply rule; read the message to decide whether the request is for you." +
+      (resumed && !reply ? " This particular message is back in the inbox without an outbound reply. Previous internal turns, draft text and task closure are not answers. If it asks for a result, get and send that result now; if the record does not establish it, send a native verification inquiry to the original Lead. Do not ignore it as already answered." : "");
   }
 
   liveExecution(role: "router" | "work", taskId?: string): LiveExecutionState | undefined {
