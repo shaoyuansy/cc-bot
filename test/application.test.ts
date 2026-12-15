@@ -2572,6 +2572,31 @@ test("an unfinished operation can send its approved blocker without claiming fin
   assert.equal(executions,1);
 });
 
+
+test("recovery settles a repeated blocker without rerunning the unchanged operation", async t=>{
+  let runs=0,decisions=0;
+  const f=await fixture(t,async(o,turn)=>{
+    if(o.role==="router")return result("router","",{action:"work",title:"Check result",operationGoal:"verified"});
+    if(o.role==="review")return result("review","",{accepted:true,finalApproved:false,reason:"No new evidence."});
+    if(!o.readOnlyProgress){runs++;return result("lead","No new evidence.");}
+    switch(++decisions){
+      case 1: case 3:return result("lead","",{action:"reply",text:"No new evidence."});
+      case 2:return result("lead","",{action:"work",instruction:"Check the existing device state without repeating the operation."});
+      default:{
+        const schema=(o.outputFormat as {schema?:{properties?:{action?:{enum?:string[]}}}})?.schema;
+        assert.ok(!schema?.properties?.action?.enum?.includes("work"));
+        return result("lead","",{action:"close",instruction:"Reported the unchanged blocker; no other check can run now."});
+      }
+    }
+  },undefined,undefined,undefined,async(_,turn)=>result("reply-review","",{accepted:true,text:turn.message,reason:"Truthful."}));
+  f.channels.receive(message("recovery-loop","Check the operation."));
+  await f.app.poll(); await f.app.waitForWork();
+  await f.app.patrol(new Date(Date.now()+60_000).toISOString()); await f.app.waitForWork();
+  await f.app.patrol(new Date(Date.now()+120_000).toISOString()); await f.app.waitForWork();
+  assert.equal(runs,2);
+  assert.equal(f.ledger.tasks()[0]?.phase,"closed");
+});
+
 test("a verified client workflow is learned even if Lead omitted the marker and the task result is rejected",async t=>{
   const {openKnowledge}=await import("../src/knowledge/index.ts");
   const dir=await mkdtemp(join(tmpdir(),"cc-verify-learn-"));

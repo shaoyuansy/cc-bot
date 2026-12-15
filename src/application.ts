@@ -49,7 +49,7 @@ type Assistance = {
 
 export type Decision = {
   progressText?: string;
-  action: "reply" | "task_progress" | "task_message" | "work" | "control" | "close" | "follow_up" | "assist" | "correct" | "ignore" | "review";
+  action: "reply" | "task_progress" | "task_verify" | "task_message" | "work" | "control" | "close" | "follow_up" | "assist" | "correct" | "ignore" | "review";
   text?: string;
   taskId?: string;
   closeTaskIds?: string[];
@@ -90,7 +90,7 @@ const decisionSchema = {
   type: "object",
   required: ["action"],
   properties: {
-    action: { enum: ["reply", "task_progress", "task_message", "work", "control", "close", "follow_up", "assist", "correct", "ignore"] },
+    action: { enum: ["reply", "task_progress", "task_verify", "task_message", "work", "control", "close", "follow_up", "assist", "correct", "ignore"] },
     text: { type: "string" }, taskId: { type: "string" },
     title: { type: "string", description: "New tasks only. A concise description of the actual goal from current and referenced messages. Do not use generic wording such as 这是你的工作 or merely copy an instruction." },
     operationGoal: {enum:["started","verified"], description:"For a Work assignment that explicitly asks you to cause an external effect (not research or status): use started only if the requested end point is initiation; otherwise require verified completion. Omit for a how-to question."},
@@ -269,6 +269,7 @@ const focusedReplyGuide = "Answer the current question, not the whole thread. Fo
 const diagnosticReplyGuide = focusedReplyGuide + " In investigations, give the confirmed finding, the exact missing evidence and what it would establish. Distinguish not checked, no match and unavailable. Report an access restriction only if observed for that check.";
 const conversationalReply = "Write like a teammate, in first person (I or 我). Use a name only when useful. Give the result and next step in everyday language.";
 const requesterReplyGuide = conversationalReply + " " + diagnosticReplyGuide + " Keep internal handoffs, local paths, IDs and traces in the task record; a requested shareable link is not an internal locator. For a contact update, read back the saved profile and report who confirmed what changed.";
+const liveVerificationGuide = "Perform the concrete evidence check needed to answer the current requester. Read the recorded relevant result first and use the actual authorized read-only client or source for current state. Do not start or renew authorization, repeat the original operation, or change any state. Do not stop at noting that no result was recorded: attempt the available read-only check. Reply with what the actual check showed; if it failed or is unavailable, name the exact check and observed blocker. Distinguish historical success, a current positive check, and a current negative or failed check.";
 const progressReplyGuide = "Report the current outcome and the exact missing input, output or record. Explain what it would establish. Use the observed error and verified access limits, not prior closeout wording. Separate the immediate failure from its upstream cause or current state.";
 
 function requesterReadyText(text: string): string {
@@ -302,7 +303,7 @@ const replyJudgment = "Read the current message, cited context and prior outcome
 const dispatchGuide = [
   replyJudgment, focusedReplyGuide, userAuthorizationGuide,
   "Use authorized history when an older missing part of the conversation matters. Resolve references across recent messages or attachments. Ask one focused question only when the target remains unclear.",
-  "Assign one whole matter to its original Lead. For an explicit request to execute now, select work with taskId and a concrete outcome. Use task_message when the Lead needs to decide whether to perform a fresh check of a live state or interpret an ambiguous update; use task_progress only to summarize recorded progress. A request to verify the current state is not a request to repeat the original operation. When new context resolves an earlier blocker, continue the original task. A changed goal can include updatedTitle for the same task; an update without a changed goal keeps its title.",
+  "Assign one whole matter to its original Lead. For an explicit request to execute now, select work with taskId and a concrete outcome. Use task_verify when a matched task needs actual evidence to answer whether something succeeded or is true now, including a pointed follow-up asking why you have not checked it. Do not answer directly from missing evidence or merely acknowledge a requester-supplied claim; the original Lead should verify before replying. A query-only check may use task_verify even if the previous task is closed; it does not reopen or repeat the original action. Use task_progress for a summary of recorded progress and task_message for ambiguous updates. Do not send a direct Router reply as a substitute for the Lead checking the facts of an identified task. This distinction depends on the question and facts, not keywords. When new context resolves an earlier blocker, continue the original task. A changed goal can include updatedTitle for the same task; an update without a changed goal keeps its title.",
   "Use Control for missing recorded facts, task discovery, channel history or authorized task administration, not for a decision you can make. Use controlChecks in parallel for independent evidence. Set channelHistory to the requested window and the conversation; use Beijing time unless specified. For an explicit retry after denied access, use control with runtimeAccess true to check current access.",
   "When asked to stop existing work, close the matching tasks without claiming delivery. For correction or recall use the recorded channel receipt. Set resultDelivery only for a direct request to change form; match a task across channels, but use the current authorized audience for replies.",
   "For new tasks give a short, natural acceptance and a rough completion estimate when supported by the scope. For known progress and updates, answer the actual question instead of issuing a new acceptance. Name a person only when useful.",
@@ -386,6 +387,8 @@ type PeerHandoff = { taskId?: string; sessionId: string; from?: "control" | "wor
 type InTurnReview = { receiver:string; lead:string; request:string; response:string; candidate?:string; received?:string; returned?:boolean; peerVerdict?:string; replyOnly?:boolean };
 type PassiveThreadPeer = { reference:string; ready:()=>void; onReceived:(body:string)=>void };
 type NativeThreadSend = { to: string; reference: string; sessionId: string; beginSend?: () => boolean };
+type InTurnReview = { receiver:string; lead:string; request:string; response:string; candidate?:string; received?:string; returned?:boolean; peerVerdict?:string; replyOnly?:boolean };
+type PassiveThreadPeer = { reference:string; ready:()=>void; onReceived:(body:string)=>void };
 type PeerRelay = { to: string; message: string; summary: string };
 type LeadDispatchIntent = {
   reference: string; receiver: string; workEventId: string; taskId: string;
@@ -587,7 +590,7 @@ export class CCApplication {
     const source = sourceOf(entry), reference = requestReference(entry);
     if (intent.leadMessage && intent.taskId) return this.#finishLeadMessage(intent.taskId, entry, prior);
     if (intent.leadAssistance && intent.taskId) return this.#finishLeadAssistance(intent.taskId, entry, intent.leadAssistance, prior);
-    if (intent.leadProgress) {
+    if (intent.leadProgress || intent.leadVerify) {
       const taskId = intent.taskId!;
       const selected = this.ledger.task(taskId);
       if (selected && !selected.sources.some(item => inConversation(item, source)))
@@ -602,7 +605,7 @@ export class CCApplication {
             return acknowledge();
           }
           if (!this.#options.run) {
-            const text = await this.#reviewLeadProgressInTurn(task, entry, source, traceId, reference);
+            const text = await this.#reviewLeadProgressInTurn(task, entry, source, traceId, reference, intent.leadVerify);
             if (!original()) return acknowledge();
             await this.#reply(source, text, operation + ":reply", task, false, undefined, traceId,
               undefined, undefined, false, true, undefined, false, task, true);
@@ -611,12 +614,12 @@ export class CCApplication {
           const answer = async (revision?: string) => {
             const response = await this.#role("work", {
               task: task.id,
-              objective: "As the task Lead, answer the current progress question from recorded facts. This is not execution or final delivery. Distinguish a previously observed outcome, the latest attempt and whether a fresh check actually ran. " + progressReplyGuide,
+              objective: (intent.leadVerify ? liveVerificationGuide : "As the task Lead, answer the current progress question from recorded facts. This is not execution or final delivery. Distinguish a previously observed outcome, the latest attempt and whether a fresh check actually ran.") + " " + progressReplyGuide,
               message: entry.message.text,
               currentFacts: [...this.#progressFacts(task, source), ...(revision ? [revision] : [])],
               history: this.#sourceHistory(entry),
               citations: [reference]
-            }, { resume: task.sessions.work, taskId: task.id, traceId, workSource: source, readOnlyProgress: true });
+            }, { resume: task.sessions.work, taskId: task.id, traceId, workSource: source, readOnlyProgress: true, liveVerification:intent.leadVerify });
             const text = requesterReadyText(workCompletion(response.text, false).result);
             if (!text) throw new Error("The task Lead returned no progress answer.");
             if (!original()) return;
@@ -704,7 +707,7 @@ export class CCApplication {
     const turn: Turn = {
       objective: operationResult
         ? "Communicate the recorded Control operation result to the original requester when appropriate. Do not repeat the operation."
-        : "Use the completed Control lookup and the verified ledger facts to handle this original request, not any newer message. If it is a progress question for an identified task, return task_progress with its ID so the task Lead answers. If the requester asked you to contact a named person, choose assist with the observed recipient reference or exact recipient name; don't tell the requester to ask instead. Otherwise answer the direct question, even if the lookup adds no fact. If the user also requested an action conditional on the lookup and the condition is verified, take that action; a question alone does not start Work.",
+        : "Use the completed Control lookup and the verified ledger facts to handle this original request, not any newer message. If it is a progress question for an identified task, return task_progress with its ID. If answering requires checking fresh facts, return task_verify for the original Lead to check before replying. If the requester asked you to contact a named person, choose assist with the observed recipient reference or exact recipient name; don't tell the requester to ask instead. Otherwise answer the direct question, even if the lookup adds no fact. If the user also requested an action conditional on the lookup and the condition is verified, take that action; a hypothetical question alone does not start Work; an actual status check uses task_verify, not the original action.",
       message: text, history: [...history, ...this.#nearbyExchange(entry)], evidence: [
         this.#replyFacts(entry),
         reference, ...(intent.channelHistory && !intent.operation ? [] : lookupCoverage(facts.length)), ...facts.map(x => x.evidence), ...archive(),
@@ -730,9 +733,9 @@ export class CCApplication {
       }
       return acknowledge();
     }
-    if (decision.action === "task_progress") {
+    if (decision.action === "task_progress" || decision.action === "task_verify") {
       const selected = candidates.find(task => task.id === decision.taskId);
-      if (selected) return this.#finishControl(entry, { ...intent, taskId: selected.id, leadProgress: true }, undefined);
+      if (selected) return this.#finishControl(entry, { ...intent, taskId: selected.id, leadProgress: decision.action === "task_progress", leadVerify:decision.action === "task_verify" }, undefined);
     }
     if ((decision.action === "reply" && !decision.text?.trim()) || !await this.#applyDecision(entry, candidates, decision))
       throw new Error("No reply or task action was applied");
@@ -980,7 +983,8 @@ export class CCApplication {
       const pending = task;
       await this.#trackWork(pending.id, async () => {
         if (this.#available() && this.ledger.currentDueTask(notice)) {
-          await this.#finishWork(pending, notice.id);
+          try { await this.#finishWork(pending, notice.id); }
+          catch (error) { if (!replyReviewRejected(error) || !this.#stopUnchangedPatrol(notice, pending)) throw error; }
           this.#stopUnchangedPatrol(notice, pending);
         }
       });
@@ -1628,12 +1632,12 @@ export class CCApplication {
     }
     const target = !assistanceTask && planned?.taskId && started?.has(planned.taskId) ? this.ledger.task(planned.taskId) : undefined;
     if (target && !candidates.some(task => task.id === target.id)) candidates.unshift(target);
-    if (decision.action === "task_progress") {
+    if (decision.action === "task_progress" || decision.action === "task_verify") {
       const selected = candidates.find(task => task.id === decision.taskId);
       if (selected) {
-        this.channels.store.deferControl(entry.sequence, { taskId: selected.id, leadProgress: true,
+        this.channels.store.deferControl(entry.sequence, { taskId: selected.id, leadProgress: decision.action === "task_progress", leadVerify:decision.action === "task_verify",
           candidates: [], instruction: entry.message.text });
-        this.#event("lead.progress.handoff", "Progress question assigned to the original task Lead", "work", selected.id, undefined, { traceId });
+        this.#event(decision.action === "task_verify" ? "lead.verify.handoff" : "lead.progress.handoff", "Inquiry assigned to the original task Lead", "work", selected.id, undefined, { traceId });
         return false;
       }
       decision = { action: "reply", text: "你是问哪项任务的进度？可以引用原消息。" };
@@ -2034,22 +2038,22 @@ export class CCApplication {
     }
   }
 
-  async #reviewLeadProgressInTurn(task: Task, entry: InboxEntry, source: SourceRef, traceId: string, reference: string): Promise<string> {
+  async #reviewLeadProgressInTurn(task: Task, entry: InboxEntry, source: SourceRef, traceId: string, reference: string, liveVerification=false): Promise<string> {
     const result=await this.#leadWithOutwardReview(task,source,traceId,{
-      task:task.id,objective:"Answer this progress inquiry from recorded facts, not by executing the original operation. Distinguish historical outcomes from present state. " + progressReplyGuide,
+      task:task.id,objective:(liveVerification ? liveVerificationGuide : "Answer this progress inquiry from recorded facts, not by executing the original operation. Distinguish historical outcomes from present state.") + " " + progressReplyGuide,
       message:entry.message.text,history:this.#sourceHistory(entry),currentFacts:this.#progressFacts(task,source),citations:[reference]
-    },{purpose:"progress",extract:lead=>({text:workCompletion(lead.text,false).result,route:"current"})});
+    },{purpose:liveVerification?"verification":"progress",extract:lead=>({text:workCompletion(lead.text,false).result,route:"current"})});
     return result.approvedText!;
   }
 
   async #leadWithOutwardReview(task:Task, source:SourceRef, traceId:string, turn:Turn,
-      config:{purpose:"progress"|"task-reply"; schema?:Record<string,unknown>; guidance?:string;
+      config:{purpose:"progress"|"task-reply"|"verification"; schema?:Record<string,unknown>; guidance?:string;
         extract:(lead:RoleResult)=>{text:string;route:string}|undefined}) {
     const ref=randomUUID(), suffix=ref.replaceAll("-","");
     const team:InTurnReview={receiver:"cc-reply-review-"+suffix,lead:"cc-progress-lead-"+suffix,
       request:"reply-draft:"+ref,response:"reply-verdict:"+ref,replyOnly:true};
     const ready=Promise.withResolvers<void>(), abort=new AbortController();
-    const contract=requesterReplyGuide + " " + (config.purpose==="progress" ? progressReplyGuide +
+    const contract=requesterReplyGuide + " " + (config.purpose==="verification" ? "The requester asked for a factual check. Ask which read-only source was checked and what it actually returned; an answer based only on the absence of a record is not a performed check. Separate historical from current evidence." : config.purpose==="progress" ? progressReplyGuide +
       " This is a progress answer, not final delivery. Distinguish the historic operation outcome from current state." : " Review this task reply at the chosen audience, not the business operation itself.") +
       " Never claim a new check, a user confirmation or a successful operation unless the record shows it. Report the precise remaining check without turning factual uncertainty into a stock disclaimer.";
     const review=this.#role("review", {objective:"Await the Lead's draft.",message:"No draft received yet."}, {
@@ -2064,7 +2068,7 @@ export class CCApplication {
     try {
       await ready.promise;
       const lead=await this.#role("work",turn,{taskId:task.id,traceId,resume:task.sessions.work,sessionName:team.lead,workSource:source,
-        readOnlyProgress:true,nativeReplyPeer:true,inTurnReview:team,schema:config.schema,
+        readOnlyProgress:true,liveVerification:config.purpose==="verification",nativeReplyPeer:true,inTurnReview:team,schema:config.schema,
         guidance:[config.guidance,contract,"If you choose to reply, send the draft from this turn using native SendMessage to " + team.receiver +
           ". Put " + team.request + " on the first line, then JSON with candidate (the exact requester-facing draft) and route (current, current-private, or original; use current for progress). Wait for " +
           team.response + " in this same turn. If approved, return the exact approved text and same route; if rejected, do not present the unapproved draft as ready."].filter(Boolean).join(" ")});
@@ -2311,7 +2315,7 @@ export class CCApplication {
         const text=decision.replyRoute === "current-private" && !privateRoute
           ? "这条适合私聊回复。我这里没找到已确认能发送给你的私聊，你可以从私聊发过来。" : requesterReadyText(decision.text);
         await this.#reply(target,text,operation+":reply",inConversation(source,target)?undefined:task,false,undefined,traceId,
-          undefined,undefined,false,replyReviewed && !(decision.replyRoute==="current-private" && !privateRoute),undefined,!!privateRoute&&!inConversation(source,target),task);
+          undefined,undefined,false,replyReviewed && (decision.replyRoute==="current-private" ? !!privateRoute : decision.replyRoute!=="original" || target===original),undefined,!!privateRoute&&!inConversation(source,target),task);
       }
     }
     this.channels.acknowledge([sequence]);
@@ -3201,7 +3205,8 @@ export class CCApplication {
           if (currentResult(true)) this.ledger.record(task.id,{kind:"follow-up",plan:this.ledger.resolveFollowUp(task.id,selected.followUp)});
           return;
         }
-        this.ledger.record(task.id,{kind:"interrupted",reason:"review-decision-missing",detail:"Multiple reviews returned the same unresolved requirement. The prior results are preserved; a concrete Lead decision is needed before another round."});
+        // Rechecking the same candidate cannot create a fresh due notification.
+        this.ledger.record(task.id,{id:work.eventId + ":review-decision-missing",kind:"interrupted",reason:"review-decision-missing",detail:"Multiple reviews returned the same unresolved requirement. The prior results are preserved; a concrete Lead decision is needed before another round."});
         return;
       }
       this.#startWork(judged, "Address this review in the original task Lead. Apply the latest requirements. Fix only the missing condition that still applies and verify it. Keep previously verified work. For missing query evidence, recover the prior tool response or reviewed artifact and hand it over privately. If unavailable, report the supported findings and the gap; do not run the same query without a new reason or ask the requester for access already used. Review finding: " + verdict.reason, handoff, undefined, traceId,
@@ -3314,6 +3319,16 @@ export class CCApplication {
     const roundOutcomeSent = this.channels.store.receipt(roundOutcomeId)?.state === "sent";
     const needsNextDecision = verdict.finalApproved === false && sameDisposition && saved.decision.action === "reply" && roundOutcomeSent;
     const recordedDecision = sameDisposition && !needsNextDecision ? saved.decision : undefined;
+    // A recovery check is not a fresh request. If two accepted interim rounds
+    // under the same requirements have no non-communication tool result, let
+    // the Lead settle the blocker, not restart the same unchanged operation.
+    const observedWork = (candidate: {toolReceipts?: NonNullable<Task["work"]>["toolReceipts"]}) =>
+      candidate.toolReceipts?.some(receipt=>receipt.outcome==="tool-returned" && receipt.tool!=="SendMessage" && receipt.tool!=="StructuredOutput");
+    const history = needsNextDecision && !observedWork(work) ? this.ledger.events(task.id) : [];
+    const reportedRounds = new Set(history.flatMap(event=>event.kind==="review" && event.accepted &&
+      event.finalApproved===false && event.requirements===requirements && event.workEventId!==work.eventId ? [event.workEventId] : []));
+    const settlementOnly = history.some(event=>event.kind==="work-complete" && reportedRounds.has(event.id) && !observedWork(event));
+
     const askDisposition = async (input: Turn, peer?: PeerHandoff): Promise<Decision | undefined> => {
       if (!currentResult()) return;
       // An already persisted old-format review can still recover through its original protocol.
@@ -3322,12 +3337,12 @@ export class CCApplication {
       const output = await this.#role("work", {
         ...input, task: task.id,
         objective: needsNextDecision
-          ? "The status reply was already sent. Choose the task's next lifecycle decision, not another draft: close if there is no concrete unsatisfied step you can take now or wake up for; choose work for a specific remaining action; follow_up for a concrete future dependency; or assist when a named person can deliver what is missing. The required instruction is for your next execution turn, not for the requester: name the exact remaining action, its inputs and observable outcome. If the requester is asking about current state, check it without rerunning the original state-changing operation unless separately requested. When closing on the blocker already reported, put the reason in instruction. Do not generate outward prose in this decision."
+          ? (settlementOnly ? "The unchanged blocker has already been reported. The last recovery attempt produced no new observation. Do not restart on this same notice. The current review conclusion is: " + verdict.reason + ". If a real future condition can change, identify it and its check time; otherwise close and give the internal reason in instruction. " : "") + "The status reply was already sent. Choose the task's next lifecycle decision, not another draft: close if there is no concrete unsatisfied step you can take now or wake up for; choose work for a specific remaining action; follow_up for a concrete future dependency; or assist when a named person can deliver what is missing. The required instruction is for your next execution turn, not for the requester: name the exact remaining action, its inputs and observable outcome. If the requester is asking about current state, check it without rerunning the original state-changing operation unless separately requested. When closing on the blocker already reported, put the reason in instruction. Do not generate outward prose in this decision."
           : "As the original task Lead, act on the independent Review's interim verdict. Do not deliver this as final or redo the review. Fix internal evidence transfer yourself; never ask the requester to provide logs or grant access merely because Review could not see evidence from a query the Lead already ran. Ask only for a specific missing external input that is actually needed and cannot be obtained through existing authorized access. Continue the task, request named assistance, wait for a real dependency, or record a truthful blocked closure. If the requester asked to stop and report the gap, choose close and put the exact requester-facing text in text. Use reply for factual interim findings that do not close the task. Base the wording on this round, not an earlier attempt. Use follow_up with optional text for requested interim status. " + diagnosisGuide + " " + input.objective
       }, { ...scope, resume: work.sessionId, handoff: peer, readOnlyProgress: true, schema: needsNextDecision ? {
         ...reviewDispositionSchema,
         required: ["action", "instruction"],
-        properties: { action: { enum: ["work", "follow_up", "assist", "close"] },
+        properties: { action: { enum: settlementOnly ? ["follow_up", "assist", "close"] : ["work", "follow_up", "assist", "close"] },
           instruction: { type: "string", minLength: 1 },
           followUp: decisionSchema.properties.followUp, assistance: decisionSchema.properties.assistance }
       } : reviewDispositionSchema });
@@ -3377,7 +3392,7 @@ export class CCApplication {
     });
     const latest = currentResult();
     if (!latest?.review?.accepted || (latest.review.eventId ?? work.eventId + ":legacy-review:" + latest.review.at) !== reviewId) return;
-    if (!delivery || !actionable(delivery) || (needsNextDecision && delivery.action === "reply")) {
+    if (!delivery || !actionable(delivery) || (needsNextDecision && delivery.action === "reply") || (settlementOnly && delivery.action === "work")) {
       if (!this.#available() || this.#deferredReviews.get(task.id) === work.eventId) return;
       const detail = "No next action was recorded for the reviewed result.";
       this.ledger.record(task.id, { id: work.eventId + ":review-decision-missing", kind: "interrupted", reason: "review-decision-missing", detail });
@@ -3661,7 +3676,7 @@ export class CCApplication {
 
   #failureDiagnostics = new Map<Role, ReturnType<typeof createSdkFailureDiagnostics>>();
 
-  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; replyReview?: boolean; exactReplyDraft?: string; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam; threadSend?: NativeThreadSend; inTurnReview?: InTurnReview; passivePeer?: PassiveThreadPeer; nativeReplyPeer?: boolean } = {}): Promise<RoleResult> {
+  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; replyReview?: boolean; exactReplyDraft?: string; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam; threadSend?: NativeThreadSend; inTurnReview?: InTurnReview; passivePeer?: PassiveThreadPeer; nativeReplyPeer?: boolean; liveVerification?: boolean } = {}): Promise<RoleResult> {
     const preparingAt = role === "router" && input.traceId && this.#options.resources ? performance.now() : undefined;
     const resources = await this.#options.resources?.(role);
     if (role === "router" && !input.relay && resources?.operatorPrinciples !== undefined)
@@ -3776,7 +3791,7 @@ export class CCApplication {
       const options: RoleRunOptions = {
         role, workspace, dataDir, model, env, effort, abortController,
         resume: isolatedReadback ? undefined : input.resume, forkSession: !isolatedReadback && input.forkSession, sessionName,
-        relayOnly: !!input.relay || !!input.threadSend, threadSend: !!input.threadSend, readOnlyProgress: input.readOnlyProgress, replyReview: input.replyReview, nativeReplyPeer:input.nativeReplyPeer, reviewScope: input.reviewScope, resources: input.relay ? undefined : resources?.sdk,
+        relayOnly: !!input.relay || !!input.threadSend, threadSend: !!input.threadSend, readOnlyProgress: input.readOnlyProgress, replyReview: input.replyReview, nativeReplyPeer:input.nativeReplyPeer, liveVerification:input.liveVerification, reviewScope: input.reviewScope, resources: input.relay ? undefined : resources?.sdk,
         guidance: input.relay || input.threadSend ? undefined : formatRoleGuidance({ role,
           guidance: [input.guidance, nativeRoleContext && "Task context and role assignment (not a peer message):\n" + nativeRoleContext + "\nUse the incoming native peer message for the teammate’s actual request, findings or verdict."].filter(Boolean).join("\n"), indexes: resources?.indexes, principles: resources?.principles }),
         outputFormat: input.schema ? { type: "json_schema", schema: input.schema } : undefined,
