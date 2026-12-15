@@ -2364,10 +2364,18 @@ export class CCApplication {
           .map(entry => [entry.sequence, entry])).values()];
         const previous = current.work;
         const artifact = previous?.artifact && await this.#artifact(task.id, previous.artifact);
+        const historicalAttempt = current.operationGoal ? [...this.ledger.events(current.id)].reverse().find(
+          event => event.kind === "work-complete" && !!event.operation?.authorization) : undefined;
+        const previousChallenge = historicalAttempt?.kind === "work-complete" ? historicalAttempt.operation?.authorization : undefined;
+        const priorAttempt = previousChallenge ? Date.parse(previousChallenge.expiresAt) > Date.now() ? "active" : "expired" : "none";
+        const continuation = inputs.some(entry => this.#routeContext(entry).assistanceTask?.id === current.id) && !!previous?.operation?.authorization;
+        const requestPhase = continuation ? "confirmation" : inputs.length ? "new-input" : "internal";
         const carriedRequirements = [
           ...(original && (inputs.length > 0 || priorUpdates.length > 0) && !activeSequences.has(original.sequence)
             ? ["Original task request: " + original.message.text] : []),
-          ...priorUpdates.map(entry => "Recorded requirement update: " + entry.message.text)
+          ...priorUpdates.map(entry => (priorAttempt === "expired" && entry.message.occurredAt < Date.parse(previousChallenge!.expiresAt)
+            ? "History from an ended attempt; not a current instruction to keep that attempt waiting: "
+            : "Recorded requirement update: ") + entry.message.text)
         ];
         const priorFacts = previous ? [
           "Prior Work report (compare with the underlying evidence; not a fresh verification): " + previous.result,
@@ -2379,20 +2387,22 @@ export class CCApplication {
         const message = inputs.length > 1
           ? JSON.stringify(inputs.map(({ message }, i) => ({ position: i + 1, text: message.text })))
           : inputs[0]?.message.text ?? [...priorUpdates].sort((a,b)=>b.sequence-a.sequence)[0]?.message.text ?? original?.message.text ?? task.title;
-        const continuation = inputs.some(entry => this.#routeContext(entry).assistanceTask?.id === current.id) && !!previous?.operation?.authorization;
         workResult = await this.#role("work", {
           objective: current.operationGoal
             ? "Required operation outcome: " + current.operationGoal + ". " + (continuation
               ? "Verify the previously started operation. Use the official client to check its current state. Do not start it again. " + operationReportGuide
               : "Carry out the requested operation through its supported native tools. If authorization requires a later human step, first initiate the approved request and record the client result; the host separately handles reviewed delivery and the account holder confirms personally. " + operationReportGuide)
             : instruction,
-          ...(current.operationGoal && { assignmentHint: instruction }),
+          ...(current.operationGoal && { assignmentHint: instruction,
+            operationAttempt: { prior:priorAttempt, request:requestPhase, expiresAt:previousChallenge?.expiresAt } }),
           message, task: task.id, attachments: workAttachments, citations: sources.map(requestReference),
           history: [...carriedRequirements, ...new Set(sources.flatMap(entry => this.#sourceHistory(entry))), ...priorFacts],
           currentFacts: [...assistanceFacts, ...(current.operationGoal ? [
             "Required final outcome: " + current.operationGoal,
             "Verified private handoff route: " + (this.#accountHolderRoute(current) ? "available" : "unavailable"),
-            "Prior effects: " + (previous?.operation?.stage === "started" || current.interruption?.reason === "unknown-effect" ? "check the existing effect before initiating anything again" : "no start recorded; old blocker text is not a tool attempt")
+            "Prior effects: " + (current.interruption?.reason === "unknown-effect" ? "inspect the existing effect before initiating anything again"
+              : priorAttempt === "expired" && requestPhase === "new-input" ? "the previous device attempt expired. Any one-at-a-time or wait-for-confirmation instruction for that attempt has ended. A fresh explicit request to start is not a repeat of the previous attempt; keep lasting scope and provider rules, and use the native client for the new action."
+              : priorAttempt === "active" || previous?.operation?.stage === "started" ? "check the existing effect before initiating anything again" : "no start recorded; old blocker text is not a tool attempt")
           ] : [])],
           evidence: [
             ...(current.interruption ? ["Recorded work interruption: " + JSON.stringify(current.interruption)] : []),
