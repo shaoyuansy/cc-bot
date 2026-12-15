@@ -959,7 +959,7 @@ function progressAcceptance(at: string | undefined) {
 }
 
 test("native Review invokes the read-only result ownership specialist", {timeout:60000}, async t=>{
-  const marker="what Work will do with it";
+  const marker="test only a material gap";
   let examined=false, returned=false;
   const f=await fixture(t,(body,n)=>{
     const system=JSON.stringify(body.system), messages=JSON.stringify(body.messages);
