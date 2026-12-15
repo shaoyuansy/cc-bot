@@ -115,3 +115,60 @@ test("Work history distinguishes two assignments carrying the same original mess
     assert.ok(!page?.items[i]?.text.includes("not for display"));
   });
 });
+
+test("Work and Router details use wall time between native events in the same turn", async t => {
+  const {formatTurn} = await import("../src/turn.ts");
+  const {executionTurns} = await import("../packages/web-console/src/execution-turns.ts");
+  const dataDir = await mkdtemp(join(tmpdir(),"cc-turn-timing-"));
+  t.after(() => rm(dataDir,{recursive:true,force:true}));
+  const sessionId = "23bbf8a1-3919-4563-b939-1e72f2fa678c";
+  const dir = join(dataDir,"claude","projects","fixture");
+  await mkdir(dir,{recursive:true});
+  const file = join(dir,sessionId+".jsonl");
+  for (const role of ["work","router"] as const) {
+    const row = (type:string, time:number, content:unknown, stop_reason?:string) => ({
+      type, sessionId, uuid:String(time), timestamp:new Date(time).toISOString(), message:{content,stop_reason}
+    });
+    const rows = [
+      row("user",0,formatTurn({role,objective:"Check",message:"Request"})),
+      row("assistant",120,[{type:"tool_use",id:"read",name:"Read",input:{}}]),
+      row("user",200,[{type:"tool_result",tool_use_id:"read",content:"Read result"}]),
+      ...(role === "work" ? [row("assistant",101000,[{type:"text",text:"Done"}],"end_turn")] : [
+        row("assistant",100000,[{type:"tool_use",id:"output",name:"StructuredOutput",input:{action:"ignore"}}]),
+        row("user",101000,[{type:"tool_result",tool_use_id:"output",content:"OK"}])
+      ])
+    ];
+    await writeFile(file,rows.map(r=>JSON.stringify(r)).join("\n")+"\n");
+    const page = await nativeSessionPage({role,dataDir,sessionId,active:false,query:new URLSearchParams()});
+    const items = page?.items.map(item=>({...item,createdAt:item.createdAt}));
+    const [turn] = executionTurns(items ?? []).filter(row=>row.kind==="turn");
+    assert.equal(turn?.durationMs,101000);
+    assert.equal(turn?.toolCount,role==="work"?1:2);
+    const incomplete = executionTurns((items ?? []).slice(1),true).find(row=>row.kind==="turn");
+    assert.equal(incomplete?.durationMs,undefined);
+  }
+});
+
+
+test("the saved Lead conclusion is shown once by native entry identity, with a legacy fallback", async t => {
+  const {showsTaskConclusion} = await import("../packages/web-console/src/task-conclusion.ts");
+  const dataDir = await mkdtemp(join(tmpdir(),"cc-conclusion-display-"));
+  t.after(() => rm(dataDir,{recursive:true,force:true}));
+  const sessionId = "23bbf8a1-3919-4563-b939-1e72f2fa678c";
+  const dir = join(dataDir,"claude","projects","fixture");
+  await mkdir(dir,{recursive:true});
+  const row = (uuid:string, text:string) => JSON.stringify({type:"assistant",uuid,sessionId,
+    timestamp:"2026-12-14T03:00:01Z",message:{stop_reason:"end_turn",content:[{type:"text",text}]}});
+  await writeFile(join(dir,sessionId+".jsonl"),[
+    row("old","Verified result"),
+    row("latest","Verified result\n<review-evidence>Private notes\nSecond line</review-evidence>\n<lead-verified>Internal check</lead-verified>")
+  ].join("\n")+"\n");
+  const page = await nativeSessionPage({role:"work",dataDir,sessionId,active:false,query:new URLSearchParams()});
+  const messages = page?.items ?? [];
+  assert.deepEqual(messages.map(m=>m.text),["Verified result","Verified result"]); // identical legitimate turns remain
+  assert.equal(showsTaskConclusion(messages,"Verified result","latest:0"),true);
+  assert.equal(showsTaskConclusion(messages,"Verified result"),true);
+  assert.equal(showsTaskConclusion(messages.slice(0,1),"Verified result","latest:0"),false);
+  assert.equal(showsTaskConclusion(messages,"A separate conclusion","latest:0"),false);
+  assert.equal(showsTaskConclusion([...messages,{id:"tool",role:"tool",text:"Verified result"}],"Verified result"),false);
+});

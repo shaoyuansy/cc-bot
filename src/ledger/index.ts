@@ -19,8 +19,7 @@ const untrackedPageSize = 80;
 const untrackedCandidateFilter = `
   json_extract(body, '$.followUp') IS NULL AND json_extract(body, '$.interruption') IS NULL
   AND (json_extract(body, '$.phase') IN ('queued','running') OR
-      (json_extract(body, '$.phase')='completed' AND json_extract(body, '$.work.eventId') IS NOT NULL
-       AND json_extract(body, '$.review') IS NULL))
+      (json_extract(body, '$.phase')='completed' AND json_extract(body, '$.work.eventId') IS NOT NULL))
 `;
 export const untrackedQueuedDetail = "Ledger audit: the queued task has no active dispatch, pending source, or schedule.";
 export const untrackedRunningDetail = "Ledger audit: the task was running without a live owner. Verify the prior operation's result; do not replay an unconfirmed operation.";
@@ -54,7 +53,8 @@ export class TaskLedger {
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 1000;
       CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS untracked_task_candidates ON tasks(id) WHERE ${untrackedCandidateFilter};
+      CREATE INDEX IF NOT EXISTS untracked_task_candidates_v2 ON tasks(id) WHERE ${untrackedCandidateFilter};
+      DROP INDEX IF EXISTS untracked_task_candidates;
       CREATE TABLE IF NOT EXISTS task_events (
         seq INTEGER PRIMARY KEY,
         id TEXT NOT NULL UNIQUE,
@@ -156,7 +156,7 @@ export class TaskLedger {
     const before = new Date(Date.parse(now) - untrackedGraceMs).toISOString();
     return this.#transaction(() => {
       const candidates = this.#db.prepare(`
-        SELECT t.id, t.body FROM tasks t INDEXED BY untracked_task_candidates
+        SELECT t.id, t.body FROM tasks t INDEXED BY untracked_task_candidates_v2
         WHERE t.id > ? AND json_extract(t.body, '$.updatedAt') <= ? AND (${untrackedCandidateFilter})
           AND NOT EXISTS (
             SELECT 1 FROM schedules s
@@ -180,7 +180,9 @@ export class TaskLedger {
           ? {reason:"disconnected" as const, detail:untrackedQueuedDetail}
           : task.phase === "running"
             ? {reason:"unknown-effect" as const, detail:untrackedRunningDetail}
-            : {reason:"unreviewed-result" as const, detail:"Ledger audit: a saved result has no independent Review verdict. Review that result without rerunning the original work."};
+            : task.review
+              ? {reason:"review-decision-missing" as const, detail:"Ledger audit: a reviewed result has no delivery, closure, or active follow-up. Resume this exact result."}
+              : {reason:"unreviewed-result" as const, detail:"Ledger audit: a saved result has no independent Review verdict. Review that result without rerunning the original work."};
         this.#record(task, {kind:"interrupted", ...next, at:now});
         detected++;
       }
@@ -711,6 +713,7 @@ export class TaskLedger {
       case "created":
         return;
       case "add-source":
+        if (event.requirement || event.resultDelivery) task.requirementEventId = event.id;
         if (!task.sources.some(source => sameSource(source, event.source))) {
           task.sources.push(event.source);
           task.source ??= event.source;
@@ -741,12 +744,14 @@ export class TaskLedger {
         if (isTerminal(task)) throw new Error("Resume the closed task before recording work");
         this.#sameSession(task, "work", event.sessionId);
         task.phase = "completed";
+        task.reviewDisposition = undefined;
         task.work = { eventId: event.id, sessionId: event.sessionId, result: event.result, instruction: event.instruction,
           ...(event.artifact && { artifact: event.artifact }), ...(event.leadVerification && { leadVerification: event.leadVerification }),
           ...(event.reviewEvidence && { reviewEvidence: event.reviewEvidence }),
           ...(event.memoryEvidence && { memoryEvidence: event.memoryEvidence }),
           ...(event.permissionDenials?.length && { permissionDenials: event.permissionDenials }),
-          ...(event.progressRequest && { progressRequest: event.progressRequest }), at };
+          ...(event.progressRequest && { progressRequest: event.progressRequest }),
+          ...(event.transcriptEntryId && { transcriptEntryId: event.transcriptEntryId }), at };
         task.review = undefined;
         task.interruption = undefined;
         return;
@@ -754,7 +759,8 @@ export class TaskLedger {
         if (task.phase !== "completed" || !task.work?.leadVerification || task.work.eventId !== event.workEventId)
           throw new Error("Lead verification has no matching work result");
         this.#sameSession(task, "work", event.sessionId);
-        task.review = { sessionId: event.sessionId, accepted: true, finalApproved: true,
+        task.reviewDisposition = undefined;
+        task.review = { eventId: event.id, requirements: event.requirements, requirementEventId: task.requirementEventId, sessionId: event.sessionId, accepted: true, finalApproved: true,
           verifiedBy: "lead", reason: task.work.leadVerification, artifact: task.work.artifact, at };
         if (task.interruption?.reason === "unreviewed-result") task.interruption = undefined;
         return;
@@ -764,12 +770,22 @@ export class TaskLedger {
           throw new Error("Review has no matching work result");
         }
         this.#sameSession(task, "review", event.sessionId);
-        task.review = { sessionId: event.sessionId, accepted: event.accepted, reason: event.reason,
+        task.reviewDisposition = undefined;
+        task.review = { eventId: event.id, requirements: event.requirements, requirementEventId: task.requirementEventId, sessionId: event.sessionId, accepted: event.accepted, reason: event.reason,
           ...(event.accepted && event.artifact && { artifact: event.artifact }),
           ...(event.accepted && event.finalApproved !== undefined && { finalApproved: event.finalApproved }),
           ...(event.accepted && event.finalApproved && event.requesterReply && { requesterReply: event.requesterReply }), at };
         if (task.interruption?.reason === "unreviewed-result") task.interruption = undefined;
         return;
+      case "review-disposition": {
+        const { workEventId, reviewId, requirements, decision } = event;
+        if (task.phase !== "completed" || task.work?.eventId !== workEventId || !task.review?.accepted ||
+            reviewId !== (task.review.eventId ?? workEventId + ":legacy-review:" + task.review.at) ||
+            task.review.requirementEventId !== task.requirementEventId || task.review.requirements && task.review.requirements !== requirements)
+          throw new Error("Disposition does not match the current reviewed result");
+        task.reviewDisposition = { workEventId, reviewId, requirements, decision };
+        return;
+      }
       case "interrupted":
         if (isTerminal(task)) throw new Error("Cannot interrupt a closed task");
         if (event.sessionId) this.#sameSession(task, "work", event.sessionId);
@@ -783,6 +799,7 @@ export class TaskLedger {
         task.delivery = undefined;
         task.closure = undefined;
         task.review = undefined;
+        task.reviewDisposition = undefined;
         return;
       case "delivered": {
         const receipt = this.#sentReceipt(task, event.receiptId, "reply");
@@ -828,7 +845,7 @@ export class TaskLedger {
           this.#requireTask(plan.taskId);
         }
         if (!isDeepStrictEqual(plan, task.followUp?.plan)) task.followUp = { eventId: event.id, plan };
-        if (task.interruption?.reason === "review-decision-missing" || task.interruption?.reason === "unreviewed-result")
+        if (task.interruption?.reason === "review-decision-missing" || task.interruption?.reason === "unreviewed-result" || task.interruption?.reason === "review-requirements-changed")
           task.interruption = undefined;
         return;
       }

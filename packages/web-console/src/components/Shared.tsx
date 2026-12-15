@@ -493,7 +493,7 @@ function TurnProcess({turn, focusId, children}: {turn: ExecutionTurn; focusId?: 
     const value = event.currentTarget.open;
     if (value !== open) {setChoice(value); setOpen(value); if (value) setOpened(true);}
   }}>
-    <summary><span className="execution-turn-process-label">处理详情</span>{!!turn.toolCount && <span className="execution-turn-count">{turn.toolCount} 次工具调用</span>}{duration && <span className="execution-turn-time">用时 {duration}</span>}<PiIcon path={mdiChevronRight} className="pi-tool-chevron" size={14} /></summary>
+    <summary><span className="execution-turn-process-label">处理详情</span>{(!!turn.toolCount || duration) && <span className="execution-turn-count">{!!turn.toolCount && <>{turn.toolCount} 次工具调用{duration ? '，' : ''}</>}{duration && <span className="execution-turn-time">用时 {duration}</span>}</span>}<PiIcon path={mdiChevronRight} className="pi-tool-chevron" size={14} /></summary>
     {/* Search mounts only the matching fold before the parent locates its row.
         Once opened, keep nested disclosures and body paging alive. */}
     {(opened || open || targeted) && <div className="execution-turn-items">{children()}</div>}

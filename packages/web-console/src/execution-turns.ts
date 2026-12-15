@@ -13,6 +13,7 @@ const ordinaryAnswer = (message: Message) => message.role === 'assistant' && !me
 
 export function executionTurns(messages: Message[], earlierNotLoaded = false): ExecutionTurnRow[] {
   const items = transcriptItems(messages);
+  const sessionOf = (message?: Message) => message?.nativeSessionId ?? message?.source?.sessionId;
   const output: ExecutionTurnRow[] = [];
   let rows: TranscriptItem[] = [];
   let anchor: Message | undefined, anchored = false;
@@ -23,7 +24,7 @@ export function executionTurns(messages: Message[], earlierNotLoaded = false): E
       // Two native timestamps delimit wall time. Never add tool durations or
       // substitute one SDK model turn for several tool/model iterations.
       const from = Date.parse(anchor?.createdAt || ''), to = Date.parse(end?.createdAt || '');
-      const durationMs = anchored && complete && anchor?.source?.sessionId && end?.source?.sessionId === anchor.source.sessionId
+      const durationMs = anchored && complete && sessionOf(anchor) && sessionOf(end) === sessionOf(anchor)
         && Number.isFinite(from) && Number.isFinite(to) && to >= from ? to - from : undefined;
       output.push({kind:'turn', id, rows, complete,
         ...(anchored || !earlierNotLoaded ? {toolCount:tools} : {}),
@@ -56,6 +57,15 @@ export function executionTurns(messages: Message[], earlierNotLoaded = false): E
       }
     }
     rows.push(row);
+    // A successful Router StructuredOutput receipt may end the turn without assistant text.
+    if (row.kind === 'tool') {
+      const completion = row.results.at(-1);
+      if (completion?.nativeTool && completion.toolName === 'StructuredOutput' && completion.isError === false) {
+        flush(true, completion);
+        anchor = undefined;
+        anchored = false;
+      }
+    }
   }
   flush();
   return output;

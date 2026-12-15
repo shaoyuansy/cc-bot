@@ -427,3 +427,30 @@ test("historical DingTalk quote can confirm its unique own formatted echo withou
     assert.equal(store.confirmObservedReply("second",expected,sentAt),undefined);
   } finally { store.close(); }
 });
+
+
+test("verified DingTalk echoes confirm narrow line-rendering changes without treating human input as an echo", () => {
+  const store = new ChannelStore(":memory:");
+  try {
+    const start = Date.now(), expected = "First line\n\nSecond line";
+    const receipt = {id:"reply",channel:"dingtalk",conversationId:"room",state:"unknown" as const,
+      sentText:expected,originalReplyTo:"request",echoCheckUntil:start+15_000};
+    const echo = (messageId:string, extra = {}) => ({...msg(messageId,"room"),channel:"dingtalk",
+      origin:"live" as const,replyTo:"request",text:"First line Second line",...extra});
+    store.reserve(receipt);
+    store.receive(echo("manual",{fromChannelAccount:true}),start+100);
+    store.receive(echo("wrong-quote",{own:true,replyTo:"other"}),start+150);
+    store.receive(echo("wrong-fact",{own:true,text:"First line Third line"}),start+200);
+    assert.equal(store.receipt("reply")?.state,"unknown");
+    store.reserve({...receipt,id:"ambiguous"});
+    store.receive(echo("ambiguous-echo",{own:true}),start+300);
+    assert.equal(store.receipt("reply")?.state,"unknown");
+    assert.equal(store.receipt("ambiguous")?.state,"unknown");
+    store.record({...receipt,id:"ambiguous",state:"failed"});
+    store.reserve({...receipt,id:"tracking",state:"pending",providerId:"provider-operation"});
+    store.receive(echo("confirmed-echo",{own:true}),start+400);
+    assert.equal(store.receipt("reply")?.messageId,"confirmed-echo");
+    assert.equal(store.receipt("tracking")?.state,"pending");
+    assert.deepEqual(store.nextBatch(10).map(x => x.message.messageId),["manual"]);
+  } finally {store.close();}
+});

@@ -4,8 +4,10 @@ import type { AttachmentReceipt, ControlLookup, ControlLookupResult, DeliveryRec
 type Row = { sequence: number; body: string; received_at: number; stored_at: number; handed_off_at: number | null; acknowledged?: number };
 export const echoReceiptWindowMs = 15_000;
 
+const flattenDingTalkLineBreaks = (text: string) => text.trim().replace(/[\t ]*(?:\r?\n[\t ]*)+/gu, " ");
+
 function matchesDingTalkReply(expected: string, observed: string): boolean {
-  if (observed.trim() === expected.trim()) return true;
+  if (flattenDingTalkLineBreaks(observed) === flattenDingTalkLineBreaks(expected)) return true;
   // DingTalk can return flattened whitespace and bold in place of inline code in its own quoted echo.
   // Apply only to provider-verified own messages that pass the same-room, exact-quote and time checks.
   if (!/\x60[^\x60\r\n]+\x60/u.test(expected) || !/\*\*[^*\r\n]+\*\*/u.test(observed)) return false;
@@ -270,12 +272,16 @@ export class ChannelStore {
     const candidates = this.#db.prepare(`SELECT body FROM channel_receipt
       WHERE json_extract(body, '$.channel') = ? AND json_extract(body, '$.conversationId') = ?
       AND json_extract(body, '$.state') IN ('pending', 'unknown') AND json_extract(body, '$.messageId') IS NULL
+      AND json_extract(body, '$.providerId') IS NULL
       AND json_extract(body, '$.echoCheckUntil') > ? AND json_extract(body, '$.echoCheckUntil') <= ?
-      AND json_extract(body, '$.originalReplyTo') IS ? AND trim(json_extract(body, '$.sentText')) = ? LIMIT 2`)
+      AND json_extract(body, '$.originalReplyTo') IS ? LIMIT 201`)
       .all(message.channel, message.conversationId, receivedAt, receivedAt + echoReceiptWindowMs,
-        message.replyTo ?? null, message.text.trim()) as Pick<Row, "body">[];
-    if (candidates.length !== 1) return;
-    const { echoCheckUntil: _expires, ...receipt } = JSON.parse(candidates[0]!.body) as DeliveryReceipt;
+        message.replyTo ?? null) as Pick<Row, "body">[];
+    if (candidates.length > 200) return;
+    const matching = candidates.map(row => JSON.parse(row.body) as DeliveryReceipt).filter(receipt =>
+      receipt.sentText && flattenDingTalkLineBreaks(receipt.sentText) === flattenDingTalkLineBreaks(message.text));
+    if (matching.length !== 1) return;
+    const { echoCheckUntil: _expires, ...receipt } = matching[0]!;
     this.record({ ...receipt, state: "sent", messageId: message.messageId });
   }
 

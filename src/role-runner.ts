@@ -16,6 +16,7 @@ export interface RoleResult {
   text: string;
   durationMs: number;
   firstOutputMs?: number;
+  transcriptEntryId?: string;
   usage: { inputTokens: number; outputTokens: number };
   memoryEvidence?: WorkMemoryEvidence;
   permissionDenials?: WorkPermissionDenial[];
@@ -71,6 +72,7 @@ interface Pending {
   first?: number;
   error?: string;
   permissionDenials?: Map<string, string>;
+  resultEntry?: { id: string; text: string };
   background: Map<string, { runId?: string; parallel: boolean; wakesRole: boolean }>;
   nativeWakePending?: Set<string>;
   supplement?: ActiveSupplement;
@@ -162,6 +164,11 @@ export function openRoleRunner(options: RoleRunOptions) {
           turn.first = performance.now() - turn.start;
         }
         if (event.type === "assistant" && event.error) turn.error = event.error;
+        if (options.role === "work" && event.type === "assistant" && !event.parent_tool_use_id && !event.error) {
+          const parts = event.message.content.flatMap((part, i) => part.type === "text" && part.text.trim()
+            ? [{ id: event.uuid + ":" + i, text: part.text.trim() }] : []);
+          if (parts.length) turn.resultEntry = parts.length === 1 ? parts[0] : undefined;
+        }
         const sampleWindow = event.type === "system" && event.subtype === "compact_boundary" ||
           options.role === "router" && event.type === "result" && event.subtype === "success" && !event.is_error &&
           event.stop_reason !== "refusal" && event.num_turns > 0 && !turn.background.size && !turn.nativeWakePending?.size;
@@ -216,6 +223,7 @@ export function openRoleRunner(options: RoleRunOptions) {
         const result: RoleResult = {
           ...(deniedTools.size && { permissionDenials: [...deniedTools].map(([tool, count]) => ({ tool, count })) }),
           sessionId: event.session_id, output: event.structured_output, text: event.result,
+          ...(turn.resultEntry?.text === event.result?.trim() && turn.resultEntry && { transcriptEntryId: turn.resultEntry.id }),
           durationMs: performance.now() - turn.start, firstOutputMs: turn.first,
           usage: { inputTokens: event.usage.input_tokens, outputTokens: event.usage.output_tokens }
         };
@@ -334,11 +342,27 @@ export function openRoleRunner(options: RoleRunOptions) {
   };
 }
 
-export async function runRole(options: RoleRunOptions, turn: Turn, onEvent?: Observer,
-  publisher?: PeerPublisherProgress): Promise<RoleResult> {
-  const runner = openRoleRunner(options);
+// Persist admitted results before teardown; a stuck stream must not hold the task open.
+export async function finishRoleRun(run: () => Promise<RoleResult>, close: () => Promise<void>,
+  onResult?: (result: RoleResult) => void, cleanupMs = 5_000): Promise<RoleResult> {
   try {
-    if (!publisher) return await runner.run(turn, onEvent);
+    const result = await run();
+    onResult?.(result);
+    return result;
+  } finally {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([Promise.resolve().then(close).catch(() => {}),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, cleanupMs); })]);
+    } finally { clearTimeout(timer); }
+  }
+}
+
+export async function runRole(options: RoleRunOptions, turn: Turn, onEvent?: Observer,
+  publisher?: PeerPublisherProgress, onResult?: (result: RoleResult) => void): Promise<RoleResult> {
+  const runner = openRoleRunner(options);
+  return finishRoleRun(async () => {
+    if (!publisher) return runner.run(turn, onEvent);
     void runner.initialization().then(publisher.ready, () => {});
     let sendId: string | undefined;
     return await runner.run(turn, (event, readContext) => {
@@ -353,7 +377,5 @@ export async function runRole(options: RoleRunOptions, turn: Turn, onEvent?: Obs
       }
       onEvent?.(event, readContext);
     });
-  } finally {
-    await runner.close();
-  }
+  }, () => runner.close(), onResult);
 }
