@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { RiArrowRightLine, RiLayoutRightLine } from '@remixicon/react';
 import { ApiError, type Page, type Task } from './api';
-import { dateTime, navigate, textOf, useResource } from './hooks';
+import { navigate, textOf, useResource } from './hooks';
 import { Button, EmptyState, IconButton } from './components/BoardPrimitives';
 import { Loading, Notice, Pagination, Search } from './components/Shared';
 import { ConversationFrame } from './components/ConversationFrame';
@@ -90,12 +90,6 @@ export function TaskDetail({ id, header, drafts }: { id: string; header?: ReactN
       {header}
       <div className="conversation-tools task-panel-tools"><div className="topbar-actions"><div ref={setCommitStatus} className="execution-sync-status" role="status"/><div className="conversation-search-slot" ref={setSearchToolbar}/><IconButton label={rail ? '隐藏任务面板' : '显示任务面板'} aria-expanded={rail} aria-controls="task-info-panel" onClick={() => setRail(value => !value)}><RiLayoutRightLine size={18} /></IconButton></div></div>
       {query.error && <Notice error={query.error} onRetry={query.refresh} stale={!!task} />}
-      {!query.error && task?.originatingAuthorization && <section className="conversation-tools task-authorization" aria-label="登录确认">
-        <div><strong>登录确认</strong><span>这是发起登录的客户端显示的短码。</span></div>
-        <div><code>{task.originatingAuthorization.userCode}</code>
-          <a href={task.originatingAuthorization.verificationUrl} target="_blank" rel="noopener noreferrer">打开本次登录授权页</a>
-          <time dateTime={task.originatingAuthorization.expiresAt}>{dateTime(task.originatingAuthorization.expiresAt)} 前有效</time></div>
-      </section>}
       {!task ? query.loading ? <Loading>正在读取任务…</Loading> : query.error ? null : <EmptyState title="无法读取任务" /> :
         <div className="task-dialogue"><ExecutionSearchToolbar.Provider value={searchToolbar}><ExecutionHistory key={id} endpoint={`/tasks/${encodeURIComponent(id)}/session`} status={task.session?.status} taskTitle={task.title} taskState={task.state} controlsTarget={null} commitStatusTarget={commitStatus} tokenTarget={tokenTarget} taskError={query.error} taskRetry={query.refresh} conclusion={!query.error ? taskConclusion(task) : null} conclusionEntryId={taskConclusionEntryId(task)} conclusionDuration={taskConclusionDuration(task)} refreshAfterInput={draft.accepted}
           inputPreviews={!query.error && task.session?.sessionId ? [

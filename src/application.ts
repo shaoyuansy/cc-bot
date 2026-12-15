@@ -1444,7 +1444,7 @@ export class CCApplication {
       const issued = operatorOperation.phase === "completed" ? operatorOperation.work?.operation?.authorization : undefined;
       if (issued && Date.parse(issued.expiresAt) > Date.now() || this.#inFlight.has(operatorOperation.id)) {
         await this.#reply(sourceOf(entry), issued
-          ? "这次登录确认仍有效，请在原任务里核对。"
+          ? "这次登录确认仍有效，授权消息已发的话请查看原私聊。"
           : "原任务正在处理，先不重复启动登录。", operationOf(entry) + ":reply", operatorOperation, false, undefined, traceId);
         return true;
       }
@@ -2404,7 +2404,7 @@ export class CCApplication {
           if (start && "authorization" in start) stopDeviceAttempt = start.stop;
           const challenge = start && "authorization" in start ? start : undefined;
           const explanation = challenge ? "已启动登记的官方客户端，服务返回了本次登录确认。等你在官方页面确认后，我再检查登录结果。" :
-            active ? "上一轮登录确认还在有效期内，没有重复启动。请核对原任务的登录确认。" :
+            active ? "上一轮登录确认还在有效期内，没有重复启动。" :
             !start ? "原发起人的私聊不可用，本次没有启动登录。请先给我发一条私聊消息，我再从原任务继续。" :
             ("reason" in start && start.reason === "client-not-found") ? "部署里找不到已登记的登录命令，没有启动登录。" :
             "登录命令没有返回可用的官方授权链接和短码，这次没有进入等确认。";
@@ -2422,7 +2422,7 @@ export class CCApplication {
             ? "Carry out the latest authorized requester goal in this task using the actual provider-supported steps. Required operation outcome: " +
               current.operationGoal + ". " + operationReportGuide + " Account-holder confirmation delivery: " +
               (this.#accountHolderRoute(current)
-                ? "the Host delivers the reviewed confirmation to the verified requester. If the official flow asks them to look at the originating client, that client is this authenticated task page, which can display the same observed output. Do not assume a separate terminal is needed."
+                ? "the Host delivers the reviewed confirmation to the verified requester. Keep any originating-client verification instructions the provider requires; the task detail is not an authorization surface."
                 : "no verified private notification route.")
             : instruction,
           ...(current.operationGoal && { assignmentHint: instruction }),
@@ -2478,7 +2478,7 @@ export class CCApplication {
       new URL(challenge.verificationUrl).origin !== observation.origin) return [];
     return ["Direct host observation of the registered official client (not a model report or a capability probe): " +
       JSON.stringify({...observation,returnedOfficialVerificationUrl:true,preservedFullQuery:true,
-        returnedUserFacingCode:true,sameProcessOutput:true,authenticatedOriginatingTaskSurface:true,
+        returnedUserFacingCode:true,sameProcessOutput:true,
         privateAccountHolderRouteVerifiedAtStart:true,authenticatedSessionVerified:false}) +
       ". The host matched both exact output fields to this attempt and supplies them at delivery; raw values are deliberately omitted from result review. Review whether the observed pending confirmation is the right next step. This is not a claim of logged-in state."];
   }
@@ -2672,7 +2672,7 @@ export class CCApplication {
       await this.#assist(latest, judged.source, {
           accountHolderAuthorization: true,
           text: challenge.presentation === "originating-client"
-            ? "本次登录授权链接：" + challenge.verificationUrl + "。原任务显示的短码是 " + challenge.userCode + "。请先在原任务「登录确认」核对同一个码，再用本人账号扫码确认。确认完回这条消息，不用发回短码。"
+            ? "本次登录授权链接：" + challenge.verificationUrl + "。本次客户端给出的短码是 " + challenge.userCode + "。请按官方页面提示，与发起登录的客户端核对同一个码；如果无法核对，先别确认。确认完回这条消息，不用发回短码。"
             : "请打开 " + challenge.verificationUrl + "，用本人账号核对短码 " + challenge.userCode + " 并确认。确认后回这条消息告诉我一声，不用把短码发回来。",
           checkAt: challenge.expiresAt,
           nextStep: "Verify the already initiated operation with the official provider or client. Do not initiate a new attempt.",
@@ -2885,7 +2885,7 @@ export class CCApplication {
         "Reply purpose: " + purpose,
         ...(accountHolderAuthorization ? ["Recipient is the original requester's verified private route. Preserve the provider's exact official page. " +
           (accountHolderAuthorization === "originating-client"
-            ? "Preserve the exact client-displayed user code and the instruction to compare it with the originating task page before approving."
+            ? "Preserve the exact client-displayed user code and the instruction to compare it with the originating client before approving. Do not direct them to the task detail or suggest approving based only on this message."
             : "Preserve its user-facing confirmation code; do not include client credentials or ask for a code in reply.")] : []),
         ...(deadline ? ["Preserve the stated deadline: " + deadline] : []),
         ...(accountHolderAuthorization ? this.#deviceChallengeEvidence(task?.work) : []),
