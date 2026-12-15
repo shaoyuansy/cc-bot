@@ -36,7 +36,7 @@ function trackRefreshes(t: TestContext, knowledge: Knowledge) {
   return triggered;
 }
 
-test("batch indexing ignores reads and unrelated writes, and keeps contacts Router-only", async (t) => {
+test("batch indexing ignores unrelated files and refreshes contact edits by Router or Lead", async (t) => {
   const { workspace, knowledge: k } = await instance(t);
   const memory = join(k.memoryEntriesDir, "demo.md");
   const contact = join(k.contactsEntriesDir, "person.md");
@@ -44,7 +44,7 @@ test("batch indexing ignores reads and unrelated writes, and keeps contacts Rout
   await writeFile(contact, "# Contact demo\n\n> Lookup only.\n");
   const refreshed = trackRefreshes(t, k);
   const argv = { session_id: "fixture", transcript_path: join(workspace, "fixture.jsonl"), cwd: workspace };
-  const submit = async (role: "work" | "router", tool_calls: ToolCall[]) => {
+  const submit = async (role: "work" | "router" | "control" | "review", tool_calls: ToolCall[]) => {
     const hook = k.session(role).hooks.PostToolBatch?.[0].hooks[0];
     assert.ok(hook);
     await hook({ ...argv, hook_event_name: "PostToolBatch", tool_calls }, undefined, { signal: new AbortController().signal });
@@ -52,9 +52,13 @@ test("batch indexing ignores reads and unrelated writes, and keeps contacts Rout
   await submit("work", [call("Read", "read", memory), call("Write", "unrelated", join(workspace, "draft.md"))]);
   assert.deepEqual(refreshed, []);
   await submit("work", [call("Write", "memory", memory), call("Edit", "same-memory", memory), call("Write", "private-contact", contact)]);
-  assert.deepEqual(refreshed, [k.memoryIndexPath]);
+  assert.deepEqual([...refreshed].sort(), [k.memoryIndexPath,k.contactsIndexPath].sort());
+  refreshed.length=0;
+  await submit("control",[call("Edit","not-a-contact-owner",contact)]);
+  await submit("review",[call("Edit","not-a-review-effect",contact)]);
+  assert.deepEqual(refreshed,[]);
   await submit("router", [call("Write", "contact", contact), call("Edit", "same-contact", contact)]);
-  assert.deepEqual(refreshed, [k.memoryIndexPath, k.contactsIndexPath]);
+  assert.deepEqual(refreshed, [k.contactsIndexPath]);
 });
 
 test("native Router indexes four writes in one assistant tool batch before the next model request", { timeout: 45000 }, async (t) => {

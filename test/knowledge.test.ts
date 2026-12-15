@@ -16,13 +16,15 @@ async function instance(t: TestContext) {
   return dir;
 }
 
-test("an empty instance starts with distinct sources and no contact context in other roles", async (t) => {
+test("an empty instance keeps contact maintenance with Router and Lead", async (t) => {
   const k = await openKnowledge(await instance(t));
   assert.equal(await readFile(k.memoryIndexPath, "utf8"), "# Shared memory\n\n");
   assert.equal(await readFile(k.contactsIndexPath, "utf8"), "# Contacts\n\n");
   assert.deepEqual(k.session("router").indexPaths, [k.memoryIndexPath, k.contactsIndexPath]);
   assert.match(k.session("router").guidance, /namesakes|same display name/);
-  for (const role of ["control", "work", "review"] as const) {
+  assert.deepEqual(k.session("work").additionalDirectories,[k.memoryDir,k.contactsDir]);
+  assert.match(k.session("work").guidance,/lasting responsibility is explicitly assigned/);
+  for (const role of ["control", "review"] as const) {
     assert.deepEqual(k.session(role).indexPaths, [k.memoryIndexPath]);
     assert.deepEqual(k.session(role).additionalDirectories, [k.memoryDir]);
     assert.doesNotMatch(k.session(role).guidance, /profile|contact/i);
