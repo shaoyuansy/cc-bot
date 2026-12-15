@@ -1686,8 +1686,10 @@ test("Thread Review uses the result ownership specialist and can repair wording 
     assert.equal(options.role,"review");
     reviews++;
     assert.deepEqual(options.agents?.["result-ownership-reviewer"]?.tools,["Read","Glob","Grep"]);
-    assert.match(options.guidance ?? "",/invoke the native result-ownership-reviewer/);
-    assert.match(options.guidance ?? "",/fix requesterReply for delivery rather than reopening Work/);
+    assert.match(options.guidance ?? "",/invoke the native result-ownership-reviewer only if a concrete remaining question/);
+    assert.match(options.guidance ?? "",/Do not delegate merely because/);
+    assert.match(options.guidance ?? "",/Optional unrelated findings do not block this result/);
+    assert.match(options.guidance ?? "",/fix requesterReply instead of reopening Work/);
     assert.ok(turn.evidence?.some(x=>x.includes("Two fixture records match")));
     return result("review","",{accepted:true,finalApproved:true,reason:"Recorded evidence supports a concrete reply.",requesterReply:"Two publish attempts failed validation because the same required field was missing."});
   });
