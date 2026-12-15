@@ -110,8 +110,36 @@ function dedupeKey(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 32);
 }
 
+function projectedFileId(value: unknown): string | undefined {
+  const r = fields(value), download = fields(r.download), args = fields(download.arguments);
+  const id = text(r.resourceId);
+  if (r.type === "fileId" && download.shortcut === "+messages-resource-download" && args.type === "fileId" &&
+      id === args["resource-id"] && !text(args["message-id"], args["open-conversation-id"])) return id;
+}
+
+function ownProjectedResources(message: Record<string, unknown>): unknown[] {
+  if (!Array.isArray(message.resourceRefs)) return [];
+  const nested = new Map<string, number>();
+  for (const source of [message.quotedMessage, ...(Array.isArray(message.forwarded) ? message.forwarded : [])]) {
+    const refs = fields(source).resourceRefs;
+    if (!Array.isArray(refs)) continue;
+    for (const ref of refs) {
+      const id = projectedFileId(ref);
+      if (id) nested.set(id, (nested.get(id) ?? 0) + 1);
+    }
+  }
+  if (!nested.size) return message.resourceRefs;
+  return message.resourceRefs.slice().reverse().filter(ref => {
+    const id = projectedFileId(ref);
+    const count = id ? nested.get(id) ?? 0 : 0;
+    if (!count || !id) return true;
+    nested.set(id, count - 1);
+    return false;
+  }).reverse();
+}
+
 function attachmentData(message: Record<string, unknown>, conversationId: string, messageId: string): Attachment[] {
-  const entries = [...(Array.isArray(message.resourceRefs) ? message.resourceRefs : []),
+  const entries = [...ownProjectedResources(message),
     ...(Array.isArray(message.resource_refs) ? message.resource_refs : [])];
   const out = new Map<string, Attachment>();
   function add(value: unknown): void {
