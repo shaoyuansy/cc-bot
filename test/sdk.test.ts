@@ -393,8 +393,9 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     });
     assert.equal(await app.poll(), 1);
     await app.waitForWork();
-    assert.deepEqual(delivered, ["接到了，我来处理。\n目前还不能确认完成时间。","The requested fixture was verified."]);
     const [task] = ledger.tasks();
+    const acceptance = progressAcceptance(task!.checkInAt);
+    assert.deepEqual(delivered, [acceptance,"The requested fixture was verified."]);
     assert.equal(task!.phase, "delivered");
     assert.ok(task!.sessions.router && task!.sessions.work && task!.sessions.review);
     assert.equal(ledger.receipt(task!.delivery!.receiptId)?.messageId, "native-result");
@@ -454,11 +455,11 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       });
       assert.equal(await app.poll(), 1);
       for (let i = 0; i < 150 && !delivered.includes("B verified first."); i++) await delay(100);
-      assert.deepEqual(delivered, ["接到了，我来处理。\n目前还不能确认完成时间。", "The requested fixture was verified.", "B verified first."]);
+      assert.deepEqual(delivered, [acceptance, "The requested fixture was verified.", "B verified first."]);
       assert.equal(store.pendingControl(2, [])[0]?.entry.message.messageId, "fixture-progress");
     } finally { release.resolve(); }
     await app.waitForControl();
-    assert.deepEqual(delivered, ["接到了，我来处理。\n目前还不能确认完成时间。", "The requested fixture was verified.", "B verified first.", "The fixture was verified and delivered."]);
+    assert.deepEqual(delivered, [acceptance, "The requested fixture was verified.", "B verified first.", "The fixture was verified and delivered."]);
     assert.deepEqual(replyTargets, ["fixture-original", "fixture-original", "fixture-b", "fixture-progress"]);
     const progressTrace = history.page().events.find(event => event.kind === "control.result.ready" && event.role === "control")?.traceId;
     assert.ok(progressTrace && progressTrace !== deliveredStage.traceId);
@@ -731,7 +732,7 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
     await approvedReview.promise;
     assert.equal(reviewForRouter,0);
     await app.waitForWork();
-    assert.deepEqual(sent,[{room:"work-room",original:"original",text:"接到了，我来处理。\n目前还不能确认完成时间。"},{room:"work-room",original:"original",text:"Full verified result"}]);
+    assert.deepEqual(sent,[{room:"work-room",original:"original",text:progressAcceptance(ledger.tasks()[0]?.checkInAt)},{room:"work-room",original:"original",text:"Full verified result"}]);
     releaseOrdinary.resolve();
     assert.equal(await ordinary,1);
     await app.waitForWork();
@@ -741,7 +742,7 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
     assert.equal(task.sessions.work,initialId);
     assert.equal(task.sessions.review,deniedReview);
     assert.equal(task.phase,"delivered");
-    assert.deepEqual(sent,[{room:"work-room",original:"original",text:"接到了，我来处理。\n目前还不能确认完成时间。"},{room:"work-room",original:"original",text:"Full verified result"},
+    assert.deepEqual(sent,[{room:"work-room",original:"original",text:progressAcceptance(ledger.tasks()[0]?.checkInAt)},{room:"work-room",original:"original",text:"Full verified result"},
       {room:"other-room",original:"ordinary",text:"Unrelated answer"}]);
     await app.close();
     const restarted = new CCApplication({ ...f, channels, ledger });
@@ -821,3 +822,9 @@ test("native resident Router grounds who-is-this in a contact added after the se
     assert.equal(f.requests.length,2,"no extra model turn or outreach is needed");
   } finally { await service.close(); }
 });
+
+function progressAcceptance(at: string | undefined) {
+  assert.ok(at, "acceptance is tied to a recorded progress check");
+  const when = new Intl.DateTimeFormat("zh-CN", {timeZone:"Asia/Shanghai", year:"numeric", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hourCycle:"h23"}).format(new Date(at));
+  return "接到了，我来处理。\n我会在 " + when + "（北京时间） 前更新进展。";
+}

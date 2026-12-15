@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { link, mkdir, open, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import type { Role } from "../runtime.ts";
 import type { RolePrinciple } from "../turn.ts";
@@ -184,11 +184,75 @@ export async function openKnowledge(dataDir: string, usage?: MemoryUsageStore): 
     await Promise.all([refreshMemory(), refreshContacts()]);
   }
 
+  const categoryEntry = /^categories\/([^/]+)\/entries\/([^/]+\.md)$/u;
+  const memoryRelative = (file: string) => relative(memoryDir, file).split(sep).join("/");
+  function markdownLinkTarget(target: string) {
+    try { return resolve(memoryEntriesDir, decodeURIComponent(target)); } catch { return undefined; }
+  }
+
+  let indexTail: Promise<void> = Promise.resolve();
+  function refreshChangedMemory(files: ReadonlySet<string>) {
+    const next = indexTail.then(async () => {
+      const grouped = new Map<string, Set<string>>();
+      for (const file of files) {
+        const category = categoryEntry.exec(memoryRelative(file))?.[1];
+        if (!category) continue;
+        const paths = grouped.get(category) ?? new Set<string>();
+        paths.add(file);
+        grouped.set(category, paths);
+      }
+      if (grouped.size) {
+        const indexes = await readdir(memoryEntriesDir, { withFileTypes: true });
+        for (const index of indexes) {
+          if (!index.isFile() || !index.name.endsWith(".md")) continue;
+          const file = join(memoryEntriesDir, index.name);
+          const content = await readFile(file, "utf8");
+          const links = /^(- \[)((?:\\.|[^\]\\\r\n])*)(\]\(<([^>\r\n]+)>\))([^\r\n]*)$/gmu;
+          const matches = [...content.matchAll(links)];
+          const touched = new Set<string>();
+          const descriptors = new Map<string, string>();
+          for (const match of matches) {
+            const target = markdownLinkTarget(match[4]!);
+            const category = target && categoryEntry.exec(memoryRelative(target))?.[1];
+            if (!target || !category || !grouped.has(category)) continue;
+            touched.add(category);
+            if (!grouped.get(category)!.has(target)) continue;
+            const entry = await entryHeader(target).catch(error => {
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+              return undefined;
+            });
+            if (entry) descriptors.set(target, escapeLabel(entry.summary ?? entry.title));
+          }
+          if (!touched.size) continue;
+          const linked = new Set<string>();
+          let updated = content.replace(links, (line, start: string, label: string, link: string, target: string) => {
+            const path = markdownLinkTarget(target);
+            if (path) linked.add(path);
+            const description = path && descriptors.get(path);
+            return description ? start + description + link : line;
+          });
+          for (const category of touched) for (const path of grouped.get(category)!) {
+            if (linked.has(path)) continue;
+            const entry = await entryHeader(path);
+            updated = updated.trimEnd() + "\n- [" + escapeLabel(entry.summary ?? entry.title) + "](<" +
+              markdownPath(relative(memoryEntriesDir, path).split(sep).join("/")) + ">)\n";
+          }
+          if (updated !== content) await replaceFile(file, updated);
+        }
+      }
+      if ([...files].some(file => isEntry(memoryEntriesDir, file))) await refreshMemory();
+    });
+    indexTail = next.catch(() => {});
+    return next;
+  }
+
   const pendingPath = join(memoryDir, "router-memory-pending.json");
   const pendingMemory = new Map<string, RouterMemoryChange>();
   const rememberChanges = (changes: readonly RouterMemoryChange[]) => {
     for (const change of changes) {
-      if (!/^[a-z0-9][a-z0-9_-]{0,79}\.md$/.test(change.entry) || !change.text.trim()) continue;
+      if (!/^(?:categories\/[a-z0-9][a-z0-9_-]{0,79}\/entries\/|entries\/)?[a-z0-9][a-z0-9_-]{0,119}\.md$/.test(change.entry) || !change.text.trim()) continue;
+      const category = categoryEntry.test(change.entry);
+      if (category && !change.replace) continue;
       pendingMemory.set(JSON.stringify([change.entry, change.replace]), change);
     }
   };
@@ -204,39 +268,58 @@ export async function openKnowledge(dataDir: string, usage?: MemoryUsageStore): 
     });
   }
   async function writeStagedMemory() {
-    if (!pendingMemory.size) return false;
-    let changed = false;
+    if (!pendingMemory.size) return;
+    const applied = new Map<string, string>();
     for (const [key, change] of pendingMemory) {
-      const path = join(memoryEntriesDir, change.entry);
+      const path = change.entry.includes("/") ? join(memoryDir, change.entry) : join(memoryEntriesDir, change.entry);
       try {
         if (change.replace) {
           const current = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
             if (error.code !== "ENOENT") throw error;
           });
-          const at = current?.indexOf(change.replace);
-          if (current !== undefined && at !== undefined && at >= 0 && current.lastIndexOf(change.replace) === at) {
+          const at = current?.indexOf(change.replace) ?? -1;
+          if (current !== undefined && current.includes(change.text)) {
+            // The previous attempt may have written the body but not refreshed its index.
+          } else if (current !== undefined && at >= 0 && current.lastIndexOf(change.replace) === at) {
             await replaceFile(path, current.slice(0, at) + change.text + current.slice(at + change.replace.length));
-            changed = true;
+          } else {
+            console.warn("Router memory correction no longer matches; preserved the current entry");
+            pendingMemory.delete(key);
+            continue;
           }
         } else {
           try {
             await replaceFile(path, change.text.trimEnd() + "\n", true);
-            changed = true;
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
           }
         }
-        pendingMemory.delete(key);
+        applied.set(key, path);
       } catch {
-        console.error("Router memory update before compaction failed");
+        console.error("Router memory update failed; kept for retry");
+      }
+    }
+    if (applied.size) {
+      try {
+        await refreshChangedMemory(new Set(applied.values()));
+        for (const key of applied.keys()) pendingMemory.delete(key);
+      } catch {
+        console.error("Router memory index refresh failed; kept for retry");
       }
     }
     await savePendingMemory().catch(() => console.error("Could not update pending Router memory"));
-    return changed;
   }
-  async function stageRouterMemory(changes: readonly RouterMemoryChange[]) {
-    rememberChanges(changes);
-    await savePendingMemory();
+  let memoryTail: Promise<void> = Promise.resolve();
+  function stageRouterMemory(changes: readonly RouterMemoryChange[]) {
+    const next = memoryTail.then(async () => {
+      if (changes.length) {
+        rememberChanges(changes);
+        await savePendingMemory();
+      }
+      await writeStagedMemory();
+    });
+    memoryTail = next.catch(() => {});
+    return next;
   }
 
   async function observeContactSenders(senders: readonly { channel: string; id: string; name: string }[]) {
@@ -274,6 +357,7 @@ export async function openKnowledge(dataDir: string, usage?: MemoryUsageStore): 
   }
 
   await refreshIndexes();
+  if (pendingMemory.size) await stageRouterMemory([]);
   return {
     memoryDir, memoryEntriesDir, memoryIndexPath, contactsDir, contactsEntriesDir, contactsIndexPath,
     skillsDir, refreshIndexes, stageRouterMemory, readContactsIndex, observeContactSenders, readPrinciples: () => readPrinciples(principlesPath),
@@ -293,7 +377,7 @@ export async function openKnowledge(dataDir: string, usage?: MemoryUsageStore): 
           }] }] }),
           ...(router && {
             PreCompact: [{ hooks: [async () => {
-              if (await writeStagedMemory()) await refreshMemory().catch(() => console.error("Knowledge index refresh failed"));
+              await stageRouterMemory([]);
               return {};
             }] }],
             SessionStart: [{ matcher: "compact", hooks: [async () => {
@@ -307,18 +391,18 @@ export async function openKnowledge(dataDir: string, usage?: MemoryUsageStore): 
           }),
           PostToolBatch: [{ hooks: [async event => {
             if (event.hook_event_name !== "PostToolBatch") return {};
-            let memoryChanged = false;
+            const memoryChanged = new Set<string>();
             let contactsChanged = false;
             for (const call of event.tool_calls) {
               if (call.tool_name !== "Write" && call.tool_name !== "Edit") continue;
               const input = call.tool_input as { file_path?: unknown } | undefined;
               if (typeof input?.file_path !== "string") continue;
               const file = resolve(event.cwd, input.file_path);
-              if (isEntry(memoryEntriesDir, file)) memoryChanged = true;
+              if (isEntry(memoryEntriesDir, file) || categoryEntry.test(memoryRelative(file))) memoryChanged.add(file);
               else if (router && isEntry(contactsEntriesDir, file)) contactsChanged = true;
             }
             const updates = await Promise.allSettled([
-              ...(memoryChanged ? [refreshMemory()] : []),
+              ...(memoryChanged.size ? [refreshChangedMemory(memoryChanged)] : []),
               ...(contactsChanged ? [refreshContacts()] : [])
             ]);
             if (updates.some(update => update.status === "rejected")) console.error("Knowledge index refresh failed");

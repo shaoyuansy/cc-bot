@@ -1074,13 +1074,13 @@ test("an interim verdict goes back to Lead decision and reuses this task's Contr
   assert.equal(router, 1);
 });
 
-test("new task sends one acceptance even without model text, with a separate truthful estimate", async t => {
+test("new task gives an explicit or rough estimate, or a distinct progress check", async t => {
   const expectedAt = new Date(Date.now() + 3_600_000).toISOString();
   let existingTask: string | undefined;
   const f = await fixture(t, async ({role}, turn) => {
     if (role === "router") return result("router", "", {
       action:"work", taskId:existingTask, title:"A fixture task", instruction:turn.message,
-      ...(turn.message === "With estimate" ? {expectedAt} : {})
+      ...(turn.message === "With estimate" ? {expectedAt} : turn.message === "Check log access" ? {estimateMinutes: 3} : {})
     });
     if (role === "work") return result("work", "fixture note");
     return result("review", "", {accepted:true,finalApproved:true,reason:"Verified"});
@@ -1104,8 +1104,21 @@ test("new task sends one acceptance even without model text, with a separate tru
   await f.app.poll();
   await f.app.waitForWork();
   assert.equal(acks().length, 2);
-  assert.match(acks()[1]!.text, /不能确认完成时间/u);
-  assert.equal(f.ledger.tasks().find(task => task.source?.messageId === "no-time")?.expectedAt, undefined);
+  assert.match(acks()[1]!.text, /更新进展/u);
+  assert.doesNotMatch(acks()[1]!.text, /预计完成/u);
+  const without = f.ledger.tasks().find(task => task.source?.messageId === "no-time")!;
+  assert.equal(without.expectedAt, undefined);
+  assert.ok(Date.parse(without.checkInAt!) > Date.now());
+  assert.equal(f.ledger.receipt(acks()[1]!.id)?.promisedAt, without.checkInAt);
+  const before = Date.now();
+  f.channels.receive(message("rough", "Check log access"));
+  await f.app.poll(); await f.app.waitForWork();
+  const rough = f.ledger.tasks().find(task => task.source?.messageId === "rough")!;
+  assert.match(acks()[2]!.text, /预计完成/u);
+  assert.equal(f.ledger.receipt(acks()[2]!.id)?.promisedAt, rough.expectedAt);
+  assert.ok(Date.parse(rough.expectedAt!) >= before + 180_000);
+  assert.ok(Date.parse(rough.expectedAt!) <= Date.now() + 180_000);
+  assert.equal(rough.checkInAt, undefined);
 });
 
 
@@ -1281,4 +1294,50 @@ test("ledger patrol reuses a recorded Lead verification without restarting work 
   assert.equal(f.ledger.task(task.id)?.review?.verifiedBy,"lead");
   assert.equal(await f.app.patrol("2020-01-01T00:05:02.000Z"),undefined);
   assert.deepEqual(f.sent.map(x=>x.text),["已更新。"]);
+});
+
+test("a planned progress check asks the original Lead and can be replaced by a completion estimate", async t => {
+  const revised = new Date(Date.now() + 180_000).toISOString();
+  let checks = 0;
+  const f = await fixture(t, async ({role,resume,readOnlyProgress}, turn) => {
+    assert.equal(role, "work");
+    assert.equal(resume, "same-lead");
+    assert.equal(readOnlyProgress, true);
+    assert.match(turn.objective, /first promised progress update/);
+    checks++;
+    return result("same-lead","",{text:"Access confirmed, comparison is underway.",expectedAt:revised});
+  });
+  const source = {channel:"fixture",conversationId:"test-room",messageId:"check-start"};
+  const task = f.ledger.createTask({id:"initial-check",title:"Check access",source});
+  f.ledger.record(task.id,{kind:"link-session",role:"work",sessionId:"same-lead"});
+  const checkInAt = new Date(Date.now() - 60_000).toISOString();
+  f.ledger.record(task.id,{kind:"estimate",expectedAt:checkInAt,progressOnly:true});
+  f.ledger.recordReceipt({id:"initial-check:ack",taskId:task.id,source,promisedAt:checkInAt,outcome:"sent",messageId:"check-receipt"});
+  await f.app.patrol(); await f.app.waitForWork();
+  await f.app.patrol(); await f.app.waitForWork();
+  assert.equal(checks,1);
+  assert.equal(f.sent.length,1);
+  assert.match(f.sent[0]!.text,/Access confirmed/);
+  assert.equal(f.ledger.task(task.id)?.expectedAt,revised);
+  assert.equal(f.ledger.task(task.id)?.checkInAt,undefined);
+});
+
+test("contact readback is available to independent Review but is not sent to the requester", async t => {
+  const privateEvidence = "Fixture readback matched verified identity and remit.";
+  const final = "Contact confirmed and updated.";
+  const f = await fixture(t, async ({role}, turn) => {
+    if (role === "router") return result("router","",{action:"work",title:"Update contact",instruction:"Update verified contact."});
+    if (role === "work") return result("lead",final + "\n<review-evidence>" + privateEvidence + "</review-evidence>");
+    assert.equal(role,"review");
+    assert.ok(turn.evidence?.some(x => x.includes(privateEvidence)));
+    return result("review","",{accepted:true,finalApproved:true,reason:"Checked the actual readback."});
+  });
+  f.channels.receive(message("update-verified-contact","Update the verified contact"));
+  await f.app.poll(); await f.app.waitForWork();
+  const task=f.ledger.tasks()[0]!;
+  assert.equal(task.phase,"delivered");
+  assert.equal(task.work?.reviewEvidence,privateEvidence);
+  assert.equal(task.work?.result,final);
+  assert.equal(f.sent.filter(x=>x.text===final).length,1);
+  assert.ok(f.sent.every(x=>!x.text.includes(privateEvidence)));
 });

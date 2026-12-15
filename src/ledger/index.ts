@@ -578,13 +578,13 @@ export class TaskLedger {
     if (this.modelAvailability() !== "available") return;
     const rows = this.#db.prepare(`
       WITH promises AS (
-        SELECT t.id taskId, json_extract(t.body, '$.expectedAt') expectedAt, r.id promiseReceiptId,
-               'estimate:' || t.id || ':' || json_extract(t.body, '$.expectedAt') id
+        SELECT t.id taskId, coalesce(json_extract(t.body, '$.expectedAt'),json_extract(t.body, '$.checkInAt')) expectedAt, r.id promiseReceiptId,
+               'estimate:' || t.id || ':' || coalesce(json_extract(t.body, '$.expectedAt'),json_extract(t.body, '$.checkInAt')) id
         FROM tasks t JOIN receipts r ON json_extract(r.body, '$.taskId')=t.id
         WHERE json_extract(t.body, '$.phase') NOT IN ('closed','delivered')
           AND json_extract(t.body, '$.sessions.work') IS NOT NULL
-          AND json_extract(t.body, '$.expectedAt') <= ?
-          AND json_extract(r.body, '$.promisedAt')=json_extract(t.body, '$.expectedAt')
+          AND coalesce(json_extract(t.body, '$.expectedAt'),json_extract(t.body, '$.checkInAt')) <= ?
+          AND json_extract(r.body, '$.promisedAt')=coalesce(json_extract(t.body, '$.expectedAt'),json_extract(t.body, '$.checkInAt'))
           AND json_extract(r.body, '$.outcome')='sent'
           AND json_extract(r.body, '$.messageId') IS NOT NULL
         ORDER BY expectedAt, r.rowid DESC
@@ -601,7 +601,7 @@ export class TaskLedger {
   currentEstimate(notice: EstimateDue): {task: Task; promise: RecordedReceipt} | undefined {
     if (this.#db.prepare("SELECT 1 FROM due_acknowledgements WHERE id=?").get(notice.id)) return;
     const task = this.task(notice.taskId), promise = this.receipt(notice.promiseReceiptId);
-    if (!task || isTerminal(task) || task.expectedAt !== notice.expectedAt || promise?.taskId !== task.id ||
+    if (!task || isTerminal(task) || (task.expectedAt ?? task.checkInAt) !== notice.expectedAt || promise?.taskId !== task.id ||
         promise.promisedAt !== notice.expectedAt || promise.outcome !== "sent" || !promise.messageId) return;
     return {task, promise};
   }
@@ -711,7 +711,11 @@ export class TaskLedger {
         task.sessions[event.role] = event.sessionId;
         return;
       case "estimate":
-        task.expectedAt = timestamp(event.expectedAt);
+        if (event.progressOnly) task.checkInAt = timestamp(event.expectedAt);
+        else {
+          task.expectedAt = timestamp(event.expectedAt);
+          delete task.checkInAt;
+        }
         return;
       case "start":
         if (isTerminal(task)) throw new Error("Resume the closed task before starting");
@@ -725,6 +729,7 @@ export class TaskLedger {
         task.phase = "completed";
         task.work = { eventId: event.id, sessionId: event.sessionId, result: event.result, instruction: event.instruction,
           ...(event.artifact && { artifact: event.artifact }), ...(event.leadVerification && { leadVerification: event.leadVerification }),
+          ...(event.reviewEvidence && { reviewEvidence: event.reviewEvidence }),
           ...(event.memoryEvidence && { memoryEvidence: event.memoryEvidence }),
           ...(event.permissionDenials?.length && { permissionDenials: event.permissionDenials }),
           ...(event.progressRequest && { progressRequest: event.progressRequest }), at };
