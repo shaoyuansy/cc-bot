@@ -159,7 +159,7 @@ const controlTargetSchema = {
   additionalProperties: false
 };
 
-type RouteContext = { candidates: Task[]; exact: Task[]; quote: Task[]; turn: Turn };
+type RouteContext = { candidates: Task[]; exact: Task[]; quote: Task[]; assistanceTask?: Task; turn: Turn };
 
 type QueuedBatchWork = { task: Task; requests: { entry: InboxEntry; instruction: string }[] };
 
@@ -1301,6 +1301,8 @@ export class CCApplication {
     const exact = explicit ? [explicit] : this.ledger.tasksForMessage(source);
     const quoteSource = quoteOf(entry);
     const quote = quoteSource ? this.#tasksForQuote(quoteSource) : [];
+    const assistanceTask = quoteSource && entry.message.kind === "message" && !entry.message.own && entry.message.senderId
+      ? this.ledger.taskForAssistanceReply(quoteSource, entry.message.senderId) : undefined;
     const local = new Set(this.ledger.tasksInScope(source).map(task => task.id));
     const history = [...this.#sourceHistory(entry), ...quotedHistory];
     const query = normalized(text);
@@ -1319,15 +1321,16 @@ export class CCApplication {
       .sort((a, b) => Number(b.exactId) - Number(a.exactId) ||
         b.score - a.score || Number(local.has(b.task.id)) - Number(local.has(a.task.id)) ||
         b.task.updatedAt.localeCompare(a.task.updatedAt)).slice(0, 8).map(({ task }) => task);
-    const candidates = [...new Map([...exact, ...quote, ...candidatesByTitle].map(task => [task.id, task])).values()];
+    const candidates = [...new Map([...(assistanceTask ? [assistanceTask] : []), ...exact, ...quote, ...candidatesByTitle].map(task => [task.id, task])).values()];
     const recipients = this.#recipientEvidence([source, ...(quoteSource ? [quoteSource] : []),
       ...candidates.filter(task => local.has(task.id)).flatMap(task => task.sources)]);
     const turn: Turn = { objective: explicit ? "Process a supplement entered on this existing task's Work page." : "Understand and process this channel message.", message: text, history, attachments,
       evidence: [...(explicit ? ["The console operator selected this task for the supplement: " + explicit.id] : []), ...candidates.map(task => this.#controlEvidence(task, source,
         exact.some(item => item.id === task.id), quote.some(item => item.id === task.id))),
+        ...(assistanceTask ? ["The named recipient explicitly replied to this Bot assistance request. Its original task is " + assistanceTask.id + ". If the reply supplies requested facts or a usable next step, choose work for that task. For a courtesy-only reply, leave it waiting. Do not create another task or promise another start/check-in."] : []),
         ...(candidates.some(task => task.work?.permissionDenials?.length) ? [workPermissionEvidence] : []),
         requestReference(entry), this.#replyFacts(entry), ...recipients, ...this.#outboundEvidence(source, localReplyTo(entry.message))] };
-    return { candidates, exact, quote, turn };
+    return { candidates, exact, quote, assistanceTask, turn };
   }
 
   async #planBatch(batch: readonly InboxEntry[], context: readonly RouteContext[]): Promise<Map<number, Decision>> {
@@ -1337,7 +1340,8 @@ export class CCApplication {
       message: JSON.stringify(batch.map((entry, index) => ({
         position: index + 1, source: sourceOf(entry), quote: quoteOf(entry), revision: entry.message.revision,
         senderId: entry.message.senderId, kind: entry.message.kind, text: entry.message.text,
-        candidateTasks: context[index]!.candidates.map(task => task.id), taskIdIfNew: operationOf(entry)
+        candidateTasks: context[index]!.candidates.map(task => task.id), assistanceReplyTaskId: context[index]!.assistanceTask?.id,
+        taskIdIfNew: context[index]!.assistanceTask ? undefined : operationOf(entry)
       }))),
       evidence: [...new Set(context.flatMap(({ turn }) => turn.evidence ?? []).filter(item => !item.startsWith("Reply clues for this source: "))),
         ...batch.map((entry, index) => "Position " + (index + 1) + ": " + this.#replyFacts(entry))],
@@ -1358,7 +1362,7 @@ export class CCApplication {
 
   async #routeEntry(entry: InboxEntry, planned?: Decision, started?: ReadonlySet<string>,
     context = this.#routeContext(entry), workBatch?: Map<string, QueuedBatchWork>) {
-    const { candidates, exact, quote, turn } = context;
+    const { candidates, exact, quote, assistanceTask, turn } = context;
     const traceId = traceOf(entry);
     let decision = planned ?? await this.#askRouter<Decision>(turn, undefined, { traceId }, entry.admittedAt);
     if (!decision || (decision.action === "reply" && !decision.text?.trim())) {
@@ -1374,7 +1378,14 @@ export class CCApplication {
         return false;
       }
     }
-    const target = planned?.taskId && started?.has(planned.taskId) ? this.ledger.task(planned.taskId) : undefined;
+    if (assistanceTask && decision.action !== "ignore") {
+      // An exact reply from the notified recipient already has a task; the Router
+      // still judges whether the reply is useful or needs any response.
+      decision = decision.action === "work"
+        ? { ...decision, taskId: assistanceTask.id, text: undefined, expectedAt: undefined, estimateMinutes: undefined, updatedTitle: undefined }
+        : { ...decision, taskId: assistanceTask.id };
+    }
+    const target = !assistanceTask && planned?.taskId && started?.has(planned.taskId) ? this.ledger.task(planned.taskId) : undefined;
     if (target && !candidates.some(task => task.id === target.id)) candidates.unshift(target);
     if (decision.action === "task_progress") {
       const selected = candidates.find(task => task.id === decision.taskId);
