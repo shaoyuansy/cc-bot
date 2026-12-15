@@ -2020,13 +2020,14 @@ test("Router and its reply reviewer see relevant participants in the source conv
 
 test("the original Lead classifies same-task messages across channels before changing requirements or replying", async t => {
   const taskId="task-message-transfer", origin={...message("original-intake","Deploy revision A."),channel:"web",conversationId:"primary",senderId:"console-operator"};
-  const context="Here is the reference note, no action needed.", clarification="Does this still use revision A?", change="Switch to revision B.";
+  const status="Is work still queued?", context="Here is the reference note, no action needed.", clarification="Does this still use revision A?", change="Switch to revision B.";
   let executions=0;const classifications:string[]=[];
   const f=await fixture(t,async (o,turn)=>{
-    if(o.role==="router")return result("router","",turn.message===origin.text?{action:"ignore"}:{action:"task_message",taskId,text:"Do not send Router-authored text"});
+    if(o.role==="router")return result("router","",turn.message===origin.text?{action:"ignore"}:{action:turn.message===status?"task_progress":"task_message",taskId,text:"Do not send Router-authored text"});
     assert.equal(o.role,"work");assert.equal(o.resume,"task-lead");
     if(o.readOnlyProgress){
       classifications.push(turn.message);
+      if(turn.message===status)return result("task-lead","",{kind:"status",action:"reply",text:"It is queued.",replyRoute:"current"});
       if(turn.message===context)return result("task-lead","",{kind:"supplement",action:"observe"});
       if(turn.message===clarification)return result("task-lead","",{kind:"clarification",action:"reply",text:"Yes, revision A.",replyRoute:"current"});
       return result("task-lead","",{kind:"change",action:"work",instruction:"Use revision B.",updatedTitle:"Deploy revision B"});
@@ -2038,12 +2039,13 @@ test("the original Lead classifies same-task messages across channels before cha
   f.ledger.createTask({id:taskId,title:"Deploy revision A",source:{channel:origin.channel,conversationId:origin.conversationId,messageId:origin.messageId}});
   f.ledger.record(taskId,{kind:"link-session",role:"work",sessionId:"task-lead"});
   const add=async(id:string,text:string)=>{f.channels.receive({...message(id,text),channel:"dingtalk",conversationId:"fixture-private"});await f.app.poll();await f.app.waitForControl();await f.app.waitForWork();};
-  await add("context",context);assert.equal(f.sent.length,0);
+  await add("status",status);assert.deepEqual(f.sent.map(x=>[x.channel,x.replyTo,x.text]),[["dingtalk","status","It is queued."]]);
+  await add("context",context);assert.equal(f.sent.length,1);
   await add("clarification",clarification);
-  assert.deepEqual(f.sent.map(x=>[x.channel,x.replyTo,x.text]),[["dingtalk","clarification","Yes, revision A."]]);
+  assert.deepEqual(f.sent.map(x=>[x.channel,x.replyTo,x.text]),[["dingtalk","status","It is queued."],["dingtalk","clarification","Yes, revision A."]]);
   assert.deepEqual(f.ledger.task(taskId)?.requirementSources,undefined);
   await add("change",change);
-  assert.deepEqual(classifications,[context,clarification,change]);assert.equal(executions,1);assert.equal(f.ledger.tasks().length,1);
+  assert.deepEqual(classifications,[status,context,clarification,change]);assert.equal(executions,1);assert.equal(f.ledger.tasks().length,1);
   const task=f.ledger.task(taskId);assert.equal(task?.title,"Deploy revision B");
   assert.deepEqual(task?.requirementSources?.map(x=>x.messageId),["change"]);
 });

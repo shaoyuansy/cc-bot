@@ -558,6 +558,9 @@ export class CCApplication {
     if (intent.leadAssistance && intent.taskId) return this.#finishLeadAssistance(intent.taskId, entry, intent.leadAssistance, prior);
     if (intent.leadProgress) {
       const taskId = intent.taskId!;
+      const selected = this.ledger.task(taskId);
+      if (selected && !selected.sources.some(item => inConversation(item, source)))
+        return this.#finishLeadMessage(taskId, entry, prior);
       let failure: unknown;
       await this.#trackWork(taskId, async () => {
         try {
