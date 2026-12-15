@@ -205,6 +205,7 @@ test("a Web task continued from DingTalk keeps official confirmation private but
   assert.equal(f.ledger.task(taskId)?.followUp?.plan.kind,"person");
   const group=f.sent.filter(x=>x.conversationId==="ding-group");
   assert.equal(group.length,1);assert.equal(group[0]?.replyTo,"ding-request");
+  assert.match(group[0]!.text,/\u5de5\u4f5c\u53f0\u5bf9\u8bdd/u);
   assert.ok(!group[0]?.text.includes(auth.userCode) && !group[0]?.text.includes(auth.verificationUrl));
   assert.deepEqual(f.sent.filter(x=>x.text.includes(auth.userCode)).map(x=>x.conversationId),["primary"]);
   assert.ok(!f.ledger.task(taskId)?.work?.result.includes("reply-route"));

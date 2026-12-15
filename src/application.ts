@@ -2713,8 +2713,11 @@ export class CCApplication {
       }, work.eventId + ":assistance", traceId, undefined, challenge);
       const handoffReceipt = this.ledger.receipt(work.eventId + ":assistance");
       const privateRoute = handoffReceipt?.assistance;
-      if (privateRoute && handoffReceipt.outcome === "sent")
-        await notifyRequest(privateRoute, "登录已发起，需要本人确认。请到原来的私人会话查看确认方式。");
+      if (privateRoute && handoffReceipt.outcome === "sent") {
+        const place = privateRoute.channel === "web" ? "工作台对话"
+          : privateRoute.channel === "dingtalk" ? "钉钉私聊" : "已核实的私聊";
+        await notifyRequest(privateRoute, "登录发起了，等你确认。确认方式发到了" + place + "。");
+      }
       else await notifyRequest(judged.source, "这次还没确认登录已发送给本人，请到原来的私人会话查看状态。");
       return;
     }
