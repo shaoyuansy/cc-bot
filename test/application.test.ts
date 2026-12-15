@@ -1960,6 +1960,7 @@ test("a fresh native request no longer inherits an expired attempt's wait instru
     assert.equal(turn.message,fresh);
     assert.deepEqual(turn.operationAttempt,{prior:"expired",request:"new-input",expiresAt:"2025-01-01T00:00:00.000Z"});
     assert.match((turn.currentFacts??[]).join(" "),/fresh explicit request to start is not a repeat/);
+    assert.match((turn.currentFacts??[]).join(" "),/authenticated console requester.*original native tool result/);
     assert.match((turn.history??[]).join(" "),/ended attempt; not a current instruction.*Do not start a second attempt/);
     attempts++;
     return result("original-lead","No result from test fixture.\n<operation-checkpoint>"+JSON.stringify({stage:"not-started",nextOwner:"lead",nextStep:"Fixture stopped."})+"</operation-checkpoint>");
@@ -1985,4 +1986,55 @@ test("a fresh native request no longer inherits an expired attempt's wait instru
   await f.app.poll(); await f.app.waitForWork();
   assert.equal(attempts,1);
   assert.equal(f.ledger.tasks().length,1);
+});
+
+test("a fresh action does not wait for Control on the superseded disposition", {timeout:5000}, async t => {
+  const originalText="Start fixture operation", fresh="Continue fixture operation now";
+  const entering=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  let controls=0; const actions:string[]=[];
+  const f=await fixture(t, async(o,turn)=>{
+    if(o.role==="router") return result("router","",{action:"work",title:"Fixture operation",instruction:turn.message,operationGoal:"verified"});
+    if(o.role==="control") { controls++;return result("control","No facts needed"); }
+    if(o.role==="review") return result("review","",{accepted:true,finalApproved:false,reason:"Not yet delivered."});
+    if(o.readOnlyProgress){
+      if(actions.length===1){ entering.resolve();await release.promise;return result("lead","",{action:"control",instruction:"Look up the obsolete result"}); }
+      return result("lead","",{action:"close",blockedSummary:{blocker:"The fixture is done."}});
+    }
+    actions.push(turn.message);
+    return result("lead","Fixture state.\n<operation-checkpoint>"+JSON.stringify({stage:"not-started",nextOwner:"lead",nextStep:"Fixture state"})+"</operation-checkpoint>");
+  },undefined,undefined,undefined,undefined,undefined,true);
+  f.channels.receive(message("old-action",originalText));
+  await f.app.poll();
+  await entering.promise;
+  const task=f.ledger.tasks()[0]!;
+  try{
+    f.channels.receive({...message("fresh-select",fresh),channel:"web",senderId:"console-operator",operatorTaskInput:{taskId:task.id,sessionId:"lead"}});
+    await f.app.poll();
+  }finally{release.resolve();}
+  await f.app.waitForWork();
+  assert.deepEqual(actions,[originalText,fresh]);
+  assert.equal(controls,0);
+});
+
+test("a declined or delayed acceptance reply cannot prevent the Lead from starting", {timeout:5000}, async t=>{
+  const reviewing=Promise.withResolvers<void>(), started=Promise.withResolvers<void>(), release=Promise.withResolvers<void>();
+  const f=await fixture(t, async (o,turn)=>{
+    if(o.role==="router") return result("router","",{action:"work",title:"Authorized action",instruction:"Run the official client.",operationGoal:"verified",estimateMinutes:4});
+    if(o.role==="review") return result("review","",{accepted:true,finalApproved:false,reason:"Fixture confirmed an outstanding user action."});
+    if(o.readOnlyProgress) return result("lead","",{action:"close",instruction:"Fixture stopped."});
+    started.resolve();
+    return result("lead","I started the task.\n<operation-checkpoint>"+JSON.stringify({stage:"not-started",nextOwner:"lead",nextStep:"Fixture ended."})+"</operation-checkpoint>");
+  },undefined,undefined,undefined,async(_o,turn)=>{
+    if(turn.currentFacts?.includes("Reply purpose: acceptance")){
+      reviewing.resolve(); await release.promise;
+      return result("reply-review","",{accepted:false,text:"",reason:"No unsupported ETA."});
+    }
+    return result("reply-review","",{accepted:true,text:turn.message,reason:"Fixture"});
+  });
+  f.channels.receive(message("work-with-rejected-ack","Start the authorized task"));
+  const poll=f.app.poll();
+  try{await Promise.all([reviewing.promise,started.promise,poll]);}finally{release.resolve();}
+  await f.app.waitForWork();
+  assert.ok(f.ledger.tasks()[0]?.sessions.work);
+  assert.ok(!f.sent.some(intent=>intent.id.endsWith(":ack")));
 });
