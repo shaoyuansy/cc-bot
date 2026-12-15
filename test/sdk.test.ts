@@ -396,7 +396,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     if (system.includes("You are Work")) {
       assert.doesNotMatch(current, /Relay the already recorded Work result/);
       const all = JSON.stringify(request.messages);
-      const intent = current.match(/call SendMessage to (cc-intake-[a-f0-9]+) with message (lead-intent:[a-f0-9-]+)/);
+      const intent = current.match(/call SendMessage to (cc-[a-f0-9]+) with message (lead-intent:[a-f0-9-]+)/);
       if (intent && !all.includes('toolu_work_intent_001')) {
         sentDuringExecution = true;
         return { type:"tool_use", id:"toolu_work_intent_001",name:"SendMessage",
@@ -469,6 +469,8 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
   const { eventPageSize, startConsole } = await import("../src/console/index.ts");
   let dashboard: Awaited<ReturnType<typeof startConsole>> | undefined;
   try {
+    await app.startRouter();
+    assert.equal(f.requests.length,0,"the resident SDK connects at startup without a model turn");
     channels.receive({
       channel: "fixture", conversationId: "fixture-room", messageId: "fixture-original",
       senderId: "operator", occurredAt: Date.now(), revision: "1", kind: "message",
@@ -515,7 +517,9 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     assert.ok(deliveryTrace.stages.some(event => event.kind === "review.input.received" && event.role === "review"));
     assert.ok(!deliveryTrace.stages.some(event => event.kind === "review.return.received" && event.role === "router"));
     assert.ok(deliveryTrace.stages.some(event => event.kind === "router.delivery.received" && event.role === "router"));
-    assert.ok(observed.every(event => event.traceId === deliveredStage.traceId));
+    assert.equal(observed.filter(event=>event.kind==="router.ready").length,1);
+    assert.ok(observed.filter(event=>event.kind!=="router.opening" && event.kind!=="router.ready")
+      .every(event => event.traceId === deliveredStage.traceId));
     const starts = observed.filter(event => event.kind === "model.response");
     assert.equal(starts.filter(event => event.role === "router").length, 1);
     assert.ok(starts.some(event => event.role === "work"));
@@ -750,6 +754,12 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
     const current = JSON.stringify(request.messages.at(-1));
     if (system.includes("You are Work")) {
       assert.doesNotMatch(current, /Relay the already recorded Work result/);
+      const intent=current.match(/call SendMessage to (cc-[a-f0-9]+) with message (lead-intent:[a-f0-9-]+)/);
+      if (current.includes("Address this review in the original task Lead") && intent && !all.includes("toolu_busy_router_intent")) {
+        enteredOriginalWork.resolve();
+        return {type:"tool_use",id:"toolu_busy_router_intent",name:"SendMessage",
+          input:{to:intent[1],message:intent[2],summary:"Lead delivery intent"},wait:releaseWork.promise};
+      }
       if (current.includes("Address this review in the original task Lead")) {
         assert.match(current, /review-handoff:[a-f0-9-]+/);
         assert.match(all, /Initial result preserved/);
@@ -762,6 +772,7 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
         enteredOriginalWork.resolve();
         return { type:"text",text:"Full verified result",wait:releaseWork.promise };
       }
+      if(all.includes("toolu_busy_router_intent")) return {type:"text",text:"Full verified result"};
       return { type:"text",text:"Initial result preserved" };
     }
     if (system.includes("You are a temporary reviewer")) {

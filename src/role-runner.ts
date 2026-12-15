@@ -23,6 +23,7 @@ export interface RoleResult {
   permissionDenials?: WorkPermissionDenial[];
   supplementInterruption?: "unknown-effect" | "refused";
   dispatchIntentSubmitted?: boolean;
+  nativeRelayAccepted?: boolean;
 }
 
 export class RoleRunError extends Error {
@@ -57,7 +58,7 @@ const providerAvailability = (error: string | undefined, status?: number | null)
     error === "authentication_failed" || error === "model_not_found" || error === "server_error" || error === "overloaded") return "unavailable" as const;
 };
 
-const nativePeerWaitMs = 30_000;
+export const nativePeerWaitMs = 30_000;
 const maxStandaloneDrainMs = 15 * 60_000;
 
 type ActiveSupplement = {
@@ -85,7 +86,7 @@ interface Pending {
   reject(error: unknown): void;
 }
 
-export function openRoleRunner(options: RoleRunOptions) {
+export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SDKUserMessage) => void) {
   const handle = openConversation(options);
   const readContext = () => handle.session.getContextUsage({ detail: "summary" });
   let pending: Pending | undefined;
@@ -133,6 +134,7 @@ export function openRoleRunner(options: RoleRunOptions) {
   const consume = async () => {
     try {
       for await (const event of handle.session) {
+        if (event.type === "user" && event.origin?.kind === "peer") observePeer?.(event);
         const turn = pending;
         if (event.type === "system" && event.subtype === "init") {
           sessionId = event.session_id;
@@ -379,6 +381,7 @@ export function openRoleRunner(options: RoleRunOptions) {
       });
     },
     initialization: () => handle.session.initializationResult(),
+    isClosed: () => !!closed,
     async close() {
       closeNow();
       await done;
