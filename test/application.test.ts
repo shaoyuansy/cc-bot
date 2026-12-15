@@ -1310,7 +1310,7 @@ test("a matched progress question resumes only its task Lead and does not execut
     assert.equal(options.resume, "assigned-lead");
     assert.equal(options.readOnlyProgress, true);
     assert.equal(turn.task, "assigned-task");
-    assert.match(turn.objective, /lead with the concrete blocker/i);
+    assert.match(turn.objective, /the exact missing input, output or record/i);
     return result("assigned-lead", "只读入口已有，缺的是 Bot 的查询权限。");
   });
   const m = message("original-progress", "Check the fixture");
@@ -1481,7 +1481,7 @@ test("a Lead blocking on verified authorized account access sends a concrete req
       return result("control",noisy + " The authorized account operator is not identified.");
     }
     if (!lookedUp) return result("lead","",{action:"control",instruction:"Check who can authorize the account"});
-    assert.match(turn.objective,/exact help needed/u);
+    assert.match(turn.objective,/the smallest input they can supply/u);
     return result("lead","",{action:"close",instruction:"Authorization incomplete",blockedReport:noisy,
       blockedSummary:{blocker:"The CLI starts, but authorization is incomplete.",
         ask:"Please identify the operator who can authorize the Bot's account.",
@@ -1663,7 +1663,7 @@ test("a late blocked-report receipt updates the task detail without re-opening o
   const f = await fixture(t, async ({role,readOnlyProgress,guidance}, turn) => {
     if (role === "router") return result("router","",{action:"work",title:"Synthetic read-only query",instruction:"Check the agreed interval"});
     if (role === "work" && !readOnlyProgress) {
-      assert.match(guidance ?? "", /trace the producing and consuming steps/);
+      assert.match(guidance ?? "", /Trace an observed error upstream/);
       queries++;
       return result("lead","Verified one observation; the current state is still unknown."
         + "\n<review-evidence>\nSource: fixture\nScope: agreed interval\nResponse: success; one matching record\n</review-evidence>");
@@ -1672,11 +1672,10 @@ test("a late blocked-report receipt updates the task detail without re-opening o
       assert.ok(turn.evidence?.some(x=>x.includes("Response: success; one matching record")));
       return result("review","",{accepted:true,finalApproved:false,reason:"Verified the scoped observation, not the current state."});
     }
-    assert.match(turn.objective, /specific missing record or upstream step/);
-    assert.match(turn.objective, /not attempted, returned no match, or was unavailable/);
-    assert.match(turn.objective, /lead with the supported finding/);
-    assert.match(turn.objective, /Do not retell the investigation step by step/);
-    assert.match(turn.objective, /do not retell the investigation step by step or volunteer internal handoffs/i);
+    assert.match(turn.objective, /what input is missing, why it matters/);
+    assert.match(turn.objective, /unattempted, empty or unavailable/);
+    assert.match(turn.objective, /give the verified finding and concrete blocker/);
+    assert.match(turn.objective, /Keep internal handoffs and evidence in the task/);
     return result("lead","",{action:"close",blockedSummary:{blocker:"Fixture blocked: the producer output wasn’t checked, so we cannot tell whether the value was generated."}});
   });
   f.channels.receive(message("fixture-readonly-source","Check the agreed interval"));
@@ -1711,8 +1710,8 @@ test("progress on a closed investigation does not recycle the old evidence reque
     if (options.role === "router") return result("router","",{action:"task_progress",taskId:"closed-investigation"});
     assert.equal(options.resume,"original-lead");
     assert.equal(options.readOnlyProgress,true);
-    assert.match(turn.objective,/name the exact missing input, output or record/i);
-    assert.match(turn.objective,/Do not claim an access limitation unless observed/);
+    assert.match(turn.objective,/the exact missing input, output or record/i);
+    assert.match(turn.objective,/the observed error and verified access limits/);
     assert.match(turn.currentFacts?.join("\n") ?? "",/validation log says the total field was missing/);
     assert.doesNotMatch(turn.currentFacts?.join("\n") ?? "",new RegExp(oldAsk));
     return result("original-lead",publicText+"\n<review-evidence>\nInternal transfer details\n</review-evidence>");
@@ -1790,7 +1789,7 @@ test("Thread Review uses the result ownership specialist and can repair wording 
     assert.equal(options.role,"review");
     reviews++;
     assert.deepEqual(options.agents?.["result-ownership-reviewer"]?.tools,["Read","Glob","Grep"]);
-    assert.match(options.guidance ?? "",/invoke the native result-ownership-reviewer only if a concrete remaining question/);
+    assert.match(options.guidance ?? "",/invoke the native result-ownership-reviewer only if a concrete remaining question/i);
     assert.match(options.guidance ?? "",/Do not delegate merely because/);
     assert.match(options.guidance ?? "",/Optional unrelated findings do not block this result/);
     assert.match(options.guidance ?? "",/fix requesterReply instead of reopening Work/);

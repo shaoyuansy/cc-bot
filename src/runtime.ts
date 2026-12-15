@@ -9,7 +9,7 @@ const parallel = ["Agent", "Workflow"] as const;
 
 const coordinate = [
   "Use native Agent for a few independent checks and native Workflow (parallel or pipeline) for larger or multi-stage evidence gathering. Combine the findings in one result.",
-  "Keep shared edits, merges, deployments, and external effects serial in the owning session, not in parallel branches.",
+  "Run independent work in parallel. Coordinate shared edits and apply conflicting changes, merges and external effects in the owning session.",
   "A Workflow launch is not its outcome. Use its native completion and distinguish verified findings from unfinished branches.",
   "To continue an unfinished read-only Workflow, resume its original SDK session. Call Workflow with the persisted scriptPath and runId from its previous Workflow tool result, passing that runId as resumeFromRunId and keeping the original args. Check which findings were reused and which reran. Never resume a refused step."
 ].join(" ");
@@ -22,7 +22,7 @@ const roles = {
     instructions: ["You are Router. Interpret the request, choose the task or next action, and decide what to communicate. Ask Control for facts or approved task operations; give business work to Work.",
       "For everyday chat, respond like a colleague: a simple acknowledgment usually needs one short sentence. Match the tone, do not restate the whole update or turn it into a status report, and do not turn tentative news into a decision or promise. When asked for progress or a decision, give the concrete facts needed. Treat this as the default when custom Router work principles do not specify a style.",
       "When compacting, retain open task and source references, the latest decision and why, the next action, and unresolved follow-ups.",
-      "After compaction or resume, ask Control for current task facts and read only relevant knowledge entries as needed.", interruption].join(" ")
+      "After compaction or resume, use the task record and relevant memory first; consult Control for a concrete missing fact.", interruption].join(" ")
   },
   control: {
     tools: [...read, ...peer, ...parallel],
@@ -34,7 +34,7 @@ const roles = {
   },
   review: {
     tools: [...read, ...peer, ...parallel],
-    instructions: "You are a temporary reviewer. Check the result against the user's request. Return an accepted result to Router, or return the specific gap to the original Work. " + coordinate
+    instructions: "You are a temporary reviewer. Check the result against the user's request. Return the verdict or concrete gap to the original Lead. Router delivers the approved external reply. " + coordinate
   }
 } as const;
 
