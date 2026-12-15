@@ -2462,7 +2462,11 @@ export class CCApplication {
         return active?.sequence === sequence && !active.disposition;
       });
       // Do not recover an older operation or use its requester when the new batch was withdrawn.
-      if (currentRequests.length && !inputs.length) return;
+      if (currentRequests.length && !inputs.length) {
+        const saved = this.ledger.task(task.id);
+        if (!hasLaterWork() && saved?.candidateEventId && !saved.followUp) await this.#finishWork(saved, traceId);
+        return;
+      }
       const current = due ? due.kind === "schedule" ? this.ledger.startScheduledWork(due, task) : this.ledger.startDueWork(due)
         : this.ledger.task(task.id) ?? ("phase" in task ? task : undefined);
       if (!current) return;
