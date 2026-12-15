@@ -5,6 +5,7 @@ export interface Turn {
   role?: Role;
   objective: string;
   assignmentHint?: string;
+  operationAttempt?: { prior:"active"|"expired"|"none"; request:"new-input"|"confirmation"|"internal"; expiresAt?:string };
   operatorPrinciples?: string;
   message: string;
   task?: string;
@@ -31,6 +32,7 @@ export function formatTurn(turn: Turn): string {
     ...(turn.task ? [tag("task", turn.task)] : []),
     ...(turn.operatorPrinciples === undefined ? [] : [tag("operator_work_principles", turn.operatorPrinciples)]),
     tag("message", turn.message),
+    ...(turn.operationAttempt ? [tag("operation_attempt", JSON.stringify(turn.operationAttempt))] : []),
     ...(turn.assignmentHint ? [tag("assignment_hint", turn.assignmentHint)] : []),
     ...section("current_facts", turn.currentFacts, "fact"),
     ...section("attachments", turn.attachments, "attachment"),

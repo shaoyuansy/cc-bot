@@ -1948,3 +1948,41 @@ for(const state of ["probe","waiting","verified"] as const)test("operation contr
   assert.equal(f.sent.some(s=>s.text==="Verified connection"),state==="verified");
   assert.ok(!f.sent.some(s=>s.text.includes("operation-checkpoint")));
 });
+
+test("a fresh native request no longer inherits an expired attempt's wait instruction", async t=>{
+  const id="expired-operation", fresh="Start the login";
+  let attempts=0;
+  const f=await fixture(t,async (o,turn)=>{
+    if(o.role==="router") return result("router","",{action:"ignore"});
+    if(o.role==="review") return result("review","",{accepted:true,finalApproved:false,reason:"fixture stops here"});
+    if(o.readOnlyProgress) return result("original-lead","",{action:"close",blockedSummary:{blocker:"Fixture stopped."}});
+    assert.equal(o.resume,"original-lead");
+    assert.equal(turn.message,fresh);
+    assert.deepEqual(turn.operationAttempt,{prior:"expired",request:"new-input",expiresAt:"2025-01-01T00:00:00.000Z"});
+    assert.match((turn.currentFacts??[]).join(" "),/fresh explicit request to start is not a repeat/);
+    assert.match((turn.history??[]).join(" "),/ended attempt; not a current instruction.*Do not start a second attempt/);
+    attempts++;
+    return result("original-lead","No result from test fixture.\n<operation-checkpoint>"+JSON.stringify({stage:"not-started",nextOwner:"lead",nextStep:"Fixture stopped."})+"</operation-checkpoint>");
+  },undefined,undefined,undefined,undefined,undefined,true);
+  const original=message("origin-expired","Use my own account and do not query business data.");
+  const scope=(entry:InboundMessage)=>({channel:entry.channel,conversationId:entry.conversationId,messageId:entry.messageId});
+  f.channels.receive(original);
+  await f.app.poll();
+  f.ledger.createTask({id,title:"Log in to the official client",source:scope(original)});
+  f.ledger.record(id,{kind:"operation-goal",goal:"verified"});
+  const old={...message("expired-instruction","Do not start a second attempt until I approve this code."),occurredAt:Date.parse("2024-12-31T23:55:00Z")};
+  f.channels.receive(old); await f.app.poll();
+  f.ledger.record(id,{kind:"add-source",source:scope(old),requirement:true});
+  f.ledger.record(id,{kind:"link-session",role:"work",sessionId:"original-lead"});
+  f.ledger.record(id,{kind:"start"});
+  f.ledger.record(id,{kind:"work-complete",sessionId:"original-lead",result:"Prior device challenge.",operation:{
+    stage:"started",nextOwner:"requester",nextStep:"Confirm the prior request.",receiptId:"fixture",
+    authorization:{verificationUrl:"https://example.test",userCode:"EXPIRED-FIXTURE",expiresAt:"2025-01-01T00:00:00.000Z",presentation:"originating-client"}
+  }});
+  f.ledger.record(id,{kind:"close",reason:"Expired."});
+  f.channels.receive({...message("fresh-operation",fresh),channel:"web",senderId:"console-operator",
+    operatorTaskInput:{taskId:id,sessionId:"original-lead"}});
+  await f.app.poll(); await f.app.waitForWork();
+  assert.equal(attempts,1);
+  assert.equal(f.ledger.tasks().length,1);
+});
