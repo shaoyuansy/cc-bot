@@ -285,7 +285,7 @@ function formatBlockedReply(decision: Decision | undefined): string | undefined 
 
 const assistanceContentGuide = "First check available sources. Ask for the smallest specific record, field, value or yes/no confirmation that resolves the gap. Identify the case and say what its answer will distinguish. This is not an ask for a general method: ask for an exact usable route only when access is the blocker. Keep the rest of the investigation with the Lead.";
 
-const externalAssistanceGuide = "Finish available checks first. External help requires an identified, reachable person. Use assist with the observed recipientRef or exact recipientName, concrete ask and deadline. Wait for a person only after confirmed delivery. For a real condition use follow_up. If no next action or reachable helper remains, choose close with blockedSummary; the host reports to the known owner or original requester without claiming the issue was fixed.";
+const externalAssistanceGuide = assistanceContentGuide + " External help requires an identified, reachable person. Use assist with the observed recipientRef or exact recipientName, concrete ask and deadline. Wait for a person only after confirmed delivery. For a real condition use follow_up. If no next action or reachable helper remains, choose close with blockedSummary; the host reports to the known owner or original requester without claiming the issue was fixed.";
 
 const replyJudgment = "Read the current message, cited context and prior outcomes together. Answer a direct question, request, needed confirmation or undelivered result. A new request or material change needs handling; a follow-on with nothing new generally needs no reply.";
 const dispatchGuide = [
