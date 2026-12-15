@@ -68,6 +68,7 @@ export const workPermissionEvidence =
 export interface SessionOptions {
   readOnlyProgress?: boolean;
   nativeReplyPeer?: boolean;
+  liveVerification?: boolean;
   replyReview?: boolean;
   reviewScope?: "outward";
   role: Role;
@@ -92,7 +93,7 @@ export interface SessionOptions {
 }
 
 export function buildSessionOptions({
-  role, workspace, dataDir, model, effort, resume, forkSession, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, threadSend, readOnlyProgress, nativeReplyPeer, replyReview, reviewScope, resources, hooks, agents, guidance
+  role, workspace, dataDir, model, effort, resume, forkSession, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, threadSend, readOnlyProgress, nativeReplyPeer, liveVerification, replyReview, reviewScope, resources, hooks, agents, guidance
 }: Omit<SessionOptions, "input">): Options {
   if (!isAbsolute(workspace) || !isAbsolute(dataDir)) {
     throw new TypeError("workspace and dataDir must be absolute paths");
@@ -102,6 +103,7 @@ export function buildSessionOptions({
     ? loadGitHubReadCredential(githubReadTokenFile) : undefined;
   const profile = roles[role];
   const outwardOnly = replyReview || reviewScope === "outward";
+  const verificationTools = ["Read","Glob","Grep","Bash",...(nativeReplyPeer ? ["SendMessage"] : [])];
   const secretReadRules = githubReadTokenFile && isAbsolute(githubReadTokenFile)
     ? ["Read", "Edit", "Write", "Grep"].map(tool => tool + "(//" + githubReadTokenFile.replaceAll("\\", "/").replace(/^\/+/, "") + ")")
     : [];
@@ -109,7 +111,7 @@ export function buildSessionOptions({
     ? "You are the original Thread teammate in a send-only turn. Use your own conversation history to write the peer handoff. Call native SendMessage to the specified teammate. Do not repeat the operation or request tools other than SendMessage."
     : relayOnly
     ? "You are " + ({work:"Lead",review:"Review",control:"Control",router:"Router"} as const)[role] + "'s internal publisher. The application selected the internal recipient. Call SendMessage with the supplied recipient and handoff reference, then stop after the native tool result."
-    : [outwardOnly ? "You are the independent outward reply reviewer. Review only the proposed outward text against the supplied facts. Return your structured verdict. Do not execute work or communicate with the channel." : readOnlyProgress ? "You are the task Lead answering one progress inquiry using the recorded task facts. Do not execute work or communicate externally. Return the reply text." : profile.instructions, githubCredential
+    : [outwardOnly ? "You are the independent outward reply reviewer. Review only the proposed outward text against the supplied facts. Return your structured verdict. Do not execute work or communicate with the channel." : liveVerification ? "You are the task Lead checking current evidence with the authorized read-only source. Do not change the system, start login or repeat the original action." : readOnlyProgress ? "You are the task Lead answering one progress inquiry using the recorded task facts. Do not execute work or communicate externally. Return the reply text." : profile.instructions, githubCredential
       ? "Use the native GitHub tools directly for file, Issue, PR and Actions evidence in the authorized repository. Use them if the local workspace has no checkout or a shell command cannot run. Distinguish an actual GitHub response from a local permission denial. Cite the record; a build alone is not deployment evidence."
       : undefined, guidance].filter(Boolean).join("\n");
   return {
@@ -122,8 +124,8 @@ export function buildSessionOptions({
     ] } },
     ...(!outwardOnly && resources && { additionalDirectories: resources.additionalDirectories, plugins: resources.plugins, skills: resources.skills }),
     systemPrompt: { type: "preset", preset: "claude_code", append: instructions },
-    tools: outwardOnly ? (nativeReplyPeer ? ["SendMessage", "StructuredOutput"] : ["StructuredOutput"]) : relayOnly ? ["SendMessage"] : readOnlyProgress ? (nativeReplyPeer ? ["Agent", "SendMessage"] : ["Agent"]) : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
-    allowedTools: outwardOnly ? (nativeReplyPeer ? ["SendMessage"] : []) : relayOnly ? ["SendMessage"] : readOnlyProgress ? (nativeReplyPeer ? ["Agent", "SendMessage"] : ["Agent"]) : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel),
+    tools: outwardOnly ? (nativeReplyPeer ? ["SendMessage", "StructuredOutput"] : ["StructuredOutput"]) : relayOnly ? ["SendMessage"] : liveVerification ? verificationTools : readOnlyProgress ? (nativeReplyPeer ? ["Agent", "SendMessage"] : ["Agent"]) : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
+    allowedTools: outwardOnly ? (nativeReplyPeer ? ["SendMessage"] : []) : relayOnly ? ["SendMessage"] : liveVerification ? verificationTools : readOnlyProgress ? (nativeReplyPeer ? ["Agent", "SendMessage"] : ["Agent"]) : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel),
       ...(githubCredential ? githubReadTools.map(tool => `mcp__${githubReadServer}__${tool}`) : [])],
     ...(githubCredential && {
       mcpServersDelivery: "initialize", // Keep HTTP credentials out of argv and the subprocess environment.

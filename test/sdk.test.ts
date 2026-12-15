@@ -1358,11 +1358,11 @@ test("native outward review cannot approve a different draft than Lead selected"
   } finally {await app.close();store.close();ledger.close();}
 });
 
-for (const [kind,reviewAccepted] of [["progress",true],["progress",false],["task-message",true]] as const)
+for (const [kind,reviewAccepted] of [["progress",true],["progress",false],["task-message",true],["verification",true]] as const)
 test("native outward review returns directly to the original Lead turn: " + kind + " " + reviewAccepted, {timeout:45000}, async t => {
   const question="Did the fixture sign in?", draft="The fixture signed in.", approved="The previous attempt signed in; the current account was not checked.";
   const verdict={accepted:reviewAccepted,text:reviewAccepted?approved:"",reason:"Distinguish the historical attempt from the current account."};
-  let sawDraft=false,sawVerdict=false;
+  let sawDraft=false,sawVerdict=false,sawFreshEvidence=false;
   const f=await fixture(t,request=>{
     const sys=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1)),all=JSON.stringify(request.messages);
     if(last.includes("Structured output provided successfully"))return {type:"text",text:"Recorded."};
@@ -1374,7 +1374,14 @@ test("native outward review returns directly to the original Lead turn: " + kind
       return {type:"tool_use",id:"toolu_native_outward_verdict",name:"SendMessage",
         input:{to:lead,message:"reply-verdict:"+ref+"\n"+JSON.stringify(verdict),summary:"Independent outward review"}};
     }
-    if(sys.includes("task Lead answering one progress inquiry")&&sys.includes("reply-draft:")){
+    if((sys.includes("task Lead answering one progress inquiry")||sys.includes("task Lead checking current evidence"))&&sys.includes("reply-draft:")){
+      if(kind==="verification"&&!all.includes("toolu_fixture_current_status")){
+        assert.ok(request.tools?.some(tool=>tool.name==="Bash"));
+        assert.ok(!request.tools?.some(tool=>["Write","Edit"].includes(tool.name)));
+        return {type:"tool_use",id:"toolu_fixture_current_status",name:"Bash",
+          input:{command:process.platform==="win32"?"echo fixture-current-status":"printf '%s' fixture-current-status",description:"Read fixture's current status"}};
+      }
+      if (kind==="verification"&&last.includes("fixture-current-status")) sawFreshEvidence=true;
       if(last.includes("Distinguish the historical attempt")){
         sawVerdict=true;
         assert.ok(all.includes(question),"the original requester input is still in the open turn");
@@ -1389,7 +1396,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
         input:{to,message:ref+"\n"+JSON.stringify({candidate:draft,route:"current"}),summary:"Draft for independent review"}};
     }
     if(last.includes("lead-dispatch:")) return {type:"tool_use",id:"toolu_native_no_reply",name:"StructuredOutput",input:{action:"ignore"}};
-    return {type:"tool_use",id:"toolu_native_progress",name:"StructuredOutput",input:{action:kind==="progress"?"task_progress":"task_message",taskId:"native-progress-original"}};
+    return {type:"tool_use",id:"toolu_native_progress",name:"StructuredOutput",input:{action:kind==="progress"?"task_progress":kind==="verification"?"task_verify":"task_message",taskId:"native-progress-original"}};
   });
   const {CCApplication}=await import("../src/application.ts");
   const {ChannelGateway,ChannelStore}=await import("../src/channels/index.ts");
@@ -1403,12 +1410,14 @@ test("native outward review returns directly to the original Lead turn: " + kind
   try {
     const source={channel:"fixture",conversationId:"room",messageId:"original-request"};
     ledger.createTask({id:"native-progress-original",title:"Fixture sign-in",source});
+    if(kind==="verification")ledger.record("native-progress-original",{kind:"close",reason:"Original attempt ended."});
     channels.receive({...source,messageId:"progress",replyTo:"original-request",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:question});
     await app.poll();await app.waitForControl();
     assert.ok(sawDraft&&sawVerdict);
     assert.equal(sent.length,reviewAccepted?1:0);
     if(reviewAccepted)assert.deepEqual({text:sent[0]?.text,replyTo:sent[0]?.replyTo},{text:approved,replyTo:"progress"});
-    assert.equal(ledger.task("native-progress-original")?.phase,"queued");
+    assert.equal(ledger.task("native-progress-original")?.phase,kind==="verification"?"closed":"queued");
+    if(kind==="verification")assert.ok(sawFreshEvidence,"a native read was actually completed before drafting");
     assert.ok(!f.requests.some(r=>JSON.stringify(r.messages).includes("Speak directly to your teammate from this original session.")));
   } finally {await app.close();store.close();ledger.close();}
 });
