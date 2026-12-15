@@ -823,7 +823,7 @@ export class CCApplication {
           schema: { ...reviewDispositionSchema, properties: { ...reviewDispositionSchema.properties,
             action: { enum: savedResultNeedsReview ? ["review", "control", "close", "follow_up", "assist"]
               : ["work", "control", "close", "follow_up", "assist"] } } },
-          guidance: "You own this ledger breakpoint. Choose a concrete next execution step, a named assistance request, a real future dependency with owner and time, or closure with a truthful reason. Ask Control only for a missing fact needed to decide. A status reply or saying checked does not resolve a breakpoint. The Host applies the chosen action; do not perform side effects in this decision turn."
+          guidance: "Own the decision for this task, not just this notice. Read the original request, subsequent task messages, and the verified results from previous attempts before deciding. Continue any authorized step that can advance the goal; ask Control only for a specific missing fact. When there is no executable next step or real future dependency, choose close with blockedSummary: what the prior attempts established, the actual blocker and exactly what would let the task continue, if anything. Report it once in plain language, not as an internal ledger notice or a generic no-progress update. The Host applies the decision; do not perform side effects in this decision turn. " + blockedReplyGuide
         });
         const output = result.output;
         decision = savedResultNeedsReview && output && typeof output === "object" && "action" in output && output.action === "review"
@@ -952,6 +952,13 @@ export class CCApplication {
     const originalQueueSource = notice.kind === "interruption" && task?.interruption?.detail === untrackedQueuedDetail && task.source;
     const originalQueueRequest = originalQueueSource && this.channels.store.message(
       originalQueueSource.channel, originalQueueSource.conversationId, originalQueueSource.messageId, true);
+    const linkedInputs = task ? [task.source, ...task.sources.slice(-6), ...task.requirementSources?.slice(-6) ?? []].flatMap(ref => {
+      const entry = ref && this.channels.store.message(ref.channel, ref.conversationId, ref.messageId, true);
+      return entry && !entry.disposition && !entry.message.own ? [entry] : [];
+    }) : [];
+    const taskHistory = [...new Map(linkedInputs.map(entry => [entry.sequence, entry])).values()]
+      .sort((a,b) => a.sequence - b.sequence)
+      .map(entry => JSON.stringify({ source: sourceOf(entry), text: entry.message.text.slice(0, 1600) }));
     const turn: Turn = {
       objective: savedResultNeedsReview
         ? "There is an existing Work result with no independent Review verdict. Choose review to give that exact result to Review. Do not rerun Work, repeat prior effects, or deliver it on your own. If evidence is missing, ask Control, record a real dependency, or close with a truthful reason."
@@ -967,6 +974,7 @@ export class CCApplication {
         ? "Keep this task and its verified results. Do not retry, resume, or delegate the refused step. Choose Work only for a specifically identified, independently authorized step unrelated to the refusal. If no independently authorized work remains, follow the external-assistance disposition: " + externalAssistanceGuide
         : "Act on this due item. If any step can be executed or checked now, delegate it to Work or Control now. Wait only for a concrete future event that can change the evidence or enable an action. A missing historical record, unchanged facts, or a later clock time alone does not justify another check. " + externalAssistanceGuide,
       message: JSON.stringify(notice),
+      history: taskHistory,
       evidence: [...(notice.kind === "interruption" && notice.reason === "review-requirements-changed" && task
         ? [task.source, ...task.requirementSources ?? []].flatMap(ref => {
           const record = ref && this.channels.store.message(ref.channel, ref.conversationId, ref.messageId, true);
@@ -976,6 +984,8 @@ export class CCApplication {
           ["Original request: " + JSON.stringify(originalQueueRequest.message.text.slice(0, 1600)), requestReference(originalQueueRequest)] : []),
         ...(notice.kind === "interruption" && notice.reason === "reply-review-rejected" && task?.interruption?.detail
           ? ["Independent reply review finding: " + task.interruption.detail] : []),
+        ...(task?.interruption?.detail && !assistanceGap && notice.kind === "interruption" && notice.reason !== "reply-review-rejected"
+          ? ["Observed interruption: " + task.interruption.detail] : []),
         ...(assistanceGap?.detail ? ["Assistance audit finding: " + assistanceGap.detail] : []),
         ...(assistanceReceipt ? ["Recorded assistance receipt: " + JSON.stringify(this.#receiptEvidence(assistanceReceipt))] : []),
         ...(task?.work ? ["Latest Work findings: " + task.work.result] : []),
@@ -1021,7 +1031,11 @@ export class CCApplication {
       if (!this.#recordPatrolRejection(notice, error)) throw error;
       return notice;
     }
-    if (!this.#available() || !decision || (notice.kind !== "schedule" && !this.ledger.currentDueTask(notice))) return notice;
+    if (!this.#available() || (notice.kind !== "schedule" && !this.ledger.currentDueTask(notice))) return notice;
+    if (!decision) {
+      this.#stopUnchangedPatrol(notice, task);
+      return notice;
+    }
     const blockedReport = formatBlockedReply(decision);
     if (assistanceGap && task && notice.kind === "interruption") {
       if (this.ledger.task(task.id)?.interruption?.eventId !== assistanceGap.eventId) {
@@ -1039,7 +1053,10 @@ export class CCApplication {
       // Acknowledging, rescheduling, or requesting a resend does not settle an unknown receipt.
       return notice;
     }
-    if (decision.action === "control") return;
+    if (decision.action === "control") {
+      this.#stopUnchangedPatrol(notice, task);
+      return notice;
+    }
     if (savedResultNeedsReview && notice.kind === "interruption") {
       if (decision.action === "review") {
         const pending = this.ledger.currentDueTask(notice);
@@ -1070,9 +1087,13 @@ export class CCApplication {
     }
     else if (task && decision.action === "close") {
       if (blockedReport) {
-        const closed = await this.#reportAssistanceBlocker(task, blockedReport, notice.id, undefined, decision.instruction, decision.blockedOwnerRef,
-          notice.kind === "schedule" ? undefined : notice, undefined, !!owner);
-        if (closed && notice.kind === "schedule") this.ledger.acknowledgeDue(notice);
+        try {
+          const closed = await this.#reportAssistanceBlocker(task, blockedReport, notice.id, undefined, decision.instruction, decision.blockedOwnerRef,
+            notice.kind === "schedule" ? undefined : notice, undefined, !!owner);
+          if (closed && notice.kind === "schedule") this.ledger.acknowledgeDue(notice);
+        } catch (error) {
+          if (!replyReviewRejected(error) || !this.#stopUnchangedPatrol(notice, task)) throw error;
+        }
         return notice;
       }
       const reason = decision.instruction?.trim() || decision.text?.trim();
@@ -1093,11 +1114,31 @@ export class CCApplication {
     else if (task?.source && decision.action === "assist" && decision.assistance) {
       await this.#assist(task, task.source, decision.assistance, notice.id + ":assistance", undefined, undefined, undefined, !!owner);
     }
-    else if (task?.source && decision.action === "reply" && decision.text)
-      await this.#reply(task.source, decision.text, notice.id, task, false, undefined, notice.id,
-        undefined, undefined, false, false, undefined, false, owner ? task : undefined);
+    else if (task?.source && decision.action === "reply" && decision.text) {
+      try {
+        await this.#reply(task.source, decision.text, notice.id, task, false, undefined, notice.id,
+          undefined, undefined, false, false, undefined, false, owner ? task : undefined);
+      } catch (error) {
+        if (!replyReviewRejected(error) || !this.#stopUnchangedPatrol(notice, task)) throw error;
+        return notice;
+      }
+    }
     if (notice.kind === "schedule") this.ledger.acknowledgeDue(notice);
+    else if (decision.action !== "assist") this.#stopUnchangedPatrol(notice, task);
     return notice;
+  }
+
+  #stopUnchangedPatrol(notice: DueNotice, previous: Task | undefined): boolean {
+    if (!this.#available() || notice.kind !== "interruption" || notice.reason === "unreviewed-result" || !previous) return false;
+    const current = this.ledger.currentDueTask(notice);
+    if (!current || current.requirementEventId !== previous.requirementEventId ||
+        current.work?.eventId !== previous.work?.eventId || current.followUp?.eventId !== previous.followUp?.eventId) return false;
+    // No resolution is not an acknowledgement. Preserve the visible breakpoint and do not
+    // ask the model to decide the same event again every minute without any new evidence.
+    this.ledger.suspendDue(notice, "no-progress");
+    this.#event("patrol.stalled", "No new action or evidence; the breakpoint remains open without repeated model calls",
+      current.sessions.work ? "work" : "router", current.id, undefined, { state:"failed", traceId:notice.id });
+    return true;
   }
 
   async #reportEstimate(notice: EstimateDue, at?: string) {

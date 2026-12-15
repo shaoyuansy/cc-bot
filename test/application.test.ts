@@ -582,7 +582,8 @@ test("review failure preserves the task and notifies the original Lead without d
   assert.equal(notice?.taskId, task?.id);
   assert.equal(notices.length, 1);
   assert.equal(await f.app.poll(), 0);
-  assert.equal(f.ledger.nextDue()?.id, notice?.id, "Ignoring a missing review must not consume the breakpoint");
+  assert.equal(f.ledger.nextDue(), undefined, "The same disconnected review is not polled again without progress");
+  assert.deepEqual(f.ledger.task(task!.id)?.interruption, task?.interruption, "The unresolved review remains visible");
   assert.deepEqual(workRuns, [undefined]);
   assert.equal(reviewRuns, 2, "retry only the native handoff; never retry execution");
 });
@@ -861,6 +862,78 @@ test("a quoted permission retry checks current access without resuming a denied 
   assert.equal(workRuns, 1);
   assert.equal(f.sent.at(-1)?.replyTo, "retry");
   assert.match(f.sent.at(-1)?.text ?? "", /Workspace metadata is readable/);
+});
+
+test("Lead uses linked request history to report the concrete blocker once via the reviewed reply path", async t => {
+  const taskId = "contextual-patrol-blocker";
+  const source = {channel:"fixture",conversationId:"test-room",messageId:"patrol-original"};
+  const update = {...source,messageId:"patrol-update"};
+  const draft = "The portal accepted your confirmation, but the client has no usable session.";
+  let notices=0, replyReviews=0;
+  const f=await fixture(t,async (options,turn)=>{
+    assert.equal(options.role,"work");
+    assert.equal(options.resume,"task-lead");
+    assert.match(options.guidance??"",/original request, subsequent task messages, and the verified results/);
+    assert.match(turn.history?.join(" ")??"",/Verify the connection.*I approved it in the portal/);
+    assert.ok(turn.evidence?.includes("Latest Work findings: The client reported no usable session."));
+    assert.ok(turn.evidence?.includes("Observed interruption: The original client stopped."));
+    notices++;
+    return result("task-lead","",{action:"close",instruction:"No usable client session",blockedSummary:{blocker:draft,ask:""}});
+  },undefined,undefined,undefined,async (options,turn)=>{
+    assert.equal(options.role,"review");
+    assert.equal(turn.message,draft);
+    replyReviews++;
+    return result("reply-review","",{accepted:true,text:draft,reason:"Specific and supported by the recorded facts."});
+  });
+  for (const m of [message(source.messageId,"Verify the connection"),message(update.messageId,"I approved it in the portal")]) {
+    f.channels.receive(m);
+    f.channels.acknowledge([f.channels.nextBatch(1)[0]!.sequence]);
+  }
+  f.ledger.createTask({id:taskId,title:"Connection",source});
+  f.ledger.record(taskId,{kind:"add-source",source:update,requirement:true});
+  f.ledger.record(taskId,{kind:"start"});
+  f.ledger.record(taskId,{kind:"work-complete",sessionId:"task-lead",result:"The client reported no usable session."});
+  f.ledger.record(taskId,{kind:"interrupted",reason:"disconnected",detail:"The original client stopped."});
+  await f.app.patrol("2030-01-01T00:00:00Z");
+  await f.app.patrol("2030-01-01T00:01:00Z");
+  assert.equal(notices,1);
+  assert.equal(replyReviews,1);
+  assert.deepEqual(f.sent.map(m=>[m.replyTo,m.text]),[[source.messageId,draft]]);
+  assert.equal(f.ledger.task(taskId)?.phase,"closed");
+  assert.equal(f.ledger.task(taskId)?.delivery,undefined);
+});
+
+for (const verdict of ["empty", "reply-rejected"] as const)
+test("ledger stops waking the same unresolved interruption without progress: "+verdict, async t => {
+  const taskId = "repeated-interruption";
+  const source = { channel:"fixture", conversationId:"test-room", messageId:"original-loop" };
+  let checks=0, reviews=0;
+  const f = await fixture(t, async (options, turn) => {
+    assert.equal(options.role,"work");
+    assert.equal(options.resume,"original-loop-lead");
+    assert.match(turn.objective,/Act on this due item/);
+    checks++;
+    return result("original-loop-lead","No response requested.",verdict==="empty"?undefined:{action:"reply",text:"No response requested."});
+  }, undefined, undefined, undefined, async () => {
+    reviews++;
+    return result("reply-review","",{accepted:false,text:"",reason:"No new result or useful next step."});
+  });
+  f.channels.receive(message(source.messageId,"Start the operation"));
+  f.channels.acknowledge([f.channels.nextBatch(1)[0]!.sequence]);
+  f.ledger.createTask({id:taskId,title:"Operation",source});
+  f.ledger.record(taskId,{kind:"link-session",role:"work",sessionId:"original-loop-lead"});
+  f.ledger.record(taskId,{kind:"interrupted",reason:"disconnected",detail:"Original operation disconnected."});
+  const before = f.ledger.task(taskId)!;
+  await f.app.patrol("2030-01-01T00:00:00Z");
+  await f.app.patrol("2030-01-01T00:01:00Z");
+  assert.equal(checks,1);
+  assert.equal(reviews,verdict==="empty"?0:1);
+  assert.equal(f.sent.length,0);
+  assert.deepEqual(f.ledger.task(taskId)?.interruption,before.interruption);
+  assert.equal(f.ledger.nextDue("2030-01-01T00:02:00Z"),undefined);
+  f.ledger.record(taskId,{kind:"interrupted",reason:"disconnected",detail:"A different interruption with new evidence."});
+  await f.app.patrol("2030-01-01T00:03:00Z");
+  assert.equal(checks,2,"a different breakpoint can still wake the Lead");
 });
 
 test("a missing review disposition is recorded once and patrol resumes the saved result", async t => {
