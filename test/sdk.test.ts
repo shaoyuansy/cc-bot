@@ -855,3 +855,14 @@ test("native Review invokes the read-only result ownership specialist", {timeout
   assert.ok(returned,"the finding went back to the parent Review");
   assert.equal(reply,"Return one specific next check to this task's Lead.");
 });
+
+
+test("native Lead result points to the same transcript entry used by the task UI", {timeout:40000}, async t => {
+  const {runRole}=await import("../src/role-runner.ts");
+  const {nativeSessionPage}=await import("../src/console/web-sessions.ts");
+  const f=await fixture(t,()=>({type:"text",text:"Verified result\n<lead-verified>One concrete check</lead-verified>"}));
+  const result=await runRole({...f,role:"work"},{objective:"Check a result",message:"Report the finding"});
+  const page=await nativeSessionPage({dataDir:f.dataDir,sessionId:result.sessionId,active:false,role:"work",query:new URLSearchParams()});
+  assert.ok(result.transcriptEntryId);
+  assert.equal(page?.items.find(row=>row.id===result.transcriptEntryId)?.text,"Verified result");
+});

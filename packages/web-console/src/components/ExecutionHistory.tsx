@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { ApiError, type Message } from '../api';
 import { dateTime } from '../hooks';
 import { useExecutionStream } from '../useExecutionStream';
+import { showsTaskConclusion } from '../task-conclusion';
 import { TaskTokenUsage } from './TaskTokenUsage';
 import { ExecutionSearch } from './ExecutionSearch';
 import { AgentProgress } from './AgentProgress';
@@ -18,7 +19,7 @@ const emptyWithConclusion = <></>;
 const HistoryMessageList = memo(MessageList);
 
 // 聊天与任务共用连续执行流、提交等待和版本冲突处理。
-export function ExecutionHistory({ endpoint, router = false, sessionKind, commitStatusTarget, status, taskTitle, taskState, controlsTarget, conclusion, conclusionDuration, tokenTarget, taskError, taskRetry, refreshAfterInput, inputPreviews, onInputsRecorded }: { refreshAfterInput?: string; inputPreviews?: Message[]; onInputsRecorded?: (requestIds: Set<string>) => void; tokenTarget?: HTMLElement | null; taskError?: Error | null; taskRetry?: () => void; conclusionDuration?: string | null; conclusion?: string | null; taskTitle?: string; taskState?: string; endpoint: string; router?: boolean; sessionKind?: 'router'; commitStatusTarget?: HTMLElement | null; status?: string; controlsTarget?: HTMLElement | null }) {
+export function ExecutionHistory({ endpoint, router = false, sessionKind, commitStatusTarget, status, taskTitle, taskState, controlsTarget, conclusion, conclusionEntryId, conclusionDuration, tokenTarget, taskError, taskRetry, refreshAfterInput, inputPreviews, onInputsRecorded }: { refreshAfterInput?: string; inputPreviews?: Message[]; onInputsRecorded?: (requestIds: Set<string>) => void; tokenTarget?: HTMLElement | null; taskError?: Error | null; taskRetry?: () => void; conclusionDuration?: string | null; conclusionEntryId?: string; conclusion?: string | null; taskTitle?: string; taskState?: string; endpoint: string; router?: boolean; sessionKind?: 'router'; commitStatusTarget?: HTMLElement | null; status?: string; controlsTarget?: HTMLElement | null }) {
   const routerPage = sessionKind === 'router';
   const query = useExecutionStream(endpoint, routerPage ? 30 : undefined);
   const [focusRecord, setFocusRecord] = useState<{id: string; version: number; scope: string}>();
@@ -95,13 +96,11 @@ export function ExecutionHistory({ endpoint, router = false, sessionKind, commit
   // Result messages already carry each committed conclusion, including long paged bodies.
   // Keep the footer only as a fallback for older histories without result messages.
   const footer = useMemo(() => {
-    const lastMessage = committed.at(-1);
-    const duplicateConclusion = committed.some(message => message.kind === 'task-result') || lastMessage?.role === 'assistant' && lastMessage.kind !== 'thinking'
-      && !lastMessage.truncated && lastMessage.text.trim() === conclusion?.trim();
+    const duplicateConclusion = showsTaskConclusion(committed, conclusion, conclusionEntryId);
     return hasConclusion && !duplicateConclusion && <article className="message message-assistant task-final-conclusion" aria-label="最后结论">
       {conclusionDuration && <div className="task-conclusion-label">{conclusionDuration}</div>}<div className="message-body"><Markdown text={conclusion || ''} /></div>
     </article>;
-  }, [committed, hasConclusion, conclusion, conclusionDuration]);
+  }, [committed, hasConclusion, conclusion, conclusionEntryId, conclusionDuration]);
   return <div className={`execution-history${router && (!query.data?.items.length || blocked) ? ' execution-history-empty' : ''}${sessionEmpty || readFailed ? ' session-records-empty' : ''}${readFailed ? ' execution-read-failed' : ''}`}>
     {tokenTarget && createPortal(<TaskTokenUsage usage={!blocked && query.data?.status === 'ready' ? query.data.tokenUsage : undefined} error={query.error || taskError} stale={!blocked && !!query.data?.tokenUsage} onRetry={query.error ? latest : taskRetry ?? latest} />, tokenTarget)}
     {controlsTarget === undefined ? controls : controlsTarget ? createPortal(controls, controlsTarget) : null}

@@ -18,6 +18,7 @@ import type { PeerPublisherProgress, RoleRunOptions, RoleResult } from "./role-r
 import { workPermissionEvidence, type Role } from "./runtime.ts";
 import type { RouterMemoryChange } from "./knowledge/index.ts";
 import { formatRoleGuidance, formatTurn } from "./turn.ts";
+import { workCompletion } from "./work-result.ts";
 import { reviewAgents } from "./review/roles.ts";
 import type { RolePrinciple, Turn } from "./turn.ts";
 
@@ -289,28 +290,6 @@ const diagnosisGuide = "When the requested diagnosis goes beyond the immediate e
 const workGuide = "As task Lead, own the whole assignment. You may work directly or delegate independent slices inside this same task with native Agent or Workflow. Decide yourself what verification this task needs and whether it needs independent Review. Verify completion before any final delivery. If you decide that your completed verification is sufficient and independent Review is not needed, end with a separate line <lead-verified>record what you verified and the observed outcome</lead-verified>. Put only the requester-facing result above that line. If independent Review is needed or verification is incomplete, omit that marker. Supply the concrete checks and their observed results or file references to Review on a separate final line <review-evidence>internal evidence</review-evidence>. Do not add these details to the requester-facing result. Router provides only channel delivery and its receipt. On continuation, combine the linked requirements, the prior Work report and the recorded tool results in the original session. Reuse existing evidence before querying again. For external-query claims preserve the source, scope or time window, and a minimal redacted excerpt or task-local evidence file so Review can check it without repeating the query. Attach that evidence in the same candidate: redact sensitive values, preserve the original response status and the relevant response fields, and distinguish an empty result from a query that did not run. The review-evidence block can span multiple lines. A successful authorized query establishes that the Lead could access that source; a missing Review copy is an internal handoff gap, not a request for requester access. Say when a claim has no underlying record. When a shared convention affects your execution or verification, cite the relevant memory entry and report the environment or resource actually used with the evidence that confirms it. "
   + scopedSamples + " " + diagnosisGuide + " " + diagnosticReplyGuide + " " + approvalEvidenceGuide + " " + workArtifactGuide;
 const reviewGuide = "Judge the Work result against the original request and linked requirement updates. The assigned Work instruction describes this run; it does not replace the task's acceptance criteria. This review happens before any final Router delivery. Assess the proposed response or artifact now; Router sends it and verifies the receipt after approval. If Work itself was assigned an external action, check its evidence and flag it if incomplete. " + requesterReplyGuide + " If a finished result has useful private verification detail, preserve that in the review reason and return a clean requesterReply for final delivery rather than forwarding the notes. " + scopedSamples + " Open the reported artifacts or evidence needed to check the result. If you approve a work artifact for delivery, return artifact with the exact task-relative path and kind of the file you checked. If unacceptable, return only the unmet acceptance condition, the observation that shows it is unmet, and the smallest change and retest needed. Do not reopen checks already supported by this candidate. Do not contact the channel. Use the native Agent tool to invoke only the relevant official specialists for code changes (a PR is not needed). When an authorized query ran but its response was not handed over, request the specific recorded response or task-local evidence from the original Lead, not access from the requester. Reject for missing evidence only when there is a concrete check or evidence transfer still possible. If the original response is unavailable and no new authorized check can close the gap, accept only the supported partial findings with finalApproved false; do not hand back the same missing evidence again or suggest that access was denied. Do not request a repeat of any denied operation. When execution or acceptance depends on shared conventions, invoke memory-use-reviewer with the recorded Work-time memory basis and execution evidence. For investigation, progress, partial results, blockers, or external assistance, invoke the native result-ownership-reviewer in this Thread with the request, observed work, and candidate reply. It checks whether Work took available next steps, whether uncertainty is backed by a specific gap, and whether the reply shifts responsibility. If only the wording is wrong and evidence is sufficient, fix requesterReply for delivery rather than reopening Work; for actual missing work, return the smallest actionable next check. Independent checks can run in parallel; synthesize one evidence-based verdict. Never treat a missing memory read as proof of a violation. " + diagnosisGuide + " " + approvalEvidenceGuide;
-
-function workCompletion(text: string, allowLeadVerification = true): { result: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string } {
-  let result = text, artifact: WorkArtifact | undefined, leadVerification: string | undefined, reviewEvidence: string | undefined;
-  const marker = /(?:^|\r?\n)(?:<(review-evidence)>((?:(?!<\/?review-evidence>)[\s\S])*)<\/review-evidence>|<(work-artifact|lead-verified)>([^\r\n]*)<\/\3>)\s*$/u;
-  for (let found = marker.exec(result); found; found = marker.exec(result)) {
-    result = result.slice(0, found.index).trimEnd();
-    if (found[1] === "review-evidence") {
-      reviewEvidence ??= found[2]!.trim() || undefined;
-      continue;
-    }
-    if (found[3] === "lead-verified") {
-      if (allowLeadVerification) leadVerification ??= found[4]!.trim() || undefined;
-      continue;
-    }
-    try {
-      const value = JSON.parse(found[4]!) as Partial<WorkArtifact> | null;
-      if (typeof value?.name === "string" && value.name && (value.kind === "image" || value.kind === "file"))
-        artifact ??= { name: value.name, kind: value.kind };
-    } catch {}
-  }
-  return { result, ...(artifact && { artifact }), ...(leadVerification && result.trim() && { leadVerification }), ...(reviewEvidence && { reviewEvidence }) };
-}
 
 const workControlAgent = "control-facts";
 const reviewReturnDisconnected = "Router did not receive the saved review result.";
@@ -2118,7 +2097,7 @@ export class CCApplication {
         this.ledger.record(task.id, {kind:"link-session",role:"work",sessionId:result.sessionId});
         completed = this.ledger.record(task.id, {id:workEventId, kind:"work-complete", sessionId:result.sessionId,
           ...workCompletion(result.text, verified), instruction, memoryEvidence:result.memoryEvidence,
-          permissionDenials:result.permissionDenials, progressRequest});
+          permissionDenials:result.permissionDenials, progressRequest, transcriptEntryId:result.transcriptEntryId});
         this.#event("work.recorded", "Work result persisted", "work", task.id, undefined, {id:"work:" + workEventId, traceId});
       };
       try {
@@ -2216,7 +2195,8 @@ export class CCApplication {
     const currentResult = () => {
       const row = this.ledger.task(task.id);
       if (row?.phase !== "completed" || row.work?.eventId !== work.eventId || row.followUp) return;
-      if (requirementsKey(row) !== requirements || row.review?.requirements && row.review.requirements !== requirements) {
+      if (requirementsKey(row) !== requirements || row.review && row.review.requirementEventId !== row.requirementEventId ||
+          row.review?.requirements && row.review.requirements !== requirements) {
         staleReview();
         return;
       }

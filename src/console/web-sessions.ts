@@ -1,3 +1,4 @@
+import { workCompletion } from "../work-result.ts";
 import { createHash } from "node:crypto";
 import { open, readdir, lstat } from "node:fs/promises";
 import { join } from "node:path";
@@ -227,7 +228,7 @@ function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls:
   return content.flatMap((block, number): Detail[] => {
     const id = row.uuid + ":" + number;
     if (row.type === "assistant" && block.type === "text" && typeof block.text === "string") {
-      const text = safeText(block.text);
+      const text = safeText(role === "work" ? workCompletion(block.text, false).result : block.text);
       return text ? [{ id, role: "assistant", text, createdAt, ...nativeTurn,
         ...(row.message?.stop_reason === "end_turn" && { status: "stop" as const }) }] : [];
     }

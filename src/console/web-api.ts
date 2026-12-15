@@ -89,7 +89,7 @@ function projectTask(task: Task, executionMilliseconds: number | null, ledger: T
     followUpPlan: waiting && { action: waiting.nextStep, owner: waiting.assignee, expectedAt: waiting.checkAt,
       ...(waiting.kind === "prerequisite" && { waitKind: "prerequisite", waitingFor: waiting.taskId }) },
     closeReason: closeReason && closeReason + reportStatus, closedAt: task.closure?.at,
-    result: task.work && { summary: task.work.result },
+    result: task.work && { summary: task.work.result, transcriptEntryId: task.work.transcriptEntryId },
     session: task.sessions.work && { sessionId: task.sessions.work, role: "execution", status: task.phase === "running" ? "running" : "idle" },
     durations: {
       observedAt: new Date().toISOString(),

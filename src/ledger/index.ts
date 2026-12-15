@@ -750,7 +750,8 @@ export class TaskLedger {
           ...(event.reviewEvidence && { reviewEvidence: event.reviewEvidence }),
           ...(event.memoryEvidence && { memoryEvidence: event.memoryEvidence }),
           ...(event.permissionDenials?.length && { permissionDenials: event.permissionDenials }),
-          ...(event.progressRequest && { progressRequest: event.progressRequest }), at };
+          ...(event.progressRequest && { progressRequest: event.progressRequest }),
+          ...(event.transcriptEntryId && { transcriptEntryId: event.transcriptEntryId }), at };
         task.review = undefined;
         task.interruption = undefined;
         return;
@@ -778,6 +779,10 @@ export class TaskLedger {
         return;
       case "review-disposition": {
         const { workEventId, reviewId, requirements, decision } = event;
+        if (task.phase !== "completed" || task.work?.eventId !== workEventId || !task.review?.accepted ||
+            reviewId !== (task.review.eventId ?? workEventId + ":legacy-review:" + task.review.at) ||
+            task.review.requirementEventId !== task.requirementEventId || task.review.requirements && task.review.requirements !== requirements)
+          throw new Error("Disposition does not match the current reviewed result");
         task.reviewDisposition = { workEventId, reviewId, requirements, decision };
         return;
       }
