@@ -181,6 +181,35 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
 });
 }
 
+test("a Web task continued from DingTalk keeps official confirmation private but replies to the current request", async t => {
+  const taskId="cross-channel-login", start="Use official sign-in for the existing task";
+  const auth={verificationUrl:"https://example.test/confirm/?client=cli",userCode:"FIXTURE-A1",expiresAt:new Date(Date.now()+600000).toISOString(),presentation:"originating-client"};
+  const f=await fixture(t,async (o,turn,observe)=>{
+    if(o.role==="router")return result("router","",turn.message===start?{action:"work",taskId,instruction:start,operationGoal:"verified"}:{action:"ignore"});
+    if(o.role==="review")return result("review","",{accepted:true,finalApproved:false,reason:"Official client waiting for user"});
+    assert.equal(o.resume,"existing-lead");
+    assert.match(o.guidance??"",/Choose where the reply belongs/);
+    assert.ok(turn.currentFacts?.some(x=>x.includes("Current conversation")&&x.includes("ding-group")));
+    observe?.({type:"assistant",message:{content:[{type:"tool_use",id:"login",name:"Bash"}]}} as SDKMessage);
+    observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:"login",content:"Open "+auth.verificationUrl+" confirmation code "+auth.userCode}]}} as SDKMessage);
+    return result("existing-lead","Official challenge received.\n<reply-route>current</reply-route>\n<operation-checkpoint>"+JSON.stringify({stage:"started",nextOwner:"requester",nextStep:"Confirm in the official client.",receiptId:"login",authorization:auth})+"</operation-checkpoint>");
+  },undefined,undefined,undefined,undefined, actor=>actor==="console-operator"?{channel:"web",conversationId:"primary",recipientId:actor}:undefined,true);
+  const origin={...message("web-original","Use my account"),channel:"web",conversationId:"primary",senderId:"console-operator"};
+  f.channels.receive(origin);
+  await f.app.poll();
+  f.ledger.createTask({id:taskId,title:"Official sign-in",source:{channel:"web",conversationId:"primary",messageId:"web-original"}});
+  f.ledger.record(taskId,{kind:"link-session",role:"work",sessionId:"existing-lead"});
+  f.channels.receive({...message("ding-request",start),conversationId:"ding-group"});
+  await f.app.poll();await f.app.waitForWork();
+  assert.equal(f.ledger.tasks().length,1);
+  assert.equal(f.ledger.task(taskId)?.followUp?.plan.kind,"person");
+  const group=f.sent.filter(x=>x.conversationId==="ding-group");
+  assert.equal(group.length,1);assert.equal(group[0]?.replyTo,"ding-request");
+  assert.ok(!group[0]?.text.includes(auth.userCode) && !group[0]?.text.includes(auth.verificationUrl));
+  assert.deepEqual(f.sent.filter(x=>x.text.includes(auth.userCode)).map(x=>x.conversationId),["primary"]);
+  assert.ok(!f.ledger.task(taskId)?.work?.result.includes("reply-route"));
+});
+
 test("a short input on an explicitly selected operation reaches its original Lead, not Router", async t=>{
   let routerCalls=0;
   let workCalls=0;
@@ -1794,6 +1823,23 @@ for (const sameSender of [true,false]) test("final delivery follows the original
  assert.equal(f.sent[0]?.replyTo,sameSender?fresh.messageId:source.messageId);
  assert.deepEqual(f.ledger.task("continued-task")?.source,source,"old source is kept as history, not overwritten");
  assert.equal(f.ledger.task("continued-task")?.phase,"delivered");
+});
+
+for(const route of ["current","original"] as const) test("Lead chooses one verified delivery route: "+route, async t=>{
+  const original=message("initial-route","Start the fixture"), fresh={...message("current-route","Continue this fixture"),conversationId:"new-room"};
+  const f=await fixture(t, async (o,turn)=>{
+    if(o.role==="router")return result("router","",turn.message===fresh.text?{action:"work",taskId:"route-choice",instruction:fresh.text}:{action:"ignore"});
+    return result("existing-lead","Checked.\n<lead-verified>Fixtures checked</lead-verified>\n<reply-route>"+route+"</reply-route>");
+  });
+  f.channels.receive(original);await f.app.poll();
+  f.ledger.createTask({id:"route-choice",title:"Fixture",source:{channel:original.channel,conversationId:original.conversationId,messageId:original.messageId}});
+  f.ledger.record("route-choice",{kind:"link-session",role:"work",sessionId:"existing-lead"});
+  f.channels.receive(fresh);await f.app.poll();await f.app.waitForWork();
+  const reply=f.sent.filter(x=>x.text==="Checked.");
+  assert.equal(reply.length,1);
+  assert.equal(reply[0]?.replyTo,route==="current"?fresh.messageId:original.messageId);
+  assert.equal(f.sent.length,route==="current"?1:2);
+  assert.equal(f.ledger.task("route-choice")?.phase,"delivered");
 });
 
 test("a quoted headless-login question carries the same requester's prior account context through Router and Lead", async t => {

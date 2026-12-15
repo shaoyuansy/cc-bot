@@ -306,6 +306,7 @@ const dispatchGuide = [
   "Use assist to ask a person for help, even before Work starts. Use that person's exact recipientRef from observed channel evidence in a conversation already linked to the task (the current conversation for a new task). If there isn't one, use recipientName with the exact relevant name; the Host requires an observed linked recipient or a verified, already outbound-enabled direct route. Do not choose a private destination yourself. Send the concrete help request without including unrelated task context. Choose replyTo separately when a quote is useful. Estimate a single reasonable assistance deadline in checkAt; the host includes it in the message. Supply ownerRef only for a separately identified task owner. The channel confirms delivery before the person wait is recorded. At the deadline, inspect the response evidence and either continue the original task or close and notify the owner; do not extend the same wait.",
   "Use follow_up for a time, prerequisite, or already-confirmed assistance receipt, with the actual next step, assignee, and check time. When a timed prerequisite check finds no change, keep the dependency and set the next check time."
 ].join("\n");
+const leadReplyRouteGuide = "Choose where the reply belongs, separately from who owns the task. If the result belongs with the current requester, end with <reply-route>current</reply-route>; if it belongs in the original task conversation, use <reply-route>original</reply-route>. Use only observed request routes, never a guessed room or identity. A follow-up from a different channel still needs a brief status there; keep private results and account-holder confirmation on the verified route. Do not include confirmation links or codes in the status.";
 const workArtifactGuide = 'If completing a file for delivery, append one plain final line <work-artifact>{"name":"relative/path","kind":"file"}</work-artifact> to your result, using the exact path relative to this task workspace and kind "image" for an image. Omit the line for a text-only result or scratch files.';
 const discussesAuthorization = (text: string) => /登录|登陆|扫码|短码|授权|\blogin\b|\bsign[ -]?in\b|\bheadless\b/iu.test(text);
 const imagePlaceholder = /\[(?:图片消息|图片|image)\]/iu;
@@ -2366,9 +2367,14 @@ export class CCApplication {
       onStarted?.();
       let progressRequest = inheritedProgressRequest;
       let resultRequest = current.work?.resultRequest;
+      let responseRequest = current.work?.responseRequest;
       let latestRequesterSequence = resultRequest?.sequence ?? 0;
       const noteProgressRequest = (entry: InboxEntry) => {
         const source = sourceOf(entry);
+        const quoted = quoteOf(entry);
+        const assistanceReply = quoted && this.ledger.taskForAssistanceReply(quoted, entry.message.senderId);
+        if (!entry.message.own && entry.message.kind === "message" && !assistanceReply && entry.sequence > (responseRequest?.sequence ?? 0))
+          responseRequest = {source, sequence: entry.sequence};
         if (current.source && inConversation(current.source, source) && entry.message.kind === "message" && !entry.message.own &&
           (!progressRequest || entry.sequence > progressRequest.sequence)) progressRequest = { source, sequence: entry.sequence };
         // A direct continuation by the original requester can occur in another conversation.
@@ -2390,12 +2396,11 @@ export class CCApplication {
         const active = this.ledger.task(task.id);
         if (active?.phase !== "running") return;
         this.ledger.record(task.id, {kind:"link-session",role:"work",sessionId:result.sessionId});
+        const {rawOperation,replySelection,...candidate}=workCompletion(result.text, verified && !current.operationGoal);
         completed = this.ledger.record(task.id, {id:workEventId, kind:"work-complete", sessionId:result.sessionId,
-          ...(() => {
-            const {rawOperation,...candidate}=workCompletion(result.text, verified && !current.operationGoal);
-            return {...candidate,operation:operationCheckpoint(rawOperation,result.toolReceipts ?? [])};
-          })(), instruction, memoryEvidence:result.memoryEvidence,
-          permissionDenials:result.permissionDenials, toolReceipts:result.toolReceipts, progressRequest, resultRequest, transcriptEntryId:result.transcriptEntryId});
+          ...candidate, operation:operationCheckpoint(rawOperation,result.toolReceipts ?? []), instruction, memoryEvidence:result.memoryEvidence,
+          permissionDenials:result.permissionDenials, toolReceipts:result.toolReceipts, progressRequest,
+          resultRequest: replySelection === "original" ? undefined : resultRequest, responseRequest, transcriptEntryId:result.transcriptEntryId});
         this.#event("work.recorded", "Work result persisted", "work", task.id, undefined, {id:"work:" + workEventId, traceId});
       };
       try {
@@ -2458,7 +2463,8 @@ export class CCApplication {
             operationAttempt: { prior:priorAttempt, request:requestPhase, expiresAt:previousChallenge?.expiresAt } }),
           message, task: task.id, attachments: workAttachments, citations: sources.map(requestReference),
           history: [...carriedRequirements, ...new Set(sources.flatMap(entry => this.#sourceHistory(entry))), ...priorFacts],
-          currentFacts: [...assistanceFacts, ...(current.operationGoal ? [
+          currentFacts: [...assistanceFacts, ...(responseRequest ? ["Current conversation for a task response: " + JSON.stringify(responseRequest.source),
+            "Original task conversation: " + JSON.stringify(current.source)] : []), ...(current.operationGoal ? [
             "Required final outcome: " + current.operationGoal,
             "Verified private handoff route: " + (this.#accountHolderRoute(current) ? "available" : "unavailable"),
             ...(privateNativeOutput ? ["Originating client output is available to this authenticated console requester: the ordinary execution history in this same task shows the original native tool result. Return only the officially displayed user-facing challenge there, never machine credentials. The holder can compare that original output with the private notification; the message alone is not the source to trust. No additional terminal is missing for viewing that output."] : []),
@@ -2471,7 +2477,7 @@ export class CCApplication {
             ...(current.interruption?.reason === "unknown-effect"
               ? ["The prior turn's effect is unknown. Check what already happened before continuing; do not repeat it blindly."] : [])
           ]
-        }, { resume: current.sessions.work, taskId: task.id, traceId, handoff, guidance: workGuide + " " + userAuthorizationGuide + " " + requesterReplyGuide,
+        }, { resume: current.sessions.work, taskId: task.id, traceId, handoff, guidance: workGuide + " " + leadReplyRouteGuide + " " + userAuthorizationGuide + " " + requesterReplyGuide,
           workSource: inputs[0] && sourceOf(inputs[0]), onSupplement: noteProgressRequest, onResult: persistWork,
           ...(current.operationGoal && {onStandalone: (finish: (deadline?: string) => void) => { finishStandalone = finish; }}) });
       } catch (error) {
@@ -2527,6 +2533,19 @@ export class CCApplication {
     const updates = (current.requirementSources ?? []).map(readSource)
       .filter((entry): entry is InboxEntry => !!entry && entry.sequence !== original?.sequence);
     if (current.phase !== "completed" || current.work?.eventId !== work.eventId) return;
+    const notifyRequest = async (destination: Pick<SourceRef, "channel" | "conversationId">, text: string) => {
+      const request = work.responseRequest;
+      if (!request || inConversation(destination, request.source) || !this.channels.hasAdapter(request.source.channel)) return;
+      const entry = readSource(request.source);
+      const row = this.ledger.task(task.id);
+      if (!row || row.work?.eventId !== work.eventId || entry?.sequence !== request.sequence || entry.message.own ||
+          !row.sources.some(ref => inConversation(ref, request.source) && ref.messageId === request.source.messageId)) return;
+      // A status reply cannot change the outcome or restart the operation it reports about.
+      if (row.source?.channel === request.source.channel && this.#observedRecipient(row.source)?.senderId !== entry.message.senderId) return;
+      await this.#reply(request.source, text, work.eventId + ":request-status", undefined, false, undefined, traceId).catch(() => {
+        this.#event("channel.reply", "Request status was not confirmed", "router", task.id, undefined, {state:"failed",traceId});
+      });
+    };
     const requirementsKey = (row: Task) => id([row.requirementEventId ?? "",
       ...[...(row.source ? [row.source] : []), ...(row.requirementSources ?? [])].map(ref =>
         JSON.stringify([ref, readSource(ref)?.message.revision ?? null]))]);
@@ -2692,6 +2711,11 @@ export class CCApplication {
           nextStep: "Verify the already initiated operation with the official provider or client. Do not initiate a new attempt.",
           expectedReply: "Whether the requester confirmed on the official page; never ask them to return the code."
       }, work.eventId + ":assistance", traceId, undefined, challenge);
+      const handoffReceipt = this.ledger.receipt(work.eventId + ":assistance");
+      const privateRoute = handoffReceipt?.assistance;
+      if (privateRoute && handoffReceipt.outcome === "sent")
+        await notifyRequest(privateRoute, "登录已发起，需要本人确认。请到原来的私人会话查看确认方式。");
+      else await notifyRequest(judged.source, "这次还没确认登录已发送给本人，请到原来的私人会话查看状态。");
       return;
     }
     const bound = work.resultRequest;
@@ -2849,6 +2873,8 @@ export class CCApplication {
       if (receipt.state === "sent" && after?.phase === "completed" && after.work?.eventId === work.eventId &&
           after.review?.accepted === true && confirmed && deliveryFulfillsRequest(after, confirmed))
         this.ledger.record(task.id, { kind: "delivered", receiptId: receipt.id });
+      if (receipt.state === "sent" && receipt.messageId)
+        await notifyRequest(source, "这件事处理完了，结果已回到可接收完整内容的原会话。");
     } else if (delivery.action === "work" && delivery.instruction) {
       this.#startWork(judged, delivery.instruction, undefined, undefined, traceId,
         undefined, undefined, [], undefined, work.progressRequest, [], {workEventId:work.eventId, requirementEventId: judged.review?.requirementEventId});
