@@ -20,7 +20,6 @@ import type { RouterMemoryChange } from "./knowledge/index.ts";
 import { formatRoleGuidance, formatTurn } from "./turn.ts";
 import { workCompletion } from "./work-result.ts";
 import { OperationEvidence, handoffFingerprint, meetsOperationGoal, operationCheckpoint, operationReportGuide, operationSummary } from "./operation-evidence.ts";
-import { configuredDeviceClient, requestsDeviceStart, startDeviceClient } from "./device-client.ts";
 import { reviewAgents } from "./review/roles.ts";
 import type { RolePrinciple, Turn } from "./turn.ts";
 
@@ -257,7 +256,7 @@ function requesterReadyText(text: string): string {
   return text.trim();
 }
 
-const userAuthorizationGuide = "Separate the requester's consent from what the service actually authorizes. Do not turn an old blocker or the use of a personal account into a blanket ban on official user authorization. If the requester explicitly authorizes a specific blocked task to continue or asks for the authorization link, continue the same task and check the provider-supported flow; this is an action, not a generic capability question. A non-actionable hypothetical question alone does not start authorization. When the verified account holder explicitly asks the Bot to use their own account for this task, prefer that identity. Prepare the official sign-in for this task when supported, let the account holder personally complete login and verification on the provider's official surface, and use the resulting provider-authorized session under that account for the requested scope. A separate Bot account or delegated grant is not a prerequisite when the platform permits this user-authorized session. Keep the login in the official client's private configuration on an approved Bot server. If the verified owner explicitly authorizes retaining that login, do not force sign-out or deletion at task completion; otherwise use a task-isolated session and end it after use. Retaining a login does not authorize additional operations or keeping a production database connection open. Do not overwrite another account's login. Never impersonate the account holder, copy credentials or sessions, or ask them for passwords, tokens or codes. Distinguish an official client-issued, documented user-facing confirmation code from bearer tokens, machine-only device codes and codes sent to verify a user's identity. If a provider explicitly gives a user-facing code or verification link for this requested login, hand it only to the same account holder over their confirmed private route using the structured operation checkpoint; the host reviews and sends it on the existing private channel. Do not carry old no-forward assumptions into a new official user-facing handoff. Show only the official URL, exact public-to-that-holder instructions and user-facing code. The person uses them on the provider's own page; do not ask them to send the code back. No login or wait should be started if an actionable private route is unavailable. If the provider requires verification in the terminal, the account holder must use that authorized terminal surface; do not work around the provider's verification. If you cannot prepare the flow, lack an approved execution environment, or the resulting session lacks the requested grant, state which step is missing and check an available official route before proposing another identity. For production read-only work, use only the approved in-cluster path; no local connections or retained production connection configuration. Do not invent a link, completed approval, or verified access.";
+const userAuthorizationGuide = "Separate the requester's consent from what the service actually authorizes. Do not turn an old blocker or the use of a personal account into a blanket ban on official user authorization. If the requester explicitly authorizes a specific blocked task to continue or asks for the authorization link, continue the same task and check the provider-supported flow; this is an action, not a generic capability question. A non-actionable hypothetical question alone does not start authorization. When the verified account holder explicitly asks the Bot to use their own account for this task, prefer that identity. Prepare the official sign-in for this task when supported, let the account holder personally complete login and verification on the provider's official surface, and use the resulting provider-authorized session under that account for the requested scope. A separate Bot account or delegated grant is not a prerequisite when the platform permits this user-authorized session. Keep the login in the official client's private configuration on an approved Bot server. If the verified owner explicitly authorizes retaining that login, do not force sign-out or deletion at task completion; otherwise use a task-isolated session and end it after use. Retaining a login does not authorize additional operations or keeping a production database connection open. Do not overwrite another account's login. Never impersonate the account holder, copy credentials or sessions, or ask them for passwords, tokens or codes. Distinguish an official client-issued, documented user-facing confirmation code from bearer tokens, machine-only device codes and codes sent to verify a user's identity. If a provider explicitly gives a user-facing code or verification link for this requested login, hand it only to the same account holder over their confirmed private route using the structured operation checkpoint; the host reviews and sends it on the existing private channel. Do not carry old no-forward assumptions into a new official user-facing handoff. Show only the official URL, exact public-to-that-holder instructions and user-facing code. The person uses them on the provider's own page; do not ask them to send the code back. No login or wait should be started if an actionable private route is unavailable. The account holder must follow the provider's verification instructions; do not work around the provider's verification. Checking their step belongs to handoff and does not prove that the CLI was started, denied, or unsupported. If you cannot prepare the flow, lack an approved execution environment, or the resulting session lacks the requested grant, state which step is missing and check an available official route before proposing another identity. For production read-only work, use only the approved in-cluster path; no local connections or retained production connection configuration. Do not invent a link, completed approval, or verified access.";
 
 const blockedReplyGuide = "Write the blockedSummary for the person who will receive it, not as an internal execution report. Put the blocker first, then the exact help needed and, if useful, what the Bot will do next. " + diagnosticReplyGuide + " Use no more than three short sentences in the requester's language. Use everyday words: say who needs to do what or what the recipient can provide so the Bot can continue, not internal labels such as 外部协助、协助请求、本轮收尾. If a recipient-provided detail is all that is missing, ask for that exact detail and say what it enables. Do not invent an ask when nobody can usefully act. Do not paste Work or Control notes, commands, flags, installation paths, negative checks, or a chronology unless the recipient needs that exact detail to unblock the next step. When the missing step requires a named account owner or authorized operator, ask for that person and the operation; never ask the requester to share credentials or repeat work the Bot can do. If the verified owner wants their account used, distinguish them completing the official login themselves from someone else signing in as them.";
 
@@ -382,7 +381,6 @@ type LiveExecutionState = { phase: LiveExecutionPhase; phaseStartedAt: string };
 
 export class CCApplication {
   readonly #options: ApplicationOptions;
-  readonly #deviceClient: ReturnType<typeof configuredDeviceClient>;
   readonly #inFlight = new Map<string, Promise<void>>();
   readonly #latestExecution = new Map<string, Promise<void>>();
   readonly #controlInFlight = new Map<number, Promise<void>>();
@@ -403,7 +401,6 @@ export class CCApplication {
 
   constructor(options: ApplicationOptions) {
     this.#options = options;
-    this.#deviceClient = configuredDeviceClient(options.env?.CC_BOT_DEVICE_CLIENT);
     mkdirSync(options.dataDir, { recursive: true });
     this.#receipts.push(...(options.eventHistory?.recentReceipts().slice().reverse() ?? []));
     try {
@@ -1439,23 +1436,13 @@ export class CCApplication {
     // The Lead interprets the new input; Router does not re-decide or refuse for it.
     const operationReply = assistanceTask?.work?.operation?.authorization ? assistanceTask : undefined;
     const directOperation = operatorOperation ?? operationReply;
-    const registeredStart = operatorOperation && requestsDeviceStart(this.#deviceClient, operatorOperation.id, entry.message.text);
-    if (operatorOperation && registeredStart) {
-      const issued = operatorOperation.phase === "completed" ? operatorOperation.work?.operation?.authorization : undefined;
-      if (issued && Date.parse(issued.expiresAt) > Date.now() || this.#inFlight.has(operatorOperation.id)) {
-        await this.#reply(sourceOf(entry), issued
-          ? "这次登录确认仍有效，授权消息已发的话请查看原私聊。"
-          : "原任务正在处理，先不重复启动登录。", operationOf(entry) + ":reply", operatorOperation, false, undefined, traceId);
-        return true;
-      }
-    }
     if (directOperation) return this.#applyDecision(entry, candidates, {
       action: "work", taskId: directOperation.id,
       ...(operationReply && {operationGoal:"verified"}),
       instruction: operationReply
         ? "The person replied to the exact issued confirmation. Verify the existing operation if they confirmed; a reply is not proof of completion. Do not initiate a new operation without a new request."
         : "Handle the latest operator message directly on this selected task. If it asks for action, act within the existing authorized scope. If it asks for information, answer without starting or repeating the operation."
-    }, registeredStart ? undefined : workBatch);
+    }, workBatch);
     if (accountContinuation) return this.#applyDecision(entry, candidates, {
       action: "work", taskId: accountContinuation.id, operationGoal: "verified",
       instruction: "Continue the identified authorization task. Check and prepare the service's official sign-in for this requester within the original task scope. Do not sign in for the user or treat written consent as a completed login. If the user must confirm, tell them the exact next step; verify the resulting session and access before claiming success. Do not send sign-in challenges or credentials to a group or to a different task origin. " + userAuthorizationGuide
@@ -2338,7 +2325,6 @@ export class CCApplication {
       };
       let workResult: RoleResult;
       let finishStandalone: ((deadline?: string) => void) | undefined;
-      let stopDeviceAttempt: (() => void) | undefined;
       const workEventId = randomUUID();
       let completed: Task | undefined;
       const persistWork = (result: RoleResult, verified = true) => {
@@ -2393,42 +2379,21 @@ export class CCApplication {
         const message = inputs.length > 1
           ? JSON.stringify(inputs.map(({ message }, i) => ({ position: i + 1, text: message.text })))
           : inputs[0]?.message.text ?? [...priorUpdates].sort((a,b)=>b.sequence-a.sequence)[0]?.message.text ?? original?.message.text ?? task.title;
-        const selected = inputs.length === 1 && inputs[0]?.message.operatorTaskInput?.taskId === current.id;
-        const client = this.#deviceClient;
-        if (client && selected && current.sessions.work && current.operationGoal &&
-          requestsDeviceStart(client, current.id, message)) {
-          const prior = current.phase === "completed" ? current.work?.operation?.authorization : undefined;
-          const active = prior && Date.parse(prior.expiresAt) > Date.now();
-          const start = active || !this.#accountHolderRoute(current) ? undefined :
-            await startDeviceClient(client, this.#options.abortController?.signal);
-          if (start && "authorization" in start) stopDeviceAttempt = start.stop;
-          const challenge = start && "authorization" in start ? start : undefined;
-          const explanation = challenge ? "已启动登记的官方客户端，服务返回了本次登录确认。等你在官方页面确认后，我再检查登录结果。" :
-            active ? "上一轮登录确认还在有效期内，没有重复启动。" :
-            !start ? "原发起人的私聊不可用，本次没有启动登录。请先给我发一条私聊消息，我再从原任务继续。" :
-            ("reason" in start && start.reason === "client-not-found") ? "部署里找不到已登记的登录命令，没有启动登录。" :
-            "登录命令没有返回可用的官方授权链接和短码，这次没有进入等确认。";
-          const operation = challenge ? {stage:"started",nextOwner:"requester",nextStep:"在官方授权页确认本次登录",
-            receiptId:challenge.id, authorization:challenge.authorization} :
-            {stage:"not-started",nextOwner:"lead",nextStep:explanation};
-          workResult = {sessionId:current.sessions.work, output:undefined, usage:{inputTokens:0,outputTokens:0},durationMs:0,
-            text:explanation + "\n<operation-checkpoint>" + JSON.stringify(operation) + "</operation-checkpoint>",
-            toolReceipts:challenge ? [{id:challenge.id,tool:"RegisteredDeviceClient",outcome:"tool-returned",
-              userHandoffFingerprint:handoffFingerprint(challenge.authorization),deviceChallenge:{origin:client.origin,
-                observedAt:challenge.observedAt,expiresAt:challenge.authorization.expiresAt,source:"official-client-output"}}] :
-              [{id:randomUUID(),tool:"RegisteredDeviceClient",outcome:"tool-error"}]};
-        } else workResult = await this.#role("work", {
+        const continuation = inputs.some(entry => this.#routeContext(entry).assistanceTask?.id === current.id) && !!previous?.operation?.authorization;
+        workResult = await this.#role("work", {
           objective: current.operationGoal
-            ? "Carry out the latest authorized requester goal in this task using the actual provider-supported steps. Required operation outcome: " +
-              current.operationGoal + ". " + operationReportGuide + " Account-holder confirmation delivery: " +
-              (this.#accountHolderRoute(current)
-                ? "the Host delivers the reviewed confirmation to the verified requester. Keep any originating-client verification instructions the provider requires; the task detail is not an authorization surface."
-                : "no verified private notification route.")
+            ? "Required operation outcome: " + current.operationGoal + ". " + (continuation
+              ? "Verify the previously started operation. Use the official client to check its current state. Do not start it again. " + operationReportGuide
+              : "Carry out the requested operation through its supported native tools. If authorization requires a later human step, first initiate the approved request and record the client result; the host separately handles reviewed delivery and the account holder confirms personally. " + operationReportGuide)
             : instruction,
           ...(current.operationGoal && { assignmentHint: instruction }),
           message, task: task.id, attachments: workAttachments, citations: sources.map(requestReference),
           history: [...carriedRequirements, ...new Set(sources.flatMap(entry => this.#sourceHistory(entry))), ...priorFacts],
-          currentFacts: [...assistanceFacts],
+          currentFacts: [...assistanceFacts, ...(current.operationGoal ? [
+            "Required final outcome: " + current.operationGoal,
+            "Verified private handoff route: " + (this.#accountHolderRoute(current) ? "available" : "unavailable"),
+            "Prior effects: " + (previous?.operation?.stage === "started" || current.interruption?.reason === "unknown-effect" ? "check the existing effect before initiating anything again" : "no start recorded; old blocker text is not a tool attempt")
+          ] : [])],
           evidence: [
             ...(current.interruption ? ["Recorded work interruption: " + JSON.stringify(current.interruption)] : []),
             ...(current.interruption?.reason === "unknown-effect"
@@ -2459,10 +2424,6 @@ export class CCApplication {
         if (!hasLaterWork() && !recorded.followUp) await this.#finishWork(recorded, traceId);
       } finally {
         const wait = this.ledger.task(task.id)?.followUp?.plan;
-        const attempt = this.ledger.task(task.id);
-        const issued = this.ledger.receipt(workEventId + ":assistance");
-        if (stopDeviceAttempt && (issued?.outcome === "failed" || attempt?.phase !== "completed" ||
-          attempt?.interruption || attempt?.review?.accepted === false)) stopDeviceAttempt();
         if (finishStandalone) finishStandalone(wait?.kind === "person" ? wait.checkAt : undefined);
       }
     });
@@ -2471,16 +2432,15 @@ export class CCApplication {
   #deviceChallengeEvidence(work: Task["work"]): string[] {
     const challenge = work?.operation?.authorization;
     const receipt = challenge && work?.toolReceipts?.find(item =>
-      item.id === work.operation?.receiptId && item.tool === "RegisteredDeviceClient" &&
+      item.id === work.operation?.receiptId &&
       item.outcome === "tool-returned" && item.userHandoffFingerprint === handoffFingerprint(challenge));
     const observation = receipt?.deviceChallenge;
     if (!challenge || !observation || observation.expiresAt !== challenge.expiresAt ||
       new URL(challenge.verificationUrl).origin !== observation.origin) return [];
-    return ["Direct host observation of the registered official client (not a model report or a capability probe): " +
+    return ["Direct host observation of the same native tool result (not a model report or a capability probe): " +
       JSON.stringify({...observation,returnedOfficialVerificationUrl:true,preservedFullQuery:true,
-        returnedUserFacingCode:true,sameProcessOutput:true,
-        privateAccountHolderRouteVerifiedAtStart:true,authenticatedSessionVerified:false}) +
-      ". The host matched both exact output fields to this attempt and supplies them at delivery; raw values are deliberately omitted from result review. Review whether the observed pending confirmation is the right next step. This is not a claim of logged-in state."];
+        returnedUserFacingCode:true,sameProcessOutput:true,authenticatedSessionVerified:false}) +
+      ". The host found both exact fields in this tool result and separately checks the private recipient at delivery; raw values are deliberately omitted from result review. Review whether the observed pending confirmation is the right next step. This is not a claim of logged-in state."];
   }
 
   async #finishWork(task: Task, traceId?: string, dueReview?: Extract<DueNotice, {kind:"interruption"}>) {
@@ -2616,24 +2576,6 @@ export class CCApplication {
     const verdict = canDeliverOperation ? verifiedReview : {...verifiedReview,finalApproved:false,requesterReply:undefined};
     const reviewId = verdict.eventId ?? work.eventId + ":legacy-review:" + verdict.at;
     const handoff = { taskId: task.id, sessionId: verdict.sessionId };
-    const registeredClientRun = work.toolReceipts?.some(receipt => receipt.tool === "RegisteredDeviceClient");
-    if (registeredClientRun && (!verdict.accepted || !work.operation?.authorization)) {
-      const latest = currentResult(true);
-      if (latest) {
-        const lastInput = latest.requirementSources?.at(-1);
-        const source = lastInput && readSource(lastInput)?.message.operatorTaskInput?.taskId === latest.id ? lastInput : undefined;
-        const explanation = work.operation?.authorization
-          ? "官方登录已启动，但本次确认没能发出，登录没完成。我已停止这一轮，没有再发起。"
-          : work.result;
-        try {
-          await this.#reportAssistanceBlocker(latest, explanation, work.eventId + ":device-start-blocked",
-            traceId, explanation, undefined, undefined, source);
-        } catch {
-          if (currentResult(true)) this.ledger.record(task.id, {kind:"close",reason:explanation});
-        }
-      }
-      return;
-    }
     if (!verdict.accepted) {
       if (judged.operationGoal && work.operation?.stage === "not-started") {
         const events = this.ledger.events(task.id);

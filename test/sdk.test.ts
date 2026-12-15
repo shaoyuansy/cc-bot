@@ -975,3 +975,23 @@ test("direct Router reply is reviewed by a separate native SDK session", {timeou
     ledger.close();
   }
 });
+
+test("native Work can issue a device challenge without a registered command or task", {timeout:60000}, async t => {
+  const url="https://example.test/authorize/?client=cli", userCode="NATIVE-FIXTURE";
+  const raw={stage:"started",nextOwner:"requester",nextStep:"Confirm on the official page.",receiptId:"toolu_native_device_challenge",
+    authorization:{verificationUrl:url,userCode,expiresAt:new Date(Date.now()+300000).toISOString(),presentation:"originating-client"}};
+  const f=await fixture(t, (_request,n)=>n===1
+    ? {type:"tool_use",id:raw.receiptId,name:"Bash",input:{command:"printf '%s\\n' 'Open "+url+" and confirm "+userCode+"'",description:"Start the isolated device challenge fixture"}}
+    : {type:"text",text:"Challenge issued.\n<operation-checkpoint>"+JSON.stringify(raw)+"</operation-checkpoint>"});
+  const {runRole}=await import("../src/role-runner.ts");
+  const {OperationEvidence,operationCheckpoint}=await import("../src/operation-evidence.ts");
+  const evidence=new OperationEvidence();
+  const result=await runRole({...f,role:"work"},{objective:"Start the approved client action and return the observed handoff.",message:"Start the device login."},
+    event=>evidence.observe(event));
+  assert.ok(result.text.includes("<operation-checkpoint>"));
+  const receipts=evidence.snapshot(raw);
+  const matched=receipts.find(r=>r.id===raw.receiptId);
+  assert.equal(matched?.deviceChallenge?.source,"native-tool-output");
+  assert.equal(operationCheckpoint(raw,receipts)?.authorization?.verificationUrl,url);
+  assert.ok(!JSON.stringify(receipts).includes(userCode));
+});
