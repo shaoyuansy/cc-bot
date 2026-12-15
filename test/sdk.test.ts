@@ -869,3 +869,33 @@ test("native Lead result points to the same transcript entry used by the task UI
   assert.ok(result.transcriptEntryId);
   assert.equal(page?.items.find(row=>row.id===result.transcriptEntryId)?.text,"Verified result");
 });
+
+test("direct Router reply is reviewed by a separate native SDK session", {timeout:30000}, async t => {
+  const f=await fixture(t,request=>JSON.stringify(request.messages.at(-1)).includes("Structured output provided successfully")
+    ? {type:"text",text:"Router draft returned."}
+    : {type:"tool_use",id:"toolu_direct",name:"StructuredOutput",input:{action:"reply",text:"Confirmed answer"}});
+  const { CCApplication }=await import("../src/application.ts");
+  const { ChannelGateway,ChannelStore }=await import("../src/channels/index.ts");
+  const { TaskLedger }=await import("../src/ledger/index.ts");
+  const store=new ChannelStore(":memory:"),ledger=new TaskLedger(":memory:");
+  const replies:string[]=[];
+  const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(intent) {
+    replies.push(intent.text);
+    return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"reviewed-direct"};
+  }}]});
+  const app=new CCApplication({...f,channels,ledger});
+  try {
+    channels.receive({channel:"fixture",conversationId:"direct-room",messageId:"direct-question",kind:"message",
+      revision:"1",senderId:"requester",occurredAt:Date.now(),text:"What is the confirmed answer?"});
+    await app.poll();
+    assert.deepEqual(replies,["Confirmed answer"]);
+    assert.equal(ledger.tasks().length,0);
+    const reviewer=f.requests.find(req=>JSON.stringify(req.system).includes("You are the independent outward reply reviewer"));
+    assert.ok(reviewer);
+    assert.match(JSON.stringify(reviewer.messages),/<message>Confirmed answer<\/message>/);
+  } finally {
+    await app.close();
+    store.close();
+    ledger.close();
+  }
+});

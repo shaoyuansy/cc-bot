@@ -1714,3 +1714,27 @@ for (const mode of ["correct", "reject", "stale"] as const) test("a Lead self-ch
   assert.ok(!f.sent.some(x=>x.text===draft));
   if (mode === "reject") assert.equal(f.ledger.tasks()[0]?.interruption?.reason,"reply-review-rejected");
 });
+
+for (const accept of [true,false]) test("Router direct answers use the same independent reply review without creating a task: " + accept, async t => {
+  const draft = "Bot 不能回答。";
+  const approved = "我能回答，今天可以用。";
+  let reviewed=0;
+  const f=await fixture(t,async(options)=>{
+    assert.equal(options.role,"router");
+    return result("router","",{action:"reply",text:draft});
+  },undefined, undefined, undefined,async(options,turn)=>{
+    assert.equal(options.role,"review");
+    assert.equal(options.replyReview,true);
+    assert.equal(options.resume,undefined);
+    assert.equal(turn.task,undefined);
+    assert.equal(turn.message,draft);
+    assert.match(options.guidance??"", /first person \(I or 我\)/);
+    reviewed++;
+    return result("reply-review","",{accepted:accept,text:accept?approved:"",reason:accept?"Wording fixed":"Unsupported claim"});
+  });
+  f.channels.receive(message("direct-review","今天能用吗？"));
+  await f.app.poll();
+  assert.equal(reviewed,1);
+  assert.equal(f.ledger.tasks().length,0);
+  assert.deepEqual(f.sent.map(s=>s.text),accept?[approved]:[]);
+});

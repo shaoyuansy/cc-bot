@@ -328,6 +328,7 @@ const wasRefused = (error: unknown) => error instanceof RoleRunError && error.co
 const requestRejectedCode = "http-400";
 const requestRejected = (error: unknown) => error instanceof RoleRunError && error.code === requestRejectedCode;
 const requestStopped = (error: unknown) => wasRefused(error) || requestRejected(error);
+const replyReviewRejected = (error: unknown) => error instanceof RoleRunError && error.code === "reply-review-rejected";
 const controlRelayReceived = Symbol("control relay received");
 const inConversation = (a: Pick<SourceRef, "channel" | "conversationId">, b: SourceRef) =>
   a.channel === b.channel && a.conversationId === b.conversationId;
@@ -465,7 +466,8 @@ export class CCApplication {
             this.channels.acknowledge([entry.sequence]);
           if (planned) applied.push({ entry, position: index + 1 });
         } catch (error) {
-          if (!requestStopped(error)) throw error;
+          if (error instanceof RoleRunError && error.code === "stale-reply-review") continue;
+          if (!requestStopped(error) && !replyReviewRejected(error)) throw error;
           this.#recordSourceFailure([entry], error);
           continue;
         }
@@ -488,6 +490,7 @@ export class CCApplication {
     this.channels.store.recordFailure(entries.map(entry => entry.sequence), refused ? "refused" : "failed");
     for (const entry of entries) this.#event(refused ? "inbox.refused" : "inbox.failed",
       refused ? "Provider refused this turn; original source retained"
+        : replyReviewRejected(error) ? "Reply review rejected the draft; nothing was sent and the source was retained"
         : "Model request failed with HTTP 400; original source retained", role,
       undefined, undefined, { traceId: traceOf(entry), state: "failed" });
   }
@@ -502,6 +505,10 @@ export class CCApplication {
     const store = this.channels.store;
     for (const { entry, intent, result } of store.pendingControl(slots, [...this.#controlInFlight.keys()])) {
       const running = this.#finishControl(entry, intent, result).catch(error => {
+        if (replyReviewRejected(error)) {
+          this.#recordSourceFailure([entry], error, "control");
+          return;
+        }
         if (requestStopped(error)) {
           this.#recordSourceFailure([entry], error, "control");
           const reset = this.#routerTurn.then(() =>
@@ -2658,11 +2665,11 @@ export class CCApplication {
     return work;
   }
 
-  async #reviewOutgoing(task: Task, source: SourceRef, draft: string,
+  async #reviewOutgoing(task: Task | undefined, source: SourceRef, draft: string,
     purpose: "reply" | "delivery" | "assistance", traceId?: string, deadline?: string) {
     const readSource = () => this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
     const basis = () => {
-      const current = this.ledger.task(task.id);
+      const current = task && this.ledger.task(task.id);
       const request = readSource();
       const revisions = current ? [current.source, ...current.requirementSources ?? []].map(ref => {
         const entry = ref && this.channels.store.message(ref.channel, ref.conversationId, ref.messageId, true);
@@ -2674,37 +2681,37 @@ export class CCApplication {
     const snapshot = basis();
     const request = readSource();
     const result = await this.#role("review", {
-      objective: "Review the exact outward task reply. This is reply review only, not execution or result verification.",
+      objective: "Review the exact outward reply. This is reply review only, not execution or result verification.",
       message: draft,
-      task: task.id,
+      task: task?.id,
       history: request && !request.disposition ? [request.message.text, ...this.#sourceHistory(request)] : [],
       currentFacts: [
         "Reply purpose: " + purpose,
         ...(deadline ? ["Preserve the stated deadline: " + deadline] : []),
-        ...(task.work ? ["Lead's recorded result (claims must stay within its evidence): " + task.work.result] : [])
+        ...(task?.work ? ["Lead's recorded result (claims must stay within its evidence): " + task.work.result] : [])
       ]
-    }, {taskId:task.id, traceId, sessionName:"Reply review", replyReview:true,
+    }, {taskId:task?.id, traceId, sessionName:"Reply review", replyReview:true,
       schema:{type:"object",properties:{accepted:{type:"boolean"},text:{type:"string"},reason:{type:"string"}},
         required:["accepted","text","reason"],additionalProperties:false},
-      guidance: requesterReplyGuide + " You alone apply the outward reply rules. Keep the correct facts, recipient's concrete next step, timing, scope and intended audience. Check current account authorization rather than repeating an old identity assumption. Check natural first-person wording, truthful and specific blockers, no deflection or internal development detail. When wording is the only issue, return corrected text now; otherwise accept the draft unchanged. On a missing fact that affects the reply, reject and describe precisely what Lead must supply. Never invent facts, agreements or credentials. Output only the accepted text or a rejection reason; do not contact anyone." });
+      guidance: requesterReplyGuide + " You alone apply the outward reply rules. Keep the correct facts, recipient's concrete next step, timing, scope and intended audience. Check current account authorization rather than repeating an old identity assumption. Check natural first-person wording, truthful and specific blockers, no deflection or internal development detail. When wording is the only issue, return corrected text now; otherwise accept the draft unchanged. If the answer depends on a missing fact and the recipient can supply it, approve a focused question instead of asserting the answer. Otherwise reject and describe precisely what the author must supply. Never invent facts, agreements or credentials. Output only the accepted text or a rejection reason; do not contact anyone." });
     const verdict = result.output as { accepted?: boolean; text?: string; reason?: string } | undefined;
     const approved = verdict?.accepted === true && typeof verdict.text === "string" ? verdict.text.trim() : "";
     if (snapshot !== basis() || !this.#available()) throw new RoleRunError("stale-reply-review");
     if (!approved) {
       const detail = verdict?.reason?.trim().slice(0, 500) || "The reply reviewer returned no approved text.";
-      this.#event("reply.review", detail, "review", task.id, undefined, {state:"failed",traceId});
-      if (purpose === "delivery" && this.ledger.task(task.id)?.phase === "completed")
+      this.#event("reply.review", detail, "review", task?.id, undefined, {state:"failed",traceId});
+      if (task && purpose === "delivery" && this.ledger.task(task.id)?.phase === "completed")
         this.ledger.record(task.id,{kind:"interrupted",reason:"reply-review-rejected",detail});
       throw new RoleRunError("reply-review-rejected");
     }
-    this.#event("reply.review", "Reply text approved before sending", "review", task.id, undefined, {state:"completed",traceId});
+    this.#event("reply.review", "Reply text approved before sending", "review", task?.id, undefined, {state:"completed",traceId});
     return approved;
   }
 
   async #reply(source: SourceRef, text: string, operation: string, task?: Task, delivery = false,
     file?: {path:string;kind:"image"|"file"}, traceId?: string, mentions?: string[], promisedAt?: string) {
     const existing = this.channels.store.receipt(operation);
-    if (task && text.trim() && !existing)
+    if (text.trim() && !existing)
       text = await this.#reviewOutgoing(task, source, text, delivery ? "delivery" : "reply", traceId, promisedAt);
     if (task) this.ledger.recordReceipt({
       id: operation, taskId: task.id, source, outcome: "unknown", ...(promisedAt && {promisedAt}),
@@ -2833,7 +2840,7 @@ export class CCApplication {
           description: "Get current read-only task status, source metadata, and confirmed or unconfirmed receipts for your assigned task.",
           prompt: "You are the read-only Control facts specialist. Answer the question using only the provided facts. Point out what is not recorded.",
           tools: [], omitClaudeMd: true, model: "inherit"
-        } } : role === "review" && !input.relay ? reviewAgents : undefined,
+        } } : role === "review" && !input.relay && !input.replyReview ? reviewAgents : undefined,
         hooks: workTaskId ? { ...relayHooks, PreToolUse: [...(relayHooks?.PreToolUse ?? []), { matcher: "^Agent$", hooks: [async event => {
           if (event.hook_event_name !== "PreToolUse") return {};
           const request = event.tool_input as { subagent_type?: unknown };
