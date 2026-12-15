@@ -1,4 +1,4 @@
-import type { FollowUp, ResultDelivery } from "../ledger/types.ts";
+import type { FollowUp, ResultDelivery, SourceRef } from "../ledger/types.ts";
 
 export interface Destination {
   channel: string;
@@ -52,6 +52,7 @@ export type ControlCheck = "tasks" | "conversation" | "receipts";
 
 export interface ControlLookup {
   leadProgress?: boolean;
+  leadAssistance?: { recipientRef?: SourceRef; recipientName?: string; ownerRef?: SourceRef; replyTo?: string };
   instruction: string;
   checks?: ControlCheck[];
   routerSessionId?: string;

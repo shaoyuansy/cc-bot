@@ -43,6 +43,9 @@ test("Router asks before Work, records only confirmed assistance and associates 
     }
   };
   const run: ApplicationOptions["run"] = async ({ role }, turn) => {
+    if (role === "work" && turn.message === "Ask on the failed task") {
+      return decision({ action: "assist", assistance: { ...assistance, text: "Known failure" } });
+    }
     assert.equal(role, "router");
     if (turn.message === "Ask the person") {
       assert.ok(turn.evidence?.some(line => line === "Observed channel person: " + JSON.stringify({ senderId: "helper", recipientRef })));
@@ -84,6 +87,7 @@ test("Router asks before Work, records only confirmed assistance and associates 
   service.channels.receive(incoming("unrelated-quote", "Try an unrelated person"));
   service.channels.receive(incoming("echo-quote", "Try a bot echo"));
   await service.app.poll();
+  await service.app.waitForControl();
   const task = service.ledger.tasks().find(task => task.title === "Original release")!;
   assert.equal(task.source?.messageId, "known-quote");
   assert.equal(sends.length, 5);
@@ -93,8 +97,9 @@ test("Router asks before Work, records only confirmed assistance and associates 
   assert.doesNotMatch(sends[0].text,/\r?\n/,"the deadline stays on the same line as a short support request");
   assert.match(sends[0].text,/。麻烦在 /);
   assert.equal(sends[0].replyTo, undefined);
-  assert.equal(sends[1].conversationId, crossRef.conversationId);
-  assert.deepEqual(sends[1].mentions, ["helper"]);
+  const failedSend = sends.find(send => send.text.startsWith("Known failure"))!;
+  assert.equal(failedSend.conversationId, crossRef.conversationId);
+  assert.deepEqual(failedSend.mentions, ["helper"]);
   for (const title of ["Invented recipient", "Unrelated recipient", "Bot echo recipient"]) {
     const rejected = service.ledger.tasks().find(task => task.title === title)!;
     assert.equal(rejected.followUp, undefined);
@@ -108,7 +113,7 @@ test("Router asks before Work, records only confirmed assistance and associates 
   }
   assert.equal(task.work, undefined);
   assert.equal(task.followUp, undefined);
-  assert.equal(service.ledger.receipt(sends[1].id)?.outcome, "failed");
+  assert.equal(service.ledger.receipt(failedSend.id)?.outcome, "failed");
   assert.equal(service.ledger.task("failed-task")?.followUp, undefined);
   assert.equal(service.ledger.task("failed-task")?.interruption?.reason, "assistance-failed");
   await service.app.reconcileAssistance();
@@ -334,4 +339,63 @@ test("Router saying checked does not resolve an assistance breakpoint; explicit 
   assert.equal(sends[0]?.conversationId,source.conversationId);
   assert.equal(ledger.task("assistance-audit")?.phase,"closed");
   assert.equal(await app.patrol(date(5)),undefined);
+});
+
+for (const needsHelp of [true, false]) test("existing task gives the original Lead the named outreach before sending: " + needsHelp, async t => {
+  t.mock.timers.enable({apis: ["Date"], now: new Date("2027-01-03T05:10:00Z")});
+  const dir = await mkdtemp(join(tmpdir(), "cc-assistance-lead-"));
+  const ledger = new TaskLedger(join(dir, "tasks.sqlite"));
+  const store = new ChannelStore(join(dir, "channels.sqlite"));
+  const sends: SendIntent[] = [];
+  const channels = new ChannelGateway({ store, adapters: [{
+    id: "fixture",
+    async send(intent) {
+      sends.push(intent);
+      return { id: intent.id, channel: intent.channel, conversationId: intent.conversationId, state: "sent", messageId: "sent-" + sends.length };
+    }
+  }] });
+  const task = ledger.createTask({ id: "existing", title: "Existing entitlement investigation", source });
+  ledger.record(task.id, {kind:"link-session", role:"work", sessionId:"original-lead"});
+  ledger.record(task.id, {kind:"close", reason:"Missing prior entitlement snapshot"});
+  let leadCalls = 0;
+  const body = "麻烦核对一下变更前是否有导出权限，回有或没有就好。我用这个判断权限是不是这次变更丢的。";
+  const request = "找负责的同事核对一下呢";
+  const checkAt = "2027-01-03T14:00:00+08:00";
+  const app = new CCApplication({ dataDir: dir, workspace: dir, channels, ledger,
+    run: async ({role,resume}, turn) => {
+      if (turn.message !== request) return decision({action:"ignore"});
+      if (role === "router") return decision({action:"assist", taskId:task.id,
+        assistance: {...assistance, text:"Router draft asking for a database entry", checkAt: date(30)}});
+      assert.equal(role,"work");
+      assert.equal(resume,"original-lead");
+      assert.equal(turn.task,task.id);
+      assert.match(turn.objective, /answer the current question, not the whole thread/i);
+      assert.match(turn.objective, /one actionable ask/i);
+      assert.match(turn.currentFacts!.join(" "), /Missing prior entitlement snapshot/);
+      assert.equal(sends.length,0);
+      leadCalls++;
+      return { ...decision(needsHelp ? {action:"assist", assistance:{ ...assistance, recipientRef: unrelatedRef,
+        text:body, nextStep:"Compare the entitlement", checkAt }} : {action:"reply",text:"已经核对过了，不用再问。"}), sessionId: "original-lead" };
+    }
+  });
+  t.after(async () => { await app.close(); store.close(); ledger.close(); await rm(dir,{recursive:true,force:true}); });
+  channels.receive({...incoming(recipientRef.messageId,"Earlier reply"),senderId:"helper"});
+  await app.poll();
+  channels.receive(incoming("named-help",request,source.conversationId,source.messageId));
+  await app.poll(); await app.waitForControl();
+  assert.equal(leadCalls,1);
+  assert.equal(sends.length,1);
+  assert.equal(ledger.tasks().length,1);
+  assert.equal(ledger.task(task.id)?.sessions.work,"original-lead");
+  if (needsHelp) {
+    assert.deepEqual(sends[0].mentions,["helper"],"a Lead rewrite cannot silently replace the selected recipient");
+    assert.equal(sends[0].text,body + "麻烦今天 14:00 前回我一下。");
+    assert.equal(ledger.task(task.id)?.followUp?.plan.checkAt,"2027-01-03T06:00:00.000Z");
+  } else {
+    assert.deepEqual(sends[0].mentions ?? [],[]);
+    assert.equal(sends[0].replyTo,"named-help");
+    assert.equal(ledger.task(task.id)?.phase,"closed");
+  }
+  await app.poll(); await app.waitForControl();
+  assert.equal(sends.length,1);
 });

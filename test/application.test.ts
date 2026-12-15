@@ -574,6 +574,8 @@ test("progress reports observed Work permission denials without repeating the de
     if (turn.message === "Start fixture inspection") return result("router", "", { action: "work", title: "Fixture inspection" });
     assert.match(options.guidance ?? "", /never ask the requester to look for an approval screen or record/i);
     assert.match(options.guidance ?? "", /past denial cannot prove present access/i);
+    assert.match(options.guidance ?? "", /distinguish a missing link, a missing identity, a missing permission, and missing data/i);
+    assert.match(options.guidance ?? "", /do not repeat prior findings or list downstream checks/i);
     assert.match(options.guidance ?? "", /distinct, harmless operation/i);
     assert.ok(turn.evidence?.some(line => line.startsWith("CC Bot Work runtime:") && line.includes("bypassPermissions")));
     const packet = turn.evidence?.filter(line => line.startsWith("{")).map(line => JSON.parse(line));
@@ -1005,14 +1007,15 @@ test("a matched progress question resumes only its task Lead and does not execut
     assert.equal(options.resume, "assigned-lead");
     assert.equal(options.readOnlyProgress, true);
     assert.equal(turn.task, "assigned-task");
-    return result("assigned-lead", "Evidence collected; one check remains.");
+    assert.match(turn.objective, /lead with the concrete blocker/i);
+    return result("assigned-lead", "只读入口已有，缺的是 Bot 的查询权限。");
   });
   const m = message("original-progress", "Check the fixture");
   const source = { channel: m.channel, conversationId: m.conversationId, messageId: m.messageId };
   f.ledger.createTask({ id: "assigned-task", title: "Fixture progress", source });
   f.ledger.record("assigned-task", { kind: "link-session", role: "work", sessionId: "assigned-lead" });
   const before = f.ledger.task("assigned-task");
-  f.channels.receive(message("ask-progress", "Fixture progress?", "original-progress"));
+  f.channels.receive(message("ask-progress", "缺的是入口还是权限？", "original-progress"));
   await f.app.poll();
   await f.app.waitForControl();
   assert.deepEqual(roles, ["router", "work"]);
@@ -1020,7 +1023,7 @@ test("a matched progress question resumes only its task Lead and does not execut
   assert.equal(f.ledger.task("assigned-task")?.phase, before?.phase);
   assert.equal(f.ledger.task("assigned-task")?.work, undefined);
   assert.equal(f.sent.at(-1)?.replyTo, "ask-progress");
-  assert.equal(f.sent.at(-1)?.text, "Evidence collected; one check remains.");
+  assert.equal(f.sent.at(-1)?.text, "只读入口已有，缺的是 Bot 的查询权限。");
   await f.app.poll();
   assert.equal(f.sent.length, 1);
 });
