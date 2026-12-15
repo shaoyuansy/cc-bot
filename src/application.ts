@@ -55,6 +55,7 @@ type Decision = {
   updatedTitle?: string;
   instruction?: string;
   expectedAt?: string;
+  estimateMinutes?: number;
   outboundQuery?: string;
   runtimeAccess?: boolean;
   channelHistory?: ControlLookup["channelHistory"];
@@ -105,7 +106,9 @@ const decisionSchema = {
       properties: { channel: { type: "string" }, conversationId: { type: "string" }, messageId: { type: "string" } }
     },
     progressText: { type: "string", description: "Optional immediate reply for a user request that needs a longer Control lookup. Say what you are actually checking or what is already known, not just received. This is not the result; return a substantive answer after the lookup separately." },
-    instruction: { type: "string" }, expectedAt: { type: "string" }, outboundQuery: { type: "string" },
+    instruction: { type: "string" }, expectedAt: { type: "string" },
+    estimateMinutes: { type: "integer", minimum: 1, description: "Rough minutes to a usable result for a new task. Prefer this for elapsed-time estimates; use expectedAt for a feasible explicit deadline." },
+    outboundQuery: { type: "string" },
     runtimeAccess: { type: "boolean", description: "For a Control verification of current CC Bot access after a reported permission change or earlier denial. Checks current runtime settings and the linked workspace read, never reruns a denied command." },
     channelHistory: {
       type: "object", required: ["from", "to"], additionalProperties: false,
@@ -265,7 +268,7 @@ const dispatchGuide = [
   "Use a prerequisite only for a different task with a real ledger ID. For an external Issue or a situation that lacks a separate ledger task, use a timed check with the owner and what to verify.",
   "When asked what someone said or posted, or to find or summarize messages from a time range, use existing conversation evidence if sufficient; otherwise choose control and set channelHistory to the requested time window in the current conversation. Tell Control who or what to look for in instruction. Use the contact index to resolve a known name or nickname, and anchor relative dates to the original request time (Beijing UTC+08:00 unless the user specifies otherwise). No task lookup is required for a plain message-history question. Do not ask for pasted history before trying the available channel history. An empty result, an unsupported channel, and a failed read are different facts.",
   "Use one Router Control for task discovery, generic message history, or unassigned receipt lookups. It receives the relevant ledger, conversation, and receipt evidence together. Select multiple controlChecks only for a genuinely complex request needing separate independent analysis. Those Controls exchange evidence directly; Router makes the decision from their combined result.",
-  "For a genuinely new task, write one brief acceptance in the requester's language in text. Estimate when the result will be usable and return expectedAt as an ISO timestamp with timezone when the scope supports an estimate. The Host will add the time to the acceptance, so do not repeat it in text. An estimate is not a check-in time. Use the requester's deadline if feasible; if there is no reliable estimate yet, say so rather than inventing a time. Do not emit another acceptance for a routine task supplement or change.",
+  "For a genuinely new task, write one brief acceptance in the requester's language in text. Give a rough estimate for completing the requested scope in estimateMinutes; ordinary uncertainty, such as whether an initial access check will succeed, is not a reason to omit a rough estimate for a bounded task. For a feasible explicit deadline use expectedAt as an ISO timestamp with timezone. If a concrete unresolved dependency makes completion impossible to estimate yet, name what you will check first; the Host will add a progress check time instead of promising completion. Do not write a time or a generic estimate disclaimer in text; the Host formats the time. Do not emit another acceptance for a routine task supplement or change.",
   "Set resultDelivery to artifact only when the original requester explicitly asks to return the requested file to this original conversation. Set text for an explicit change to text-only. Use their current direct message, not quoted text, reviewer approval, or an assumption about a file. Omit it when delivery is unchanged. For a delivery-only update that needs no reply or new Work, return action ignore with the selected taskId and resultDelivery.",
   "For an existing task, apply supplements or changes to the same Work. Set text only if acknowledgment, a useful change in plan, or a focused question is warranted. Related consecutive supplements need not each get a reply; choose ignore for chatter or updates that need no action. Ask about a concrete blocking question when it first matters rather than waiting.",
   "When you discover that you sent a wrong message in this conversation, correct it promptly without waiting for someone to ask. Use correct with the observed Bot receiptId to retract alone, or include replacement when the conversation still needs a corrected reply. Use control with outboundQuery (a phrase or the empty string for recent sends) when the target was not quoted. Only the channel can confirm recall; never claim success from an unsupported or unconfirmed result.",
@@ -276,15 +279,19 @@ const dispatchGuide = [
 const workArtifactGuide = 'If completing a file for delivery, append one plain final line <work-artifact>{"name":"relative/path","kind":"file"}</work-artifact> to your result, using the exact path relative to this task workspace and kind "image" for an image. Omit the line for a text-only result or scratch files.';
 const imagePlaceholder = /\[(?:图片消息|图片|image)\]/iu;
 const scopedSamples = "When the request explicitly supplies sample data for a bounded test, use those inputs as the test evidence. For real work, verify against the sources the task requires.";
-const workGuide = "As task Lead, own the whole assignment. You may work directly or delegate independent slices inside this same task with native Agent or Workflow. Decide yourself what verification this task needs and whether it needs independent Review. Verify completion before any final delivery. If you decide that your completed verification is sufficient and independent Review is not needed, end with a separate line <lead-verified>record what you verified and the observed outcome</lead-verified>. Put only the requester-facing result above that line. If independent Review is needed or verification is incomplete, omit that marker. Router provides only channel delivery and its receipt. On continuation, combine the linked requirements, the prior Work report and the recorded tool results in the original session. Reuse existing evidence before querying again. For external-query claims preserve the source, scope or time window, and a minimal redacted excerpt or task-local evidence file so Review can check it without repeating the query. Say when a claim has no underlying record. When a shared convention affects your execution or verification, cite the relevant memory entry and report the environment or resource actually used with the evidence that confirms it. "
+const workGuide = "As task Lead, own the whole assignment. You may work directly or delegate independent slices inside this same task with native Agent or Workflow. Decide yourself what verification this task needs and whether it needs independent Review. Verify completion before any final delivery. If you decide that your completed verification is sufficient and independent Review is not needed, end with a separate line <lead-verified>record what you verified and the observed outcome</lead-verified>. Put only the requester-facing result above that line. If independent Review is needed or verification is incomplete, omit that marker. Supply the concrete checks and their observed results or file references to Review on a separate final line <review-evidence>internal evidence</review-evidence>. Do not add these details to the requester-facing result. Router provides only channel delivery and its receipt. On continuation, combine the linked requirements, the prior Work report and the recorded tool results in the original session. Reuse existing evidence before querying again. For external-query claims preserve the source, scope or time window, and a minimal redacted excerpt or task-local evidence file so Review can check it without repeating the query. Say when a claim has no underlying record. When a shared convention affects your execution or verification, cite the relevant memory entry and report the environment or resource actually used with the evidence that confirms it. "
   + scopedSamples + " " + approvalEvidenceGuide + " " + workArtifactGuide;
 const reviewGuide = "Judge the Work result against the original request and linked requirement updates. The assigned Work instruction describes this run; it does not replace the task's acceptance criteria. This review happens before any final Router delivery. Assess the proposed response or artifact now; Router sends it and verifies the receipt after approval. If Work itself was assigned an external action, check its evidence and flag it if incomplete. " + requesterReplyGuide + " If a finished result has useful private verification detail, preserve that in the review reason and return a clean requesterReply for final delivery rather than forwarding the notes. " + scopedSamples + " Open the reported artifacts or evidence needed to check the result. If you approve a work artifact for delivery, return artifact with the exact task-relative path and kind of the file you checked. If unacceptable, return the exact missing condition and what to verify after rework. Do not contact the channel. Use the native Agent tool to invoke only the relevant official specialists for code changes (a PR is not needed). When reviewing a partial result, ask Work to finish independent authorized checks that are still available; do not request a repeat of any denied operation. When execution or acceptance depends on shared conventions, invoke memory-use-reviewer with the recorded Work-time memory basis and execution evidence. Independent checks can run in parallel; synthesize one evidence-based verdict. Never treat a missing memory read as proof of a violation. " + approvalEvidenceGuide;
 
-function workCompletion(text: string, allowLeadVerification = true): { result: string; artifact?: WorkArtifact; leadVerification?: string } {
-  let result = text, artifact: WorkArtifact | undefined, leadVerification: string | undefined;
-  const marker = /(?:^|\r?\n)<(work-artifact|lead-verified)>([^\r\n]*)<\/\1>\s*$/u;
+function workCompletion(text: string, allowLeadVerification = true): { result: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string } {
+  let result = text, artifact: WorkArtifact | undefined, leadVerification: string | undefined, reviewEvidence: string | undefined;
+  const marker = /(?:^|\r?\n)<(work-artifact|lead-verified|review-evidence)>([^\r\n]*)<\/\1>\s*$/u;
   for (let found = marker.exec(result); found; found = marker.exec(result)) {
     result = result.slice(0, found.index).trimEnd();
+    if (found[1] === "review-evidence") {
+      reviewEvidence ??= found[2]!.trim() || undefined;
+      continue;
+    }
     if (found[1] === "lead-verified") {
       if (allowLeadVerification) leadVerification ??= found[2]!.trim() || undefined;
       continue;
@@ -295,7 +302,7 @@ function workCompletion(text: string, allowLeadVerification = true): { result: s
         artifact ??= { name: value.name, kind: value.kind };
     } catch {}
   }
-  return { result, ...(artifact && { artifact }), ...(leadVerification && result.trim() && { leadVerification }) };
+  return { result, ...(artifact && { artifact }), ...(leadVerification && result.trim() && { leadVerification }), ...(reviewEvidence && { reviewEvidence }) };
 }
 
 const workControlAgent = "control-facts";
@@ -1032,7 +1039,7 @@ export class CCApplication {
     try {
       result = await this.#role("work", {
         task:task.id,
-        objective:"An externally promised completion estimate is now due and the task is not yet delivered. Give a brief factual update for the original requester. Say what remains before they can use the result. Give a revised completion estimate only when supported; do not substitute a check-in time, close the task, or restart work. In text omit a new date because the Host formats expectedAt.",
+        objective:(task.checkInAt === notice.expectedAt ? "The first promised progress update is now due and the task is not yet delivered. " : "An externally communicated completion estimate is now due and the task is not yet delivered. ") + "Give a brief factual update for the original requester. Say what remains before they can use the result. Give a revised completion estimate only when supported; do not substitute a check-in time, close the task, or restart work. In text omit a new date because the Host formats expectedAt.",
         message:"Report the status of this overdue promise once.",
         currentFacts:[this.#controlEvidence(task, source, true, false)]
       }, {resume:task.sessions.work,taskId:task.id,traceId:notice.id,readOnlyProgress:true,
@@ -1500,16 +1507,21 @@ export class CCApplication {
   async #acknowledgeWork(task: Task, source: SourceRef, operation: string, decision: Decision, traceId?: string, newAcceptance = false) {
     const rawEstimate = decision.expectedAt?.trim();
     const instant = rawEstimate && /(?:Z|[+-]\d{2}:\d{2})$/i.test(rawEstimate) ? Date.parse(rawEstimate) : NaN;
-    const expectedAt = Number.isFinite(instant) && (!newAcceptance || instant > Date.now()) ? new Date(instant).toISOString()
-      : newAcceptance ? task.expectedAt : undefined;
+    const now = Date.now();
+    const minutes = decision.estimateMinutes;
+    const rough = typeof minutes === "number" && Number.isSafeInteger(minutes) && minutes > 0 ? now + minutes * 60_000 : NaN;
+    const expectedAt = Number.isFinite(instant) && (!newAcceptance || instant > now) ? new Date(instant).toISOString()
+      : newAcceptance ? task.expectedAt ?? (Number.isFinite(new Date(rough).getTime()) ? new Date(rough).toISOString() : undefined) : undefined;
+    // A progress check is a commitment to report, not an invented completion estimate.
+    const checkInAt = newAcceptance && !expectedAt ? task.checkInAt ?? new Date(now + 5 * 60_000).toISOString() : undefined;
     let reply = decision.text?.trim();
     if (newAcceptance) {
       reply ||= "接到了，我来处理。";
       if (expectedAt) {
         const time = this.#assistanceDeadlineLabel(expectedAt);
         if (!reply.includes(time)) reply += "\n预计完成：" + time + "。";
-      } else if (!/完成时间.{0,8}(?:不确定|待确认|估不准)|(?:还不能|暂时无法).{0,8}(?:估|确认)|(?:no|not).{0,18}(?:eta|estimate)/iu.test(reply)) {
-        reply += "\n目前还不能确认完成时间。";
+      } else if (checkInAt) {
+        reply += "\n我会在 " + this.#assistanceDeadlineLabel(checkInAt) + " 前更新进展。";
       }
     }
     if (!reply && !expectedAt) return task;
@@ -1520,7 +1532,8 @@ export class CCApplication {
       return task;
     }
     if (expectedAt && task.expectedAt !== expectedAt) task = this.ledger.record(task.id, { kind: "estimate", expectedAt });
-    if (reply) await this.#reply(source, reply, receiptId, task, false, undefined, traceId, undefined, newAcceptance ? expectedAt : undefined);
+    if (checkInAt && task.checkInAt !== checkInAt) task = this.ledger.record(task.id, { kind: "estimate", expectedAt: checkInAt, progressOnly: true });
+    if (reply) await this.#reply(source, reply, receiptId, task, false, undefined, traceId, undefined, newAcceptance ? expectedAt ?? checkInAt : undefined);
     return task;
   }
 
@@ -2170,6 +2183,7 @@ export class CCApplication {
         const declared = work.artifact;
         const artifact = declared && await this.#artifact(task.id, declared);
         const deliverable = [
+          ...(work.reviewEvidence ? ["Internal Lead readback/evidence: " + work.reviewEvidence] : []),
           ...(current.resultDelivery ? ["Latest requested delivery mode: " + current.resultDelivery.kind] : []),
           ...(declared ? ["Work deliverable: " + JSON.stringify(declared),
             ...(artifact ? ["Use native Read on " + artifact.path] : [])] : [])

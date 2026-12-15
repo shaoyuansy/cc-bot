@@ -32,7 +32,8 @@ export interface Task {
   createdAt: string;
   updatedAt: string;
   expectedAt?: string;
-  work?: { eventId: string; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; at: string };
+  checkInAt?: string;
+  work?: { eventId: string; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; at: string };
   review?: { sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; finalApproved?: boolean; requesterReply?: string; verifiedBy?: "lead"; at: string };
   delivery?: { eventId: string; receiptId: string; at: string };
   closure?: { eventId: string; reason: string; cancelled: boolean; at: string };
@@ -53,8 +54,8 @@ export type TaskEvent = (
   | { kind: "add-source"; source: SourceRef; requirement?: true; resultDelivery?: ResultDelivery; updatedTitle?: string }
   | { kind: "link-session"; role: SessionRole; sessionId: string }
   | { kind: "start" }
-  | { kind: "estimate"; expectedAt: string }
-  | { kind: "work-complete"; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest }
+  | { kind: "estimate"; expectedAt: string; progressOnly?: true }
+  | { kind: "work-complete"; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest }
   | { kind: "review"; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; workEventId?: string; finalApproved?: boolean; requesterReply?: string }
   | { kind: "lead-verified"; sessionId: string; workEventId: string }
   | { kind: "interrupted"; sessionId?: string; reason: InterruptionReason; detail?: string }
