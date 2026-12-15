@@ -1,3 +1,4 @@
+import { withReplyReview } from "./fixtures/reply-review.ts";
 
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -117,7 +118,7 @@ test("patrol reserves each task through decision and starts at most four distinc
   ledger.record("a",{kind:"interrupted",id:"extra-a",reason:"disconnected",at:began});
   const app = new CCApplication({
     dataDir:dir,workspace:dir,channels,ledger,
-    run:async ({role,resume},turn) => {
+    run:withReplyReview(async ({role,resume},turn) => {
       assert.equal(role,"work");
       assert.ok(resume?.startsWith("lead-"));
       const taskId = JSON.parse(turn.message).taskId as string;
@@ -126,7 +127,7 @@ test("patrol reserves each task through decision and starts at most four distinc
       await holds.get(taskId)!.promise;
       active--;
       return decision(resume!,{action:"close",instruction:"Verified task-specific disposition"});
-    }
+    })
   });
   try {
     app.dispatchPatrol();
@@ -163,7 +164,7 @@ test("one patrol keeps its reservation across Control until one durable task sta
   let checks = 0, controlCalls = 0, starts = 0;
   seed(ledger,"original");
   ledger.record("original",{kind:"interrupted",id:"other-original",reason:"disconnected",at:began});
-  const app = new CCApplication({dataDir:dir,workspace:dir,channels,ledger,abortController:stop,run:async (options) => {
+  const app = new CCApplication({dataDir:dir,workspace:dir,channels,ledger,abortController:stop,run:withReplyReview(async (options) => {
     if (options.role === "control") {
       controlCalls++;
       await control.promise;
@@ -181,7 +182,7 @@ test("one patrol keeps its reservation across Control until one durable task sta
       throw new Error("The fixture stops after observing durable start");
     }
     return decision("review",{accepted:false,reason:"No final handoff requested"});
-  }});
+  })});
   try {
     app.dispatchPatrol();
     await until(() => controlCalls === 1,"expected Control to own the temporary evidence request");

@@ -1,3 +1,4 @@
+import { withReplyReview } from "./fixtures/reply-review.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -28,7 +29,7 @@ async function fixture(t: import("node:test").TestContext, run: ApplicationOptio
     return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"out-"+sends.length};
   },...extra};
   const channels = new ChannelGateway({store,adapters:[adapter]});
-  const app = new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run});
+  const app = new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run: withReplyReview(run)});
   t.after(async()=>{await app.close();store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
   return {app,channels,store,ledger,sends};
 }

@@ -1,3 +1,4 @@
+import { withReplyReview } from "./fixtures/reply-review.ts";
 
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -54,7 +55,7 @@ test("queue audit leaves an unacknowledged source to Router and detects the same
   const ledger=new TaskLedger(":memory:");
   const store=new ChannelStore(":memory:");
   const channels=new ChannelGateway({store,adapters:[]});
-  const app=new CCApplication({workspace:dir,dataDir:dir,channels,ledger,run:async () => assert.fail("Audit launches no model turns")});
+  const app=new CCApplication({workspace:dir,dataDir:dir,channels,ledger,run:withReplyReview(async () => assert.fail("Audit launches no model turns"))});
   t.after(async () => {await app.close();store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
   channels.receive({...source,kind:"message",revision:"original",senderId:"fixture-user",text:"Do the work",occurredAt:Date.parse(old)});
   ledger.createTask({id:"queued",title:"A staged task",source,at:old});
@@ -76,7 +77,7 @@ test("missing review goes to the same Lead read-only, then Review uses the exist
     return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"fixture-delivery"};
   }}]});
   const calls:string[]=[];
-  const app=new CCApplication({workspace:dir,dataDir:dir,channels,ledger,run:async (options,turn) => {
+  const app=new CCApplication({workspace:dir,dataDir:dir,channels,ledger,run:withReplyReview(async (options,turn) => {
     calls.push(options.role);
     if (options.role === "work") {
       assert.equal(options.resume,"original-lead");
@@ -87,7 +88,7 @@ test("missing review goes to the same Lead read-only, then Review uses the exist
     assert.equal(options.role,"review");
     assert.ok(turn.evidence?.includes("Work result to verify: Saved and verified"));
     return {sessionId:"original-review",text:"",durationMs:1,output:{accepted:true,finalApproved:true,reason:"Existing work checked"}};
-  }});
+  })});
   t.after(async () => {await app.close();store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
   channels.receive({...source,kind:"message",revision:"original",senderId:"fixture-user",text:"Do the work",occurredAt:Date.parse(old)});
   const intake=store.message(source.channel,source.conversationId,source.messageId,true)!;
@@ -117,14 +118,14 @@ test("an untracked running task stays unresolved even if the audit model asks to
   const store=new ChannelStore(":memory:");
   const channels=new ChannelGateway({store,adapters:[]});
   let inspections=0;
-  const app=new CCApplication({workspace:dir,dataDir:dir,channels,ledger,run:async (options,turn) => {
+  const app=new CCApplication({workspace:dir,dataDir:dir,channels,ledger,run:withReplyReview(async (options,turn) => {
     assert.equal(options.role,"work");
     assert.equal(options.resume,"original-task");
     assert.equal(options.readOnlyProgress,true);
     assert.match(turn.objective,/Do not start Work on this audit notice/);
     inspections++;
     return {sessionId:"original-task",text:"",durationMs:1,output:{action:"work",instruction:"Retry the prior step"}};
-  }});
+  })});
   t.after(async () => {await app.close();store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
   ledger.createTask({id:"old",title:"Old Work",at:old});
   ledger.record("old",{kind:"start",at:old});
@@ -149,7 +150,7 @@ test("old live Work is not mistaken for an orphan while its original Lead owns e
   let entered!: () => void, release!: () => void;
   const active=new Promise<void>(resolve=>{entered=resolve;});
   const finish=new Promise<void>(resolve=>{release=resolve;});
-  const app=new CCApplication({workspace:dir,dataDir:dir,channels,ledger,run:async (options,turn) => {
+  const app=new CCApplication({workspace:dir,dataDir:dir,channels,ledger,run:withReplyReview(async (options,turn) => {
     if (options.role==="router") return {sessionId:"router",text:"",durationMs:1,output:{action:"work",title:"Live task",instruction:turn.message}};
     if (options.role==="work") {
       entered();
@@ -157,7 +158,7 @@ test("old live Work is not mistaken for an orphan while its original Lead owns e
       return {sessionId:"live-lead",text:"Completed",durationMs:1};
     }
     return {sessionId:"review",text:"",durationMs:1,output:{accepted:true,finalApproved:true,reason:"Checked"}};
-  }});
+  })});
   t.after(async () => {release();await app.waitForWork();await app.close();store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
   channels.receive({...source,kind:"message",revision:"original",senderId:"fixture-user",text:"Do the work",occurredAt:Date.now()});
   try {

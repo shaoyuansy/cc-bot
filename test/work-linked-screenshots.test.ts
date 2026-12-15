@@ -1,3 +1,4 @@
+import { withReplyReview } from "./fixtures/reply-review.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -30,7 +31,7 @@ test("a second Work turn reads original screenshots through the linked same-room
     }
   }] });
   const runs: { resume?: string; paths: string[]; message: string }[] = [];
-  const app = new CCApplication({ channels, ledger, workspace: dir, dataDir: dir, async run(options, turn) {
+  const app = new CCApplication({ channels, ledger, workspace: dir, dataDir: dir, run: withReplyReview(async (options, turn ) => {
     if (options.role === "work") {
       const paths = (turn.attachments ?? []).map(line => line.replace(/^Use native Read on /, ""));
       assert.equal(paths.length, 2);
@@ -44,7 +45,7 @@ test("a second Work turn reads original screenshots through the linked same-room
         kind: "time", checkAt: "2030-01-01T06:00:00Z", assignee: "Bot", nextStep: "Recheck the fixture."
       } });
     return fixtureResult("router", "", { action: "work", taskId: ledger.tasks()[0]?.id, title: "Original screenshots" });
-  } });
+  }) });
   t.after(async () => { await app.close(); store.close(); ledger.close(); await rm(dir, { recursive: true, force: true }); });
   const now = Date.now();
   const receive = (seq: number, text: string, fields: Partial<InboundMessage> = {}) => channels.receive({

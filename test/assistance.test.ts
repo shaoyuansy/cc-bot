@@ -1,3 +1,4 @@
+import { withReplyReview } from "./fixtures/reply-review.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -69,7 +70,7 @@ test("Router asks before Work, records only confirmed assistance and associates 
     const ledger = new TaskLedger(join(dir, "tasks.sqlite"));
     const store = new ChannelStore(join(dir, "channels.sqlite"));
     const channels = new ChannelGateway({ store, adapters: [adapter] });
-    const app = new CCApplication({ dataDir: dir, workspace: dir, channels, ledger, run });
+    const app = new CCApplication({ dataDir: dir, workspace: dir, channels, ledger, run: withReplyReview(run) });
     return { app, ledger, channels, close: () => { store.close(); ledger.close(); } };
   }
   let service = open();
@@ -150,7 +151,7 @@ test("a reviewed blocker without a named contact reports to the original request
   }}]});
   t.after(async()=>{store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
   const report = "已核对历史记录。剩余问题需要外部协助，目前没有能确认的联系人，故障本身尚未解决。";
-  const app = new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:async ({role,guidance},turn)=>{
+  const app = new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:withReplyReview(async ({role,guidance},turn)=>{
     if(role==="work")return {...decision(undefined),sessionId:"work",text:"Read-only checks done; cannot identify the helper."};
     if(role==="review")return {...decision({accepted:true,reason:"Verified partial findings"}),sessionId:"review"};
     assert.match(guidance??"",/External help requires an identified, reachable person/);
@@ -159,7 +160,7 @@ test("a reviewed blocker without a named contact reports to the original request
       return decision({action:"close",blockedReport:report,instruction:"No confirmed external contact"});
     }
     return decision({action:"work",title:"Blocked fixture",instruction:"Check available sources"});
-  }});
+  })});
   channels.receive(incoming("original-blocked","Check the issue"));
   await app.poll();
   await app.waitForWork();
@@ -210,7 +211,7 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
     assistance:{channel:"fixture",conversationId:crossRef.conversationId,nextStep:"Confirm fixture result",checkAt:deadline,requestedAt:date(3),recipientName:"示例同事",requestText:"核对迁移前的角色，以及当前报表权限。",blockingReason:"只读入口登录未完成，取不到记录。",ownerRef}});
   let checked=0;
   let ran=0;
-  const app=new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:async ({role,resume,readOnlyProgress,guidance},turn)=>{
+  const app=new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:withReplyReview(async ({role,resume,readOnlyProgress,guidance},turn)=>{
     if(role==="work" && !readOnlyProgress){
       assert.equal(resume,"original-work");
       assert.ok(turn.currentFacts?.some(text=>text.includes("Verified fixture evidence")));
@@ -236,7 +237,7 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
     assert.match(turn.objective,/sample was never identified/);
     assert.match(guidance ?? "", /first person \(I or 我\)/);
     return decision({action:"close",blockedSummary:{blocker:"我请示例同事 18:30 前核对，到点还没收到迁移前的角色和当前报表权限。",ask:""}});
-  }});
+  })});
   assert.equal(await app.patrol(date(29)),undefined);
   assert.equal((await app.patrol(deadline))?.taskId,task.id);
   await app.waitForWork();
@@ -275,7 +276,7 @@ test("patrol hands the original Lead the due predecessor facts and continues its
     nextStep: "Check the scheduled delivery", checkAt: date(6) }, at: date(0) });
   let resumed: string | undefined;
   let observed = 0;
-  const app = new CCApplication({ dataDir: dir, workspace: dir, channels, ledger, run: async ({ role, resume, readOnlyProgress }, turn) => {
+  const app = new CCApplication({ dataDir: dir, workspace: dir, channels, ledger, run: withReplyReview(async ({ role, resume, readOnlyProgress }, turn) => {
     if (role === "work" && !readOnlyProgress) {
       resumed = resume;
       return { sessionId: "original-work", text: "Verified result", durationMs: 1 };
@@ -297,7 +298,7 @@ test("patrol hands the original Lead the due predecessor facts and continues its
     assert.equal(predecessor.status, "closed");
     assert.equal(predecessor.closure.reason, "Verified prerequisite");
     return decision({ action: "work", instruction: "Continue from the confirmed prerequisite" });
-  } });
+  }) });
   assert.equal((await app.patrol(date(4)))?.taskId, "dependent");
   assert.deepEqual(ledger.task("dependent")?.followUp?.plan, { ...plan, checkAt: date(20) });
   assert.equal(await app.patrol(date(5)), undefined);
@@ -325,7 +326,7 @@ test("Router saying checked does not resolve an assistance breakpoint; explicit 
   ledger.recordReceipt({id:"unknown-audit-help",taskId:"assistance-audit",source,purpose:"assistance",outcome:"unknown",recipientId:"helper",
     assistance:{channel:source.channel,conversationId:source.conversationId,nextStep:"Read help",checkAt:date(30),requestedAt:date(1)},at:date(1)});
   let pass=0;
-  const app=new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:async ({role},turn)=>{
+  const app=new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:withReplyReview(async ({role},turn)=>{
     assert.equal(role,"router");
     assert.match(turn.objective,/minute ledger audit/);
     assert.ok(turn.evidence?.some(line=>line.includes("No confirmed delivery")));
@@ -333,7 +334,7 @@ test("Router saying checked does not resolve an assistance breakpoint; explicit 
     if(++pass===1) return decision({action:"reply",text:"I checked"});
     if(pass===2) return decision({action:"follow_up",followUp:{kind:"time",assignee:"Bot",checkAt:date(40),nextStep:"Wait indefinitely"}});
     return decision({action:"close",blockedReport:"Could not verify delivery to the helper. The task remains blocked."});
-  }});
+  })});
   assert.equal(ledger.auditAssistance(date(2)),1);
   const notice=(await app.patrol(date(2)))!;
   assert.equal((await app.patrol(date(3)))?.id,notice.id);
@@ -368,7 +369,7 @@ for (const needsHelp of [true, false]) test("existing task gives the original Le
   const request = "找负责的同事核对一下呢";
   const checkAt = "2027-01-03T14:00:00+08:00";
   const app = new CCApplication({ dataDir: dir, workspace: dir, channels, ledger,
-    run: async ({role,resume}, turn) => {
+    run: withReplyReview(async ({role,resume}, turn) => {
       if (turn.message !== request) return decision({action:"ignore"});
       if (role === "router") return decision({action:"assist", taskId:task.id,
         assistance: {...assistance, text:"Router draft asking for a database entry", checkAt: date(30)}});
@@ -382,7 +383,7 @@ for (const needsHelp of [true, false]) test("existing task gives the original Le
       leadCalls++;
       return { ...decision(needsHelp ? {action:"assist", assistance:{ ...assistance, recipientRef: unrelatedRef,
         text:body, nextStep:"Compare the entitlement", checkAt }} : {action:"reply",text:"已经核对过了，不用再问。"}), sessionId: "original-lead" };
-    }
+    })
   });
   t.after(async () => { await app.close(); store.close(); ledger.close(); await rm(dir,{recursive:true,force:true}); });
   channels.receive({...incoming(recipientRef.messageId,"Earlier reply"),senderId:"helper"});

@@ -1,3 +1,4 @@
+import { withReplyReview } from "./fixtures/reply-review.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -44,7 +45,7 @@ for (const batch of [false, true]) test("Router can read a DingTalk screenshot b
   }});
   const channels = new ChannelGateway({ store, adapters:[adapter] });
   let routerReads = 0;
-  const app = new CCApplication({ workspace: dir, dataDir: dir, ledger, channels, async run(options, turn) {
+  const app = new CCApplication({ workspace: dir, dataDir: dir, ledger, channels, run: withReplyReview(async (options, turn ) => {
     assert.equal(options.role, "router");
     let output: Record<string, unknown> = { action: "ignore" };
     if (turn.message === request || turn.objective.startsWith("Process this numbered batch")) {
@@ -65,7 +66,7 @@ for (const batch of [false, true]) test("Router can read a DingTalk screenshot b
     }
     return { sessionId: "router-test", text: "", output, durationMs: 1,
       firstOutputMs: 1, usage: { inputTokens: 1, outputTokens: 1 } };
-  }});
+  })});
   t.after(async () => { store.close(); ledger.close(); await rm(dir, {recursive:true, force:true}); });
   const source = { channel: adapter.id, conversationId: conversation, messageId: "original" };
   for (const taskId of [...tasks, "unrelated"]) {
@@ -123,7 +124,7 @@ test("a separately sent addressed request receives the same-room screenshot and 
     }
   }});
   const channels = new ChannelGateway({store, adapters:[adapter]});
-  const app = new CCApplication({workspace:dir,dataDir:dir,ledger,channels,async run(options, turn) {
+  const app = new CCApplication({workspace:dir,dataDir:dir,ledger,channels,run: withReplyReview(async (options, turn ) => {
     let output: Record<string, unknown> = { action:"ignore" };
     if (options.role === "router") {
       assert.match(turn.history?.join("\n") ?? "", /Same-room batch 823/);
@@ -142,7 +143,7 @@ test("a separately sent addressed request receives the same-room screenshot and 
       work.resolve();
     } else if (options.role === "review") output = {accepted:false,reason:"Fixture stops before delivery"};
     return {sessionId:options.role+"-fixture",text:"",output,durationMs:1,firstOutputMs:1,usage:{inputTokens:1,outputTokens:1}};
-  }});
+  })});
   t.after(async () => { await app.waitForWork(); await app.close(); store.close(); ledger.close(); await rm(dir,{recursive:true,force:true}); });
   channels.receive(message("old","old-reference",{attachments:[png]}),now-240_000);
   channels.receive(message("outside","other-room",{conversationId:"outside",attachments:[png]}),now-3_000);

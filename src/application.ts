@@ -907,6 +907,8 @@ export class CCApplication {
         ? "There is an existing Work result with no independent Review verdict. Choose review to give that exact result to Review. Do not rerun Work, repeat prior effects, or deliver it on your own. If evidence is missing, ask Control, record a real dependency, or close with a truthful reason."
         : assistanceGap
         ? "The minute ledger audit found an assistance breakpoint. Verify both a successful channel receipt addressed to the named person and an actual deadline. Pending or unknown is not sent; do not resend an unconfirmed request, say the person was notified, or start a person wait without both facts. Read the existing receipt with Control if needed. Resolve the breakpoint: if confirmed and a deadline exists, use the recorded state; if it cannot be delivered or the deadline cannot be established, return close with blockedSummary to notify the original requester and settle. A reply saying checked, ignore, or setting another timer does not resolve the breakpoint."
+        : notice.kind === "interruption" && notice.reason === "reply-review-rejected"
+        ? "The independent reply reviewer did not approve the wording or facts of the proposed reply. Address the cited gap in the original Lead. Revise the reply using existing findings first; do not repeat the task or replay side effects. If a concrete fact is actually missing, arrange only that check. Never send the rejected draft."
         : notice.kind === "interruption" && notice.reason === "review-requirements-changed"
         ? "The request changed after the prior result or review. Read the latest task input and choose only the work still needed. The previous verdict does not authorize delivery. " + externalAssistanceGuide
         : untrackedEffect
@@ -922,6 +924,8 @@ export class CCApplication {
         }) : []), ...(task ? [describe(task), ...this.#recipientEvidence(task.sources)] : []),
         ...(originalQueueRequest && !originalQueueRequest.disposition ?
           ["Original request: " + JSON.stringify(originalQueueRequest.message.text.slice(0, 1600)), requestReference(originalQueueRequest)] : []),
+        ...(notice.kind === "interruption" && notice.reason === "reply-review-rejected" && task?.interruption?.detail
+          ? ["Independent reply review finding: " + task.interruption.detail] : []),
         ...(assistanceGap?.detail ? ["Assistance audit finding: " + assistanceGap.detail] : []),
         ...(assistanceReceipt ? ["Recorded assistance receipt: " + JSON.stringify(this.#receiptEvidence(assistanceReceipt))] : []),
         ...(task?.work ? ["Latest Work findings: " + task.work.result] : []),
@@ -1997,13 +2001,24 @@ export class CCApplication {
     const deadline = existing?.assistance?.checkAt ??
       (Number.isFinite(requestedDeadline) ? new Date(requestedDeadline).toISOString() : "");
     const owner = ownerRef && task.sources.some(scope => inConversation(scope, ownerRef)) && this.#observedRecipient(ownerRef);
+    const body = text.trim();
+    const separator = /[。！？.!?]$/u.test(body) ? "" : "。";
+    const shortDeadline = this.#acceptanceTimeLabel(deadline, Date.now());
+    const deadlineText = /^\d{2}:\d{2}$/u.test(shortDeadline) ? "麻烦今天 " + shortDeadline + " 前回我一下。"
+      : shortDeadline.startsWith("明天 ") ? "麻烦" + shortDeadline + " 前回我一下。"
+      : "麻烦在 " + shortDeadline + " 前回复。";
+    const draft = body + separator + deadlineText;
+    const priorSend = this.channels.store.receipt(operation);
+    const outgoing = deadline && !priorSend && (!existing || existing.outcome === "unknown")
+      ? await this.#reviewOutgoing(task, renewedFrom ?? source, draft, "assistance", traceId, deadline)
+      : priorSend?.sentText ?? draft;
     if (renewedFrom && !existing && deadline && (task.phase === "closed" || task.phase === "delivered")) {
       this.ledger.record(task.id, { id: operation + ":resume", kind: "resume" });
     }
     const pending = this.ledger.recordReceipt({
       id: operation, taskId: task.id, source, outcome: deadline ? "unknown" : "failed", purpose: "assistance", recipientId,
       assistance: existing?.assistance ?? { channel, conversationId, nextStep: nextStep.trim(), checkAt: deadline,
-        requestedAt: new Date().toISOString(), requestText: text.trim(),
+        requestedAt: new Date().toISOString(), requestText: outgoing,
         ...(request.expectedReply?.trim() && {expectedReply: request.expectedReply.trim()}),
         ...(request.blockingReason?.trim() && {blockingReason: request.blockingReason.trim()}),
         ...(request.recipientName?.trim() && {recipientName: request.recipientName.trim()}), ...(owner && {ownerRef}) }
@@ -2011,14 +2026,8 @@ export class CCApplication {
     if (pending.outcome !== "unknown") return;
     this.#event("channel.send", "Channel assistance send requested", "router", task.id, undefined,
       { id: "send:" + operation, traceId });
-    const body = text.trim();
-    const separator = /[。！？.!?]$/u.test(body) ? "" : "。";
-    const shortDeadline = this.#acceptanceTimeLabel(deadline, Date.now());
-    const deadlineText = /^\d{2}:\d{2}$/u.test(shortDeadline) ? "麻烦今天 " + shortDeadline + " 前回我一下。"
-      : shortDeadline.startsWith("明天 ") ? "麻烦" + shortDeadline + " 前回我一下。"
-      : "麻烦在 " + shortDeadline + " 前回复。";
     const receipt = await this.channels.send({ id: operation, channel, conversationId,
-      text: body + separator + deadlineText,
+      text: outgoing,
       replyTo: replyTo && task.sources.some(scope => scope.channel === channel && scope.conversationId === conversationId) &&
         this.channels.store.message(channel, conversationId, replyTo, true) ? replyTo : undefined,
       mentions: [recipientId] });
@@ -2649,8 +2658,54 @@ export class CCApplication {
     return work;
   }
 
+  async #reviewOutgoing(task: Task, source: SourceRef, draft: string,
+    purpose: "reply" | "delivery" | "assistance", traceId?: string, deadline?: string) {
+    const readSource = () => this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
+    const basis = () => {
+      const current = this.ledger.task(task.id);
+      const request = readSource();
+      const revisions = current ? [current.source, ...current.requirementSources ?? []].map(ref => {
+        const entry = ref && this.channels.store.message(ref.channel, ref.conversationId, ref.messageId, true);
+        return [ref, entry?.message.revision, entry?.disposition];
+      }) : [];
+      return JSON.stringify([current?.phase, current?.requirementEventId, current?.work?.eventId,
+        current?.followUp?.eventId, request?.message.revision, request?.disposition, revisions]);
+    };
+    const snapshot = basis();
+    const request = readSource();
+    const result = await this.#role("review", {
+      objective: "Review the exact outward task reply. This is reply review only, not execution or result verification.",
+      message: draft,
+      task: task.id,
+      history: request && !request.disposition ? [request.message.text, ...this.#sourceHistory(request)] : [],
+      currentFacts: [
+        "Reply purpose: " + purpose,
+        ...(deadline ? ["Preserve the stated deadline: " + deadline] : []),
+        ...(task.work ? ["Lead's recorded result (claims must stay within its evidence): " + task.work.result] : [])
+      ]
+    }, {taskId:task.id, traceId, sessionName:"Reply review", replyReview:true,
+      schema:{type:"object",properties:{accepted:{type:"boolean"},text:{type:"string"},reason:{type:"string"}},
+        required:["accepted","text","reason"],additionalProperties:false},
+      guidance: requesterReplyGuide + " You alone apply the outward reply rules. Keep the correct facts, recipient's concrete next step, timing, scope and intended audience. Check current account authorization rather than repeating an old identity assumption. Check natural first-person wording, truthful and specific blockers, no deflection or internal development detail. When wording is the only issue, return corrected text now; otherwise accept the draft unchanged. On a missing fact that affects the reply, reject and describe precisely what Lead must supply. Never invent facts, agreements or credentials. Output only the accepted text or a rejection reason; do not contact anyone." });
+    const verdict = result.output as { accepted?: boolean; text?: string; reason?: string } | undefined;
+    const approved = verdict?.accepted === true && typeof verdict.text === "string" ? verdict.text.trim() : "";
+    if (snapshot !== basis() || !this.#available()) throw new RoleRunError("stale-reply-review");
+    if (!approved) {
+      const detail = verdict?.reason?.trim().slice(0, 500) || "The reply reviewer returned no approved text.";
+      this.#event("reply.review", detail, "review", task.id, undefined, {state:"failed",traceId});
+      if (purpose === "delivery" && this.ledger.task(task.id)?.phase === "completed")
+        this.ledger.record(task.id,{kind:"interrupted",reason:"reply-review-rejected",detail});
+      throw new RoleRunError("reply-review-rejected");
+    }
+    this.#event("reply.review", "Reply text approved before sending", "review", task.id, undefined, {state:"completed",traceId});
+    return approved;
+  }
+
   async #reply(source: SourceRef, text: string, operation: string, task?: Task, delivery = false,
     file?: {path:string;kind:"image"|"file"}, traceId?: string, mentions?: string[], promisedAt?: string) {
+    const existing = this.channels.store.receipt(operation);
+    if (task && text.trim() && !existing)
+      text = await this.#reviewOutgoing(task, source, text, delivery ? "delivery" : "reply", traceId, promisedAt);
     if (task) this.ledger.recordReceipt({
       id: operation, taskId: task.id, source, outcome: "unknown", ...(promisedAt && {promisedAt}),
       ...(delivery && { final: true, workEventId: task.work?.eventId, fileAttached: file !== undefined })
@@ -2706,7 +2761,7 @@ export class CCApplication {
 
   #failureDiagnostics = new Map<Role, ReturnType<typeof createSdkFailureDiagnostics>>();
 
-  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; workSource?: SourceRef; readOnlyProgress?: boolean; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}) {
+  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; workSource?: SourceRef; readOnlyProgress?: boolean; replyReview?: boolean; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}) {
     const preparingAt = role === "router" && input.traceId && this.#options.resources ? performance.now() : undefined;
     const resources = await this.#options.resources?.(role);
     if (role === "router" && !input.relay && resources?.operatorPrinciples !== undefined)
@@ -2771,7 +2826,7 @@ export class CCApplication {
       if (!diagnostics) this.#failureDiagnostics.set(role, diagnostics = createSdkFailureDiagnostics(env ?? process.env));
       const options: RoleRunOptions = {
         role, workspace, dataDir, model, env, effort, abortController, resume: input.resume, sessionName,
-        relayOnly: !!input.relay, readOnlyProgress: input.readOnlyProgress, resources: input.relay ? undefined : resources?.sdk,
+        relayOnly: !!input.relay, readOnlyProgress: input.readOnlyProgress, replyReview: input.replyReview, resources: input.relay ? undefined : resources?.sdk,
         guidance: input.relay ? undefined : formatRoleGuidance({ role, guidance: input.guidance, indexes: resources?.indexes, principles: resources?.principles }),
         outputFormat: input.schema ? { type: "json_schema", schema: input.schema } : undefined,
         agents: workTaskId ? { [workControlAgent]: {
