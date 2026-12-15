@@ -1642,3 +1642,37 @@ for (const sameSender of [true,false]) test("final delivery follows the original
  assert.deepEqual(f.ledger.task("continued-task")?.source,source,"old source is kept as history, not overwritten");
  assert.equal(f.ledger.task("continued-task")?.phase,"delivered");
 });
+
+test("a quoted headless-login question carries the same requester's prior account context through Router and Lead", async t => {
+  const consent = "Handler 用我授权的钉钉账号，登录我自己确认";
+  const earlier = "Handler 支持哪种登录方式？";
+  const ask = "无头登录方式";
+  const other = "另一个人声明可以使用他的账号";
+  const answer = "服务器不用开浏览器。可以用你授权的钉钉账号，由你在钉钉扫码并确认。我还没启动登录。";
+  let lead = 0;
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "router" && turn.message !== ask) return result("router", "", { action:"ignore" });
+    assert.match((turn.history ?? []).join("\n"), /Handler 用我授权的钉钉账号/);
+    assert.doesNotMatch((turn.history ?? []).join("\n"), /另一个人声明/);
+    assert.match(options.guidance ?? "", /dedicated account is not required/);
+    if (options.role === "router") return result("router", "", { action:"work", taskId:"login-info", instruction:"Explain headless sign-in only; do not initiate login." });
+    assert.equal(options.role,"work");
+    assert.equal(options.resume,"existing-login-lead");
+    assert.match(turn.objective,/do not initiate login/);
+    lead++;
+    return result("existing-login-lead",answer + "\n<lead-verified>Fixture checked the documented method; no login was started.</lead-verified>");
+  });
+  const initial = message("login-method", earlier);
+  const source = {channel:initial.channel,conversationId:initial.conversationId,messageId:initial.messageId};
+  f.ledger.createTask({id:"login-info",title:"验证 Handler CLI 登录方式",source});
+  f.ledger.record("login-info",{kind:"link-session",role:"work",sessionId:"existing-login-lead"});
+  f.ledger.record("login-info",{kind:"close",reason:"Earlier inquiry complete"});
+  f.channels.receive(message("account-choice",consent)); await f.app.poll();
+  f.channels.receive({...message("other-account",other),senderId:"other"}); await f.app.poll();
+  f.channels.receive(initial); await f.app.poll();
+  f.channels.receive({...message("earlier-answer","先看服务器支持什么登录方式","login-method"), own:true}); await f.app.poll();
+  f.channels.receive(message("headless-method",ask,"earlier-answer")); await f.app.poll(); await f.app.waitForWork();
+  assert.equal(lead,1);
+  assert.equal(f.ledger.tasks().length,1);
+  assert.ok(f.sent.some(sent => sent.text === answer));
+});

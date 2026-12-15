@@ -210,7 +210,7 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
     assistance:{channel:"fixture",conversationId:crossRef.conversationId,nextStep:"Confirm fixture result",checkAt:deadline,requestedAt:date(3),recipientName:"示例同事",requestText:"核对迁移前的角色，以及当前报表权限。",blockingReason:"只读入口登录未完成，取不到记录。",ownerRef}});
   let checked=0;
   let ran=0;
-  const app=new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:async ({role,resume,readOnlyProgress},turn)=>{
+  const app=new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:async ({role,resume,readOnlyProgress,guidance},turn)=>{
     if(role==="work" && !readOnlyProgress){
       assert.equal(resume,"original-work");
       assert.ok(turn.currentFacts?.some(text=>text.includes("Verified fixture evidence")));
@@ -234,7 +234,7 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
     assert.match(evidence,/只读入口登录未完成/);
     assert.match(turn.objective,/not something they agreed to/);
     assert.match(turn.objective,/sample was never identified/);
-    assert.match(turn.objective,/say I or 我, not the Bot/);
+    assert.match(guidance ?? "", /first person \(I or 我\)/);
     return decision({action:"close",blockedSummary:{blocker:"我请示例同事 18:30 前核对，到点还没收到迁移前的角色和当前报表权限。",ask:""}});
   }});
   assert.equal(await app.patrol(date(29)),undefined);

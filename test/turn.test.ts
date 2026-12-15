@@ -35,3 +35,14 @@ test("applicable administered rules join only matching SDK role guidance", () =>
   }
   assert.doesNotMatch(formatTurn({ objective: "Review", message: "new fact" }), /applicable_principles/);
 });
+
+test("all role prompts share outward self-reference and account-state rules, including turns without extra guidance", () => {
+  for (const role of ["router", "work", "review", "control"] as const) {
+    const guidance = formatRoleGuidance({ role });
+    assert.match(guidance, /first person \(I or 我\)/);
+    assert.match(guidance, /dedicated account is not required/);
+    assert.match(guidance, /never expands to a different service, task, or actor/);
+    assert.match(guidance, /question about the sign-in method is not an instruction/);
+    assert.match(guidance, /official headless flows/);
+  }
+});
