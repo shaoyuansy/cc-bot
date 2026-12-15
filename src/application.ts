@@ -2487,6 +2487,8 @@ export class CCApplication {
       let finishStandalone: ((deadline?: string) => void) | undefined;
       const workEventId = randomUUID();
       let completed: Task | undefined;
+      let operationInputSequence = current.work?.operationInputSequence;
+      let executionResume = current.sessions.work;
       const persistWork = (result: RoleResult, verified = true) => {
         if (completed) return;
         const active = this.ledger.task(task.id);
@@ -2496,7 +2498,7 @@ export class CCApplication {
         completed = this.ledger.record(task.id, {id:workEventId, kind:"work-complete", sessionId:result.sessionId,
           ...candidate, operation:operationCheckpoint(rawOperation,result.toolReceipts ?? []), instruction, memoryEvidence:result.memoryEvidence,
           permissionDenials:result.permissionDenials, toolReceipts:result.toolReceipts, progressRequest,
-          resultRequest: replySelection === "original" ? undefined : resultRequest, responseRequest, replySelection, transcriptEntryId:result.transcriptEntryId});
+          resultRequest: replySelection === "original" ? undefined : resultRequest, responseRequest, operationInputSequence, replySelection, transcriptEntryId:result.transcriptEntryId});
         this.#event("work.recorded", "Work result persisted", "work", task.id, undefined, {id:"work:" + workEventId, traceId});
       };
       try {
@@ -2531,6 +2533,12 @@ export class CCApplication {
         const continuation = !!operationInput && this.#routeContext(operationInput).assistanceTask?.id === current.id;
         const requestPhase = continuation ? "confirmation" : operationInput ? "new-input" : "internal";
         const freshAfterExpiry = !!current.operationGoal && requestPhase === "new-input" && priorAttempt === "expired";
+        if (freshAfterExpiry && operationInput && operationInputSequence !== operationInput.sequence) {
+          // New execution context of the same task Lead: the old SDK transcript can
+          // contain instructions and tool assumptions scoped to an ended attempt.
+          executionResume = undefined;
+          operationInputSequence = operationInput.sequence;
+        }
         const privateNativeOutput = (original?.message.channel === "web" && original.message.senderId === "console-operator") ||
           inputs.some(entry => entry.message.channel === "web" && entry.message.senderId === "console-operator" &&
           entry.message.operatorTaskInput?.taskId === current.id);
@@ -2561,27 +2569,27 @@ export class CCApplication {
             operationAttempt: { prior:priorAttempt, request:requestPhase, expiresAt:previousChallenge?.expiresAt } }),
           message, task: task.id, attachments: workAttachments, citations: sources.map(requestReference),
           history: freshAfterExpiry
-            ? carriedRequirements
+            ? carriedRequirements.filter(item => !item.startsWith("History from an ended attempt;"))
             : [...carriedRequirements, ...new Set(sources.flatMap(entry => this.#sourceHistory(entry))), ...priorFacts],
           currentFacts: [...assistanceFacts, ...(responseRequest ? ["Current conversation for a task response: " + JSON.stringify(responseRequest.source),
             "Original task conversation: " + JSON.stringify(current.source)] : []), ...(current.operationGoal ? [
             "Required final outcome: " + current.operationGoal,
             "Verified private handoff route: " + (this.#accountHolderRoute(current, responseRequest) ? "available" : "unavailable"),
             ...(privateNativeOutput ? ["Originating client output is available to this authenticated console requester: the ordinary execution history in this same task shows the original native tool result. Return only the officially displayed user-facing challenge there, never machine credentials. The holder can compare that original output with the private notification; the message alone is not the source to trust. No additional terminal is missing for viewing that output."] : []),
-            "Prior effects: " + (current.interruption?.reason === "unknown-effect" ? "inspect the existing effect before initiating anything again"
-              : priorAttempt === "expired" && requestPhase === "new-input" ? "the previous device attempt expired. Any one-at-a-time or wait-for-confirmation instruction for that attempt has ended. A fresh explicit request to start is not a repeat of the previous attempt; keep lasting scope and provider rules, and use the native client for the new action."
+            "Prior effects: " + (freshAfterExpiry ? "the previous device attempt expired. Any one-at-a-time or wait-for-confirmation instruction for that attempt has ended. A fresh explicit request to start is not a repeat of the previous attempt; keep lasting scope and provider rules, and use the native client for the new action."
+              : current.interruption?.reason === "unknown-effect" ? "inspect the existing effect before initiating anything again"
               : priorAttempt === "active" || previous?.operation?.stage === "started" ? "Check the actual provider session and whether the previous process is still alive. An unexpired challenge is usable only while its originating attempt is still alive. If it stopped and login did not take effect, do not reuse the code: on an authorized start or rework, initiate one fresh attempt yourself. A confirmation reply only checks the attempt already issued." : "no start recorded; old blocker text is not a tool attempt")
           ] : [])],
           evidence: [
-            ...(current.interruption ? ["Recorded work interruption: " + JSON.stringify(current.interruption)] : []),
-            ...(current.interruption?.reason === "unknown-effect"
+            ...(!freshAfterExpiry && current.interruption ? ["Recorded work interruption: " + JSON.stringify(current.interruption)] : []),
+            ...(!freshAfterExpiry && current.interruption?.reason === "unknown-effect"
               ? ["The prior turn's effect is unknown. Check what already happened before continuing; do not repeat it blindly."] : [])
           ]
-        }, { resume: current.sessions.work, taskId: task.id, traceId, handoff, guidance: workGuide + " " + leadReplyRouteGuide + " " + userAuthorizationGuide + " " + requesterReplyGuide,
+        }, { resume: executionResume, taskId: task.id, traceId, handoff, guidance: workGuide + " " + leadReplyRouteGuide + " " + userAuthorizationGuide + " " + requesterReplyGuide,
           workSource: inputs[0] && sourceOf(inputs[0]), onSupplement: noteProgressRequest, onResult: persistWork,
           ...(current.operationGoal && {onStandalone: (finish: (deadline?: string) => void) => { finishStandalone = finish; }}) });
       } catch (error) {
-        const sessionId = error instanceof RoleRunError ? error.sessionId ?? current.sessions.work : current.sessions.work;
+        const sessionId = error instanceof RoleRunError ? error.sessionId ?? executionResume : executionResume;
         if (sessionId) this.ledger.record(task.id, { kind: "link-session", role: "work", sessionId });
         if (error instanceof RoleRunError && error.previousResult) persistWork(error.previousResult, false);
         const active = this.ledger.task(task.id);

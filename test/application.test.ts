@@ -2116,12 +2116,12 @@ test("a fresh native request no longer inherits an expired attempt's wait instru
     if(o.role==="router") return result("router","",{action:"ignore"});
     if(o.role==="review") return result("review","",{accepted:true,finalApproved:false,reason:"fixture stops here"});
     if(o.readOnlyProgress) return result("original-lead","",{action:"close",blockedSummary:{blocker:"Fixture stopped."}});
-    assert.equal(o.resume,"original-lead");
+    assert.equal(o.resume,undefined,"expired authorization transcript cannot control the new attempt");
     assert.equal(turn.message,fresh);
     assert.deepEqual(turn.operationAttempt,{prior:"expired",request:"new-input",expiresAt:"2025-01-01T00:00:00.000Z"});
     assert.match((turn.currentFacts??[]).join(" "),/fresh explicit request to start is not a repeat/);
     assert.match((turn.currentFacts??[]).join(" "),/authenticated console requester.*original native tool result/);
-    assert.match((turn.history??[]).join(" "),/ended attempt; not a current instruction.*Do not start a second attempt/);
+    assert.doesNotMatch((turn.history??[]).join(" "),/Do not start a second attempt/);
     attempts++;
     return result("original-lead","No result from test fixture.\n<operation-checkpoint>"+JSON.stringify({stage:"not-started",nextOwner:"lead",nextStep:"Fixture stopped."})+"</operation-checkpoint>");
   },undefined,undefined,undefined,undefined,undefined,true);
