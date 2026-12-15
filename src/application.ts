@@ -2038,7 +2038,8 @@ export class CCApplication {
     const draft = body + separator + deadlineText;
     const priorSend = this.channels.store.receipt(operation);
     const outgoing = deadline && !priorSend && (!existing || existing.outcome === "unknown")
-      ? await this.#reviewOutgoing(task, renewedFrom ?? source, draft, "assistance", traceId, deadline, request.accountHolderAuthorization === true)
+      ? await this.#reviewOutgoing(task, renewedFrom ?? source, draft, "assistance", traceId, deadline,
+        request.accountHolderAuthorization ? handoff?.presentation ?? "private-message" : undefined)
       : priorSend?.sentText ?? draft;
     if (handoff && (!outgoing.includes(handoff.verificationUrl) || !outgoing.includes(handoff.userCode))) {
       this.ledger.record(task.id, { kind:"interrupted", reason:"reply-review-rejected",
@@ -2371,7 +2372,9 @@ export class CCApplication {
           objective: current.operationGoal
             ? "Carry out the latest authorized requester goal in this task using the actual provider-supported steps. Required operation outcome: " +
               current.operationGoal + ". " + operationReportGuide + " Account-holder confirmation delivery: " +
-              (this.#accountHolderRoute(current) ? "the requester has a verified private route." : "no verified private route.")
+              (this.#accountHolderRoute(current)
+                ? "the Host delivers the reviewed confirmation to the verified requester. If the official flow asks them to look at the originating client, that client is this authenticated task page, which can display the same observed output. Do not assume a separate terminal is needed."
+                : "no verified private notification route.")
             : instruction,
           ...(current.operationGoal && { assignmentHint: instruction }),
           message, task: task.id, attachments: workAttachments, citations: sources.map(requestReference),
@@ -2557,7 +2560,9 @@ export class CCApplication {
       if (!latest) return;
       await this.#assist(latest, judged.source, {
           accountHolderAuthorization: true,
-          text: "请打开 " + challenge.verificationUrl + "，用本人账号核对短码 " + challenge.userCode + " 并确认。确认后回这条消息告诉我一声，不用把短码发回来。",
+          text: challenge.presentation === "originating-client"
+            ? "本次登录授权链接：" + challenge.verificationUrl + "。原任务显示的短码是 " + challenge.userCode + "。请先在原任务「登录确认」核对同一个码，再用本人账号扫码确认。确认完回这条消息，不用发回短码。"
+            : "请打开 " + challenge.verificationUrl + "，用本人账号核对短码 " + challenge.userCode + " 并确认。确认后回这条消息告诉我一声，不用把短码发回来。",
           checkAt: challenge.expiresAt,
           nextStep: "Verify the already initiated operation with the official provider or client. Do not initiate a new attempt.",
           expectedReply: "Whether the requester confirmed on the official page; never ask them to return the code."
@@ -2746,7 +2751,7 @@ export class CCApplication {
   }
 
   async #reviewOutgoing(task: Task | undefined, source: SourceRef, draft: string,
-    purpose: "reply" | "delivery" | "assistance", traceId?: string, deadline?: string, accountHolderAuthorization = false) {
+    purpose: "reply" | "delivery" | "assistance", traceId?: string, deadline?: string, accountHolderAuthorization?: AuthorizationHandoff["presentation"]) {
     const readSource = () => this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
     const basis = () => {
       const current = task && this.ledger.task(task.id);
@@ -2767,7 +2772,10 @@ export class CCApplication {
       history: request && !request.disposition ? [request.message.text, ...this.#sourceHistory(request)] : [],
       currentFacts: [
         "Reply purpose: " + purpose,
-        ...(accountHolderAuthorization ? ["Recipient is the original requester's verified private route. Preserve the provider's exact official page and its user-facing confirmation code; do not include credentials, machine-only device codes, or ask for a code in reply."] : []),
+        ...(accountHolderAuthorization ? ["Recipient is the original requester's verified private route. Preserve the provider's exact official page. " +
+          (accountHolderAuthorization === "originating-client"
+            ? "Preserve the exact client-displayed user code and the instruction to compare it with the originating task page before approving."
+            : "Preserve its user-facing confirmation code; do not include client credentials or ask for a code in reply.")] : []),
         ...(deadline ? ["Preserve the stated deadline: " + deadline] : []),
         ...(task?.operationGoal ? ["Required operation outcome: " + task.operationGoal, "Recorded operation checkpoint: " + JSON.stringify(operationSummary(task.work?.operation))] : []),
         ...(task?.work ? ["Lead's recorded result (claims must stay within its evidence): " + task.work.result] : []),

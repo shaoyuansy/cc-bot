@@ -9,7 +9,7 @@ import { CCApplication } from "../src/application.ts";
 import { ChannelGateway, ChannelStore } from "../src/channels/index.ts";
 import type { ChannelAdapter, SendIntent, InboundMessage } from "../src/channels/index.ts";
 import { TaskLedger } from "../src/ledger/index.ts";
-import { createWebAPI } from "../src/console/web-api.ts";
+import { createWebAPI, originatingAuthorization } from "../src/console/web-api.ts";
 import { RoleRunError } from "../src/role-runner.ts";
 import type { ApplicationOptions } from "../src/application.ts";
 
@@ -106,11 +106,12 @@ for (const scenario of ["private", "unreachable", "expired"] as const) {
   });
 }
 
-test("official user challenge survives the Lead/Review handoff unchanged and is not final delivery", { timeout: 5000 }, async t => {
+for (const presentation of ["private-message", "originating-client"] as const) {
+test("official user challenge survives the Lead/Review handoff: " + presentation, { timeout: 5000 }, async t => {
   const start = "Start and verify official login using my account.";
   const authorization = {
     verificationUrl:"https://example.test/confirm/?client=cli#approve",userCode:"FIXTURE-A9",
-    expiresAt:new Date(Date.now()+600000).toISOString()
+    expiresAt:new Date(Date.now()+600000).toISOString(),presentation
   };
   let dispositionTurns=0, verifyCalls=0, taskId="";
   const confirmation="I approved on the provider page";
@@ -154,10 +155,15 @@ test("official user challenge survives the Lead/Review handoff unchanged and is 
   f.channels.receive(message("explicit-login",start));
   await f.app.poll(); await f.app.waitForWork();
   const task=f.ledger.tasks()[0]!;
-  const drafts=f.sent.filter(x=>x.text.includes(authorization.userCode));
+  const drafts=f.sent.filter(x=>x.text.includes(authorization.verificationUrl));
   assert.equal(drafts.length,1);
   assert.equal(drafts[0]!.conversationId,"operator-dm");
-  assert.ok(drafts[0]!.text.includes(authorization.verificationUrl));
+  assert.ok(drafts[0]!.text.includes(authorization.userCode));
+  if(presentation==="originating-client") assert.match(drafts[0]!.text,/核对同一个码/u);
+  const view=originatingAuthorization(task,f.ledger);
+  assert.equal(view?.userCode,presentation==="originating-client"?authorization.userCode:undefined);
+  assert.equal(view?.verificationUrl,presentation==="originating-client"?authorization.verificationUrl:undefined);
+  assert.equal(originatingAuthorization(task,f.ledger,Date.parse(authorization.expiresAt)),undefined);
   assert.equal(dispositionTurns,0);
   assert.equal(task.followUp?.plan.kind,"person");
   assert.equal(task.followUp?.plan.checkAt,authorization.expiresAt);
@@ -171,7 +177,9 @@ test("official user challenge survives the Lead/Review handoff unchanged and is 
   assert.equal(verifyCalls,1);
   assert.equal(f.ledger.task(task.id)?.phase,"delivered");
   assert.equal(f.sent.filter(x=>x.text.includes(authorization.userCode)).length,1);
+  assert.equal(originatingAuthorization(f.ledger.task(task.id)!,f.ledger),undefined);
 });
+}
 
 test("channel → Router → Work → review → original Work → confirmed delivery", async t => {
   const workResume: (string | undefined)[] = [];
