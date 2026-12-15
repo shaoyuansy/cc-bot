@@ -1584,12 +1584,17 @@ test("a short unquoted account instruction resumes the uniquely matched login ta
       if(turn.message===ask){refusal++;return result("router","",{action:"reply",text:"不能使用你的个人账号"});}
       return result("router","",{action:"ignore"});
     }
+    if(o.role==="review")return result("operation-review","",{accepted:true,finalApproved:true,reason:"Fixture checks capability only"});
+    if(o.readOnlyProgress){
+      assert.match((turn.currentFacts??[]).join(" "),/Do not choose final delivery/);
+      return result("existing-cli-lead","",{action:"close",blockedSummary:{blocker:"A private verification surface is missing.",ask:""}});
+    }
     assert.equal(o.role,"work");assert.equal(o.resume,"existing-cli-lead");assert.equal(turn.task,"old-cli");assert.equal(turn.message,ask);
     assert.match(turn.objective,/prepare the service's official sign-in/);
     assert.match(turn.objective,/do not sign in for the user/i);
     assert.match((turn.history??[]).join(" "),/Example CLI/);
     lead++;
-    return result("existing-cli-lead","请在官方页面确认登录。\n<lead-verified>Fixture official login path only.</lead-verified>");
+    return result("existing-cli-lead",'还没发起登录。\n<operation-checkpoint>{"stage":"not-started","nextOwner":"lead","nextStep":"Find the official private verification surface"}</operation-checkpoint>');
   });
   const origin={channel:"fixture",conversationId:"another-room",messageId:"initial-cli"};
   for(const [id,title] of [["old-cli","接入并验证 Example CLI"],["old-web","排查 Example 平台无法登录"]]){
@@ -1603,7 +1608,8 @@ test("a short unquoted account instruction resumes the uniquely matched login ta
   assert.equal(lead,1);assert.equal(refusal,0);
   assert.equal(f.ledger.tasks().length,2);
   assert.equal(f.ledger.task("old-web")?.phase,"closed");
-  assert.ok(f.sent.some(x=>x.text==="请在官方页面确认登录。"));
+  assert.ok(f.sent.some(x=>x.text==="A private verification surface is missing."));
+  assert.equal(f.ledger.task("old-cli")?.delivery,undefined);
 });
 
 test("an account question and context from another sender never auto-start a login", async t => {
@@ -1737,4 +1743,63 @@ for (const accept of [true,false]) test("Router direct answers use the same inde
   assert.equal(reviewed,1);
   assert.equal(f.ledger.tasks().length,0);
   assert.deepEqual(f.sent.map(s=>s.text),accept?[approved]:[]);
+});
+
+for (const informational of [true,false]) test("reply review separates an environment probe from execution and an unfinished action from delivery: "+informational, async t => {
+  const draft = "没开交互终端，所以命令启动不了。请你自己在服务器运行。";
+  const approved = "我只检查了终端，没运行命令。还需要一个你能自己完成确认的入口。";
+  const cast = (event: object) => event as SDKMessage;
+  const f = await fixture(t, async (o,turn,observe) => {
+    if(o.role==="router")return result("router","",{action:"work",title:"通过官方流程准备登录",instruction:"Use the official method"});
+    assert.equal(o.role,"work");
+    assert.match(o.guidance ?? "", /An environment probe.*is not proof/);
+    assert.match(o.guidance ?? "", /Do not ask the requester to run a command you can run/);
+    observe?.(cast({type:"assistant",message:{content:[{type:"tool_use",id:"probe",name:"Bash",input:{command:"fixture-secret-probe"}}]}}));
+    observe?.(cast({type:"user",message:{content:[{type:"tool_result",tool_use_id:"probe",content:"fixture-private-output",is_error:false}]}}));
+    return result("lead",draft+"\n<lead-verified>Only terminal availability was checked.</lead-verified>");
+  }, undefined, undefined, undefined, async (_,turn)=>{
+    if(turn.message!==draft)return result("reply-review","",{accepted:true,text:turn.message,reason:"Acknowledgment"});
+    const facts=turn.currentFacts?.join("\n")??"";
+    assert.match(facts,/Host-observed native tool receipts/);
+    assert.match(facts,/"tool":"Bash","outcome":"tool-returned"/);
+    assert.doesNotMatch(facts,/fixture-secret-probe|fixture-private-output|SDK-observed permission denials/);
+    return result("reply-review","",{accepted:informational,text:informational?approved:"",reason:informational?"A probe did not establish the provider refused":"The requested action was not started; check the supported confirmation surface before any new attempt"});
+  });
+  f.channels.receive(message("official-login",informational?"查一下官方登录流程是怎么开始的":"发起官方登录，之后我来确认"));
+  await f.app.poll(); await f.app.waitForWork();
+  assert.deepEqual(f.ledger.tasks()[0]?.work?.toolReceipts,[{id:"probe",tool:"Bash",outcome:"tool-returned"}]);
+  assert.equal(f.sent.some(x=>x.text===approved),informational);
+  assert.ok(!f.sent.some(x=>x.text===draft));
+  if(!informational)assert.equal(f.ledger.tasks()[0]?.interruption?.reason,"reply-review-rejected");
+});
+
+for(const state of ["probe","waiting","verified"] as const)test("operation contract controls final delivery independently of the Review draft: "+state,async t=>{
+  const cast=(event:object)=>event as SDKMessage;
+  let outcomeReview=0;
+  const f=await fixture(t,async(o,turn,observe)=>{
+    if(o.role==="router")return result("router","",{action:"work",title:"Connect an external service",instruction:"Complete and verify the connection",operationGoal:"verified"});
+    if(o.role==="review"){outcomeReview++;return result("review","",{accepted:true,finalApproved:true,requesterReply:"Verified connection",reason:"Fixture verdict"});}
+    if(o.readOnlyProgress){
+      assert.match((turn.currentFacts??[]).join(" "),/Do not choose final delivery/);
+      return result("original-lead","",{action:"follow_up",followUp:{kind:"time",nextStep:"Check the named provider confirmation",assignee:"lead",checkAt:"2090-01-01T00:00:00Z"}});
+    }
+    assert.match(turn.objective,/Required operation outcome: verified/);
+    observe?.(cast({type:"assistant",message:{content:[{type:"tool_use",id:"observed-call",name:"Bash",input:{}}]}}));
+    observe?.(cast({type:"user",message:{content:[{type:"tool_result",tool_use_id:"observed-call",content:"redacted",is_error:false}]}}));
+    const operation=state==="probe"?{stage:"verified",nextOwner:"none",nextStep:"Treated a probe as completion",receiptId:"not-observed"}
+      :state==="waiting"?{stage:"started",nextOwner:"requester",nextStep:"Confirm the provider prompt",receiptId:"observed-call"}
+      :{stage:"verified",nextOwner:"none",nextStep:"Read back the resulting connection",receiptId:"observed-call"};
+    return result("original-lead","An outward result\n<operation-checkpoint>"+JSON.stringify(operation)+"</operation-checkpoint>\n<lead-verified>Not an independent check.</lead-verified>");
+  });
+  f.channels.receive(message("operation-"+state,"Connect and verify this service."));
+  await f.app.poll();await f.app.waitForWork();
+  const task=f.ledger.tasks()[0]!;
+  assert.equal(task.operationGoal,"verified");
+  assert.equal(outcomeReview,1,"Lead self-check cannot bypass evidence review for an external operation");
+  assert.equal(task.work?.operation?.stage,state==="probe"?undefined:state==="waiting"?"started":"verified");
+  assert.equal(task.phase,state==="verified"?"delivered":"completed");
+  assert.equal(Boolean(task.followUp),state!=="verified","unfinished operation keeps a tracked next step");
+  assert.equal(task.review?.finalApproved,state==="verified");
+  assert.equal(f.sent.some(s=>s.text==="Verified connection"),state==="verified");
+  assert.ok(!f.sent.some(s=>s.text.includes("operation-checkpoint")));
 });

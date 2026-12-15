@@ -19,6 +19,7 @@ import { workPermissionEvidence, type Role } from "./runtime.ts";
 import type { RouterMemoryChange } from "./knowledge/index.ts";
 import { formatRoleGuidance, formatTurn } from "./turn.ts";
 import { workCompletion } from "./work-result.ts";
+import { OperationEvidence, meetsOperationGoal, operationCheckpoint, operationReportGuide } from "./operation-evidence.ts";
 import { reviewAgents } from "./review/roles.ts";
 import type { RolePrinciple, Turn } from "./turn.ts";
 
@@ -56,6 +57,7 @@ export type Decision = {
   blockedOwnerRef?: SourceRef;
   title?: string;
   updatedTitle?: string;
+  operationGoal?: "started" | "verified";
   instruction?: string;
   expectedAt?: string;
   estimateMinutes?: number;
@@ -89,6 +91,7 @@ const decisionSchema = {
     action: { enum: ["reply", "task_progress", "work", "control", "close", "follow_up", "assist", "correct", "ignore"] },
     text: { type: "string" }, taskId: { type: "string" },
     title: { type: "string", description: "New tasks only. A concise description of the actual goal from current and referenced messages. Do not use generic wording such as 这是你的工作 or merely copy an instruction." },
+    operationGoal: {enum:["started","verified"], description:"For a Work assignment that explicitly asks you to cause an external effect (not research or status): use started only if the requested end point is initiation; otherwise require verified completion. Omit for a how-to question."},
     updatedTitle: { type: "string", description: "Only with work or controlAction=work on an existing task, when the current request clarifies its vague original title or materially changes its goal. Give a concise standalone title for the same task. Omit for status, ordinary evidence, routine follow-up and rework with unchanged goals." },
     closeTaskIds: { type: "array", items: { type: "string" },
       description: "For close only: exact ledger IDs of all confirmed tasks the requester wants closed. The reply text is sent after the closure is recorded, so say what is closed, not what you will close." },
@@ -1428,7 +1431,7 @@ export class CCApplication {
     const { candidates, exact, quote, assistanceTask, accountContinuation, turn } = context;
     const traceId = traceOf(entry);
     if (accountContinuation) return this.#applyDecision(entry, candidates, {
-      action: "work", taskId: accountContinuation.id,
+      action: "work", taskId: accountContinuation.id, operationGoal: "verified",
       instruction: "Continue the identified authorization task. Check and prepare the service's official sign-in for this requester within the original task scope. Do not sign in for the user or treat written consent as a completed login. If the user must confirm, tell them the exact next step; verify the resulting session and access before claiming success. Do not send sign-in challenges or credentials to a group or to a different task origin. " + userAuthorizationGuide
     }, workBatch);
     let decision = planned ?? await this.#askRouter<Decision>(turn, undefined, { traceId }, entry.admittedAt);
@@ -1506,6 +1509,8 @@ export class CCApplication {
       const resultDelivery = this.#requestedDelivery(task, entry, decision.resultDelivery);
       if (!isNew || resultDelivery) task = this.ledger.record(task.id, { id: operation + ":requirements",
         kind: "add-source", source, ...(!isNew && { requirement: true, updatedTitle: concreteTaskTitle(decision.updatedTitle) }), resultDelivery });
+      if ((decision.operationGoal === "started" || decision.operationGoal === "verified") && task.operationGoal !== decision.operationGoal)
+        task = this.ledger.record(task.id, {id:operation + ":operation-goal",kind:"operation-goal",goal:decision.operationGoal});
       const newAcceptance = task.id === operation && entry.message.kind === "message" && !entry.message.own;
       task = await this.#acknowledgeWork(task, source, operation, decision, traceId, newAcceptance);
       const instruction = decision.instruction ?? text;
@@ -2285,8 +2290,11 @@ export class CCApplication {
         if (active?.phase !== "running") return;
         this.ledger.record(task.id, {kind:"link-session",role:"work",sessionId:result.sessionId});
         completed = this.ledger.record(task.id, {id:workEventId, kind:"work-complete", sessionId:result.sessionId,
-          ...workCompletion(result.text, verified), instruction, memoryEvidence:result.memoryEvidence,
-          permissionDenials:result.permissionDenials, progressRequest, resultRequest, transcriptEntryId:result.transcriptEntryId});
+          ...(() => {
+            const {rawOperation,...candidate}=workCompletion(result.text, verified && !current.operationGoal);
+            return {...candidate,operation:operationCheckpoint(rawOperation,result.toolReceipts ?? [])};
+          })(), instruction, memoryEvidence:result.memoryEvidence,
+          permissionDenials:result.permissionDenials, toolReceipts:result.toolReceipts, progressRequest, resultRequest, transcriptEntryId:result.transcriptEntryId});
         this.#event("work.recorded", "Work result persisted", "work", task.id, undefined, {id:"work:" + workEventId, traceId});
       };
       try {
@@ -2320,6 +2328,8 @@ export class CCApplication {
         ];
         const priorFacts = previous ? [
           "Prior Work report (compare with the underlying evidence; not a fresh verification): " + previous.result,
+          ...(previous.operation ? ["Prior operation checkpoint: " + JSON.stringify(previous.operation) +
+            ". Verify the current effect before retrying any previous initiation."] : []),
           ...(previous.reviewEvidence ? ["Previously recorded private evidence; confirm whether it still applies: " + previous.reviewEvidence] : []),
           ...(artifact ? ["Prior Work evidence artifact: " + artifact.path] : [])
         ] : [];
@@ -2327,7 +2337,8 @@ export class CCApplication {
           ? JSON.stringify(inputs.map(({ message }, i) => ({ position: i + 1, text: message.text })))
           : inputs[0]?.message.text ?? original?.message.text ?? task.title;
         workResult = await this.#role("work", {
-          objective: instruction, message, task: task.id, attachments: workAttachments, citations: sources.map(requestReference),
+          objective: instruction + (current.operationGoal ? "\nRequired operation outcome: " + current.operationGoal + ". " + operationReportGuide : ""),
+          message, task: task.id, attachments: workAttachments, citations: sources.map(requestReference),
           history: [...carriedRequirements, ...new Set(sources.flatMap(entry => this.#sourceHistory(entry))), ...priorFacts],
           currentFacts: [...assistanceFacts],
           evidence: [
@@ -2394,7 +2405,7 @@ export class CCApplication {
     };
     if (!currentResult()) return;
     let judged = current;
-    if (!judged.review && work.leadVerification) {
+    if (!judged.review && work.leadVerification && !judged.operationGoal) {
       const verification = { kind: "lead-verified" as const, id: work.eventId + ":lead-verified", sessionId: work.sessionId, workEventId: work.eventId, requirements };
       const settled = dueReview ? this.ledger.recordDueReview(dueReview, verification) : this.ledger.record(task.id, verification);
       if (!settled) return;
@@ -2444,6 +2455,11 @@ export class CCApplication {
             ...(work.instruction ? ["Assigned Work instruction: " + work.instruction] : []),
             ...deliverable, ...memoryBasis,
             ...(work.permissionDenials?.length ? ["Observed Work SDK permission denials (not approval requests): " + JSON.stringify(work.permissionDenials)] : []),
+            ...(current.operationGoal ? [
+              "Required operation outcome: " + current.operationGoal,
+              "Recorded operation checkpoint (host matched any positive stage to a native tool result; check its semantics independently): " + JSON.stringify(work.operation ?? null),
+              "Observed native tool receipts for that candidate: " + JSON.stringify(work.toolReceipts ?? [])
+            ] : []),
             "Work result to verify: " + work.result
           ]
         }, { taskId: task.id, traceId, schema: reviewSchema, guidance: reviewGuide, resume, receivedSessionEventId,
@@ -2456,7 +2472,7 @@ export class CCApplication {
         const reviewed = { kind: "review" as const, sessionId: review.sessionId, accepted: verdict.accepted,
           reason: verdict.reason, artifact: verdict.accepted ? verdict.artifact : undefined, workEventId: work.eventId,
           requirements,
-          finalApproved: verdict.accepted ? verdict.finalApproved : undefined,
+          finalApproved: verdict.accepted ? meetsOperationGoal(current.operationGoal,work.operation) ? verdict.finalApproved : false : undefined,
           requesterReply: verdict.accepted && verdict.finalApproved && typeof verdict.requesterReply === "string"
             ? requesterReadyText(verdict.requesterReply) || undefined : undefined };
         const settled = dueReview ? this.ledger.recordDueReview(dueReview, reviewed) : this.ledger.record(task.id, reviewed);
@@ -2479,7 +2495,9 @@ export class CCApplication {
         return;
       }
     }
-    const verdict = judged.review!;
+    const verifiedReview = judged.review!;
+    const canDeliverOperation = meetsOperationGoal(judged.operationGoal,work.operation);
+    const verdict = canDeliverOperation ? verifiedReview : {...verifiedReview,finalApproved:false,requesterReply:undefined};
     const reviewId = verdict.eventId ?? work.eventId + ":legacy-review:" + verdict.at;
     const handoff = { taskId: task.id, sessionId: verdict.sessionId };
     if (!verdict.accepted) {
@@ -2517,6 +2535,9 @@ export class CCApplication {
         + (judged.resultDelivery ? " A final reply uses the recorded request's delivery mode. Supply the reply text; do not repeat the file path." : verdict.artifact ? " If delivering the checked artifact, use the recorded review artifact." : ""),
       message: original?.message.text || task.title,
       currentFacts: ["Latest Work report: " + work.result, "Review conclusion: " + verdict.reason,
+        ...(judged.operationGoal ? ["Required operation outcome: " + judged.operationGoal,
+          "Recorded checkpoint: " + JSON.stringify(work.operation ?? null),
+          ...(canDeliverOperation ? [] : ["Do not choose final delivery: the requested operation outcome is not established. Use the exact recorded next owner and step, or obtain the missing evidence."])] : []),
         ...(work.permissionDenials?.length ? ["Confirmed Work SDK permission denials (not approval requests): " + JSON.stringify(work.permissionDenials)] : [])],
       evidence: [
         source ? "Original delivery binding (reply to this message): " + JSON.stringify(source) : describe(judged),
@@ -2538,7 +2559,7 @@ export class CCApplication {
     const scope = { taskId: task.id, traceId, reviewDisposition: true };
     const actionable = (decision: Decision | undefined): boolean => {
       if (!decision) return false;
-      if (decision.action === "reply") return verdict.finalApproved !== false && !!source && (!!decision.text?.trim() || judged.resultDelivery?.kind === "artifact" || !!decision.artifact);
+      if (decision.action === "reply") return canDeliverOperation && verdict.finalApproved !== false && !!source && (!!decision.text?.trim() || judged.resultDelivery?.kind === "artifact" || !!decision.artifact);
       if (decision.action === "work") return !!decision.instruction?.trim();
       if (decision.action === "follow_up") return !!decision.followUp;
       if (decision.action === "assist") return !!source && !!decision.assistance;
@@ -2688,7 +2709,10 @@ export class CCApplication {
       currentFacts: [
         "Reply purpose: " + purpose,
         ...(deadline ? ["Preserve the stated deadline: " + deadline] : []),
-        ...(task?.work ? ["Lead's recorded result (claims must stay within its evidence): " + task.work.result] : [])
+        ...(task?.operationGoal ? ["Required operation outcome: " + task.operationGoal, "Recorded operation checkpoint: " + JSON.stringify(task.work?.operation ?? null)] : []),
+        ...(task?.work ? ["Lead's recorded result (claims must stay within its evidence): " + task.work.result] : []),
+        ...(task?.work?.toolReceipts ? ["Host-observed native tool receipts for that Lead result (not provider outcomes): " + JSON.stringify(task.work.toolReceipts)] : []),
+        ...(task?.work?.permissionDenials?.length ? ["SDK-observed permission denials for that result (tool names only): " + JSON.stringify(task.work.permissionDenials.map(item => item.tool))] : [])
       ]
     }, {taskId:task?.id, traceId, sessionName:"Reply review", replyReview:true,
       schema:{type:"object",properties:{accepted:{type:"boolean"},text:{type:"string"},reason:{type:"string"}},
@@ -2799,6 +2823,7 @@ export class CCApplication {
         this.#liveExecution.set(liveKey, { phase: value, phaseStartedAt: new Date().toISOString() });
     };
     phase("waiting");
+    const operations = workTaskId ? new OperationEvidence() : undefined;
     const memoryReadCalls = new Map<string, string>();
     const confirmedMemoryReads = new Set<string>();
     const memoryDirectory = workTaskId && resources?.memoryDirectory;
@@ -2903,6 +2928,7 @@ export class CCApplication {
             memoryReadCalls.delete(block.tool_use_id);
           }
         }
+        operations?.observe(event);
         const compactSample = event.type === "system" && event.subtype === "compact_boundary";
         if (readContext && (compactSample || this.#options.eventHistory) && (role === "router" || role === "work") && (compactSample || event.type === "result")) {
           void readContext().then(usage => this.#recordEvents([{
@@ -2945,7 +2971,7 @@ export class CCApplication {
       const liveWork = role === "work" && input.taskId && !input.relay && !input.readOnlyProgress && !this.#options.run
         ? openRoleRunner(options) : undefined;
       if (liveWork && input.taskId) this.#liveWork.set(input.taskId, { name: sessionName, runner: liveWork, onSupplement: input.onSupplement });
-      const onResult = input.onResult && ((result: RoleResult) => input.onResult!({ ...result, memoryEvidence: memoryEvidence() }));
+      const onResult = input.onResult && ((result: RoleResult) => input.onResult!({ ...result, memoryEvidence: memoryEvidence(), toolReceipts: operations?.snapshot() }));
       let output: RoleResult;
       if (input.controlTeam) {
         const receiver = openRoleRunner(options);
@@ -2986,8 +3012,9 @@ export class CCApplication {
       }
       this.#event(input.relay ? "peer.complete" : "role.complete", input.relay ? "Native handoff sender finished" : "SDK role turn finished",
         role, input.taskId, Math.round(output.durationMs), { ...scope, state: "completed" });
-      return { ...output, ...(memoryDirectory && { memoryEvidence: memoryEvidence() }) };
+      return { ...output, ...(memoryDirectory && { memoryEvidence: memoryEvidence() }), ...(operations && { toolReceipts: operations.snapshot() }) };
     } catch (error) {
+      if (operations && error instanceof RoleRunError && error.previousResult) error.previousResult.toolReceipts = operations.snapshot();
       if (memoryDirectory && error instanceof RoleRunError && error.previousResult) {
         error.previousResult.memoryEvidence = memoryEvidence();
       }

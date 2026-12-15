@@ -1,7 +1,7 @@
 import type { SDKControlGetContextUsageResponse, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { openConversation } from "./conversation.ts";
 import type { SessionOptions } from "./runtime.ts";
-import type { InterruptionReason, WorkMemoryEvidence, WorkPermissionDenial } from "./ledger/types.ts";
+import type { InterruptionReason, WorkMemoryEvidence, WorkPermissionDenial, WorkToolReceipt } from "./ledger/types.ts";
 import { formatTurn } from "./turn.ts";
 import type { Turn } from "./turn.ts";
 
@@ -19,6 +19,7 @@ export interface RoleResult {
   transcriptEntryId?: string;
   usage: { inputTokens: number; outputTokens: number };
   memoryEvidence?: WorkMemoryEvidence;
+  toolReceipts?: WorkToolReceipt[];
   permissionDenials?: WorkPermissionDenial[];
   supplementInterruption?: "unknown-effect" | "refused";
 }

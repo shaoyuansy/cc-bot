@@ -1,0 +1,54 @@
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { OperationCheckpoint, OperationGoal, WorkToolReceipt } from "./ledger/types.ts";
+
+/** Capture only native tool names and observed outcomes. Input and output can contain secrets. */
+export class OperationEvidence {
+  #calls = new Map<string, WorkToolReceipt>();
+
+  observe(event: SDKMessage): void {
+    if ((event.type !== "assistant" && event.type !== "user") || event.parent_tool_use_id) return;
+    if (event.type === "user" && "isReplay" in event && event.isReplay) return;
+    const blocks = event.message.content;
+    if (!Array.isArray(blocks)) return;
+    for (const block of blocks) {
+      if (event.type === "assistant" && block.type === "tool_use" && !event.error
+          && /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(block.name) && /^[A-Za-z0-9_-]{1,100}$/.test(block.id) && !this.#calls.has(block.id)) {
+        this.#calls.set(block.id, { id: block.id, tool: block.name, outcome: "no-result" });
+        if (this.#calls.size > 32) this.#calls.delete(this.#calls.keys().next().value!);
+      }
+      if (event.type === "user" && block.type === "tool_result") {
+        const observed = this.#calls.get(block.tool_use_id);
+        if (observed) observed.outcome = block.is_error ? "tool-error" : "tool-returned";
+      }
+    }
+  }
+
+  snapshot(): WorkToolReceipt[] {
+    return [...this.#calls.values()].map(receipt => ({ ...receipt }));
+  }
+}
+
+export const operationStageGuide = [
+  "For actions that need a person later, separate four facts: what the supported method permits, whether you actually started it, what specific confirmation is needed and from whom, and the verified final outcome. An environment probe, a successful tool return, an expected later step or a Lead self-check is not proof that the requested action ran, was rejected, or finished.",
+  "Use official documentation or client behavior to establish prerequisites for the specific stage. When explicitly asked to start, use the supported method if prerequisites for that stage and an authorized path for any human handoff are available. Do not ask the requester to run a command you can run. If the only unavailable part is an approved way to show or complete a challenge, say that separately, say whether you started, and identify the one usable surface needed. Do not start a short-lived request you cannot safely hand over, and do not send codes or credentials in chat.",
+  "Record a short private evidence summary for the applicable stages: what was actually attempted, the provider result if any, what has not been attempted, and exactly what would let the next step happen. Exclude secrets and verification codes. An explicit question about a method is not a request to start it. For an action request, do not mark it verified complete on the basis of a capability probe or a confirmation step still outstanding. Use the normal blocked or follow-up disposition, recording a real waiting condition only when that step was actually reached.",
+  "When reviewing outward text, distinguish Host-observed tool receipts from Lead-authored evidence. A tool return is not the provider action outcome; require the relevant source or result for claims of a refusal, execution or completion. If only a probe ran, state what it proves and that the action was not attempted. Report the concrete missing step without shifting the work to the requester or inventing a permission failure. If delivery would finish an action request whose required action has not been done, reject the final delivery with the precise remaining step; changing the wording alone must not close the task."
+].join(" ");
+
+export function operationCheckpoint(raw: unknown, receipts: readonly WorkToolReceipt[]): OperationCheckpoint | undefined {
+  if (!raw || typeof raw !== "object") return;
+  const c = raw as Partial<OperationCheckpoint>;
+  if (c.stage !== "not-started" && c.stage !== "started" && c.stage !== "verified") return;
+  if (c.nextOwner !== "lead" && c.nextOwner !== "requester" && c.nextOwner !== "provider" && c.nextOwner !== "none") return;
+  if ((c.stage === "verified") !== (c.nextOwner === "none")) return;
+  if (typeof c.nextStep !== "string" || !c.nextStep.trim() || c.nextStep.length > 360) return;
+  if (c.stage !== "not-started" && !receipts.some(receipt => receipt.id === c.receiptId && receipt.outcome === "tool-returned")) return;
+  return { stage:c.stage, nextOwner:c.nextOwner, nextStep:c.nextStep.trim(),
+    ...(c.stage !== "not-started" && {receiptId:c.receiptId}) };
+}
+
+export function meetsOperationGoal(goal: OperationGoal | undefined, checkpoint: OperationCheckpoint | undefined): boolean {
+  return !goal || checkpoint?.stage === "verified" || goal === "started" && checkpoint?.stage === "started";
+}
+
+export const operationReportGuide = 'End with <operation-checkpoint>{"stage":"not-started|started|verified","nextOwner":"lead|requester|provider|none","nextStep":"the concrete remaining step or completed effect","receiptId":"native tool use id"}</operation-checkpoint>. Include receiptId for a started or verified stage, referring to its actual provider-result tool call from this turn; a diagnostic tool result does not prove initiation or verification. Set nextOwner to none only for verified. Report an unsupported or not-attempted start as not-started, even if prerequisites were checked. A missing or unverified checkpoint does not complete the operation. Never put credentials or verification challenges into the checkpoint.';
