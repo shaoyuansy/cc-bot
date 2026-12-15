@@ -39,7 +39,7 @@ test("Lead result is durable before stalled teardown and cleanup failure cannot 
   await closing;
   const current = ledger.tasks()[0]!;
   assert.equal(current.work?.result,"Observed finding");
-  assert.equal(current.phase,"completed");
+  assert.equal(current.phase,"running");
   assert.equal(reviewed,0);
   assert.equal(sends,0);
   assert.equal(app.auditUntrackedTasks(new Date(Date.now()+120_000).toISOString()),0);

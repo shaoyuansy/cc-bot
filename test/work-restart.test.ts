@@ -80,7 +80,7 @@ for (const stage of ["running", "returned", "reviewed", "delivery-not-started", 
     const before = new TaskLedger(join(dataDir, "tasks.sqlite"));
     const [original] = before.tasks();
     assert.equal(original.sessions.work, "sdk-original-work");
-    assert.equal(original.phase, stage === "running" ? "running" : "completed");
+    assert.equal(original.phase, "running");
     assert.equal(original.review?.accepted, ["reviewed", "delivery-not-started", "delivery-started"].includes(stage) ? true : undefined);
     if (stage === "delivery-not-started" || stage === "delivery-started")
       assert.equal(original.reviewDisposition?.decision.text, "Saved result");
@@ -142,7 +142,7 @@ for (const stage of ["running", "returned", "reviewed", "delivery-not-started", 
         await service.app.reconcileDeliveries();
         await service.app.waitForWork();
         assert.deepEqual(calls, []);
-        assert.equal(service.ledger.task(original.id)?.phase, "completed");
+        assert.equal(service.ledger.task(original.id)?.phase, "running");
         assert.equal(service.ledger.receipt(original.work!.eventId + ":delivery")?.outcome, "unknown");
       } else {
         const phase = stage === "delivery-not-started" ? "delivered" : "closed";

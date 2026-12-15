@@ -916,7 +916,7 @@ export class CCApplication {
       }
       return notice;
     }
-    if (notice.kind === "interruption" && notice.reason === "review-decision-missing" && task?.phase === "completed" && task.review && task.work && !task.followUp) {
+    if (notice.kind === "interruption" && notice.reason === "review-decision-missing" && task?.phase === "running" && task.candidateEventId && task.review && task.work && !task.followUp) {
       if (this.#inFlight.has(task.id)) return;
       const pending = task;
       await this.#trackWork(pending.id, async () => {
@@ -1036,7 +1036,7 @@ export class CCApplication {
     if (savedResultNeedsReview && notice.kind === "interruption") {
       if (decision.action === "review") {
         const pending = this.ledger.currentDueTask(notice);
-        if (pending?.work && !pending.review && !pending.followUp && !this.#inFlight.has(pending.id)) {
+        if (pending?.candidateEventId && pending.work && !pending.review && !pending.followUp && !this.#inFlight.has(pending.id)) {
           await this.#trackWork(pending.id, async () => {
             const current = this.ledger.currentDueTask(notice);
             if (current?.work?.eventId === pending.work!.eventId && !current.review && !current.followUp) {
@@ -1242,7 +1242,7 @@ export class CCApplication {
   async #confirmRecordedDelivery(receipt: RecordedReceipt, pending: DeliveryReceipt): Promise<DeliveryReceipt | undefined> {
     const task = this.ledger.task(receipt.taskId);
     if (pending.channel !== "dingtalk" || pending.state !== "unknown" || pending.providerId || pending.messageId || receipt.fileAttached ||
-        task?.phase !== "completed" || task.review?.accepted !== true || task.work?.eventId !== receipt.workEventId ||
+        task?.phase !== "running" || task.candidateEventId !== receipt.workEventId || task.review?.accepted !== true || task.work?.eventId !== receipt.workEventId ||
         !inConversation(pending, receipt.source) || pending.originalReplyTo !== receipt.source.messageId) return;
     const send = this.#recordedEvent("send:" + receipt.id);
     let sentAt = send?.taskId === task.id ? Date.parse(send.at) : NaN;
@@ -1282,7 +1282,7 @@ export class CCApplication {
       }
       this.#observedReceipt(receipt.id, "delivery", "sent", receipt.taskId);
       const task = this.ledger.task(receipt.taskId);
-      if (task?.phase === "completed" && task.work?.eventId === receipt.workEventId && task.review?.accepted === true &&
+      if (task?.phase === "running" && task.candidateEventId === receipt.workEventId && task.work?.eventId === receipt.workEventId && task.review?.accepted === true &&
           deliveryFulfillsRequest(task, receipt)) {
         this.ledger.record(receipt.taskId, { kind: "delivered", receiptId: receipt.id });
       }
@@ -2000,20 +2000,20 @@ export class CCApplication {
     return true;
   }
 
-  #accountHolderRoute(task: Task) {
+  #accountHolderRoute(task: Task, preflight?: WorkProgressRequest) {
     const source = task.source;
     const requester = source && this.#observedRecipient(source);
     if (!source || !requester) return;
-    const request = task.work?.responseRequest;
+    const request = preflight ?? task.work?.responseRequest;
     const confirmation = task.work?.operation?.authorization;
     const evidence = task.work?.toolReceipts?.find(receipt => receipt.id === task.work?.operation?.receiptId)?.deviceChallenge;
-    if (task.work?.replySelection !== "original" && request && confirmation && evidence &&
+    if (request && (preflight || task.work?.replySelection !== "original" && confirmation && evidence) &&
         task.sources.some(ref => inConversation(ref, request.source) && ref.messageId === request.source.messageId)) {
       const ref = request.source;
       const current = this.channels.store.message(ref.channel, ref.conversationId, ref.messageId, true);
       // Only move a newly observed attempt, never an old grant or an unverified name match.
       if (current?.sequence === request.sequence && !current.disposition && !current.message.own &&
-          current.receivedAt <= Date.parse(evidence.observedAt)) {
+          (preflight || evidence && current.receivedAt <= Date.parse(evidence.observedAt))) {
         const actor = current.message.senderId;
         const self = (this.#options.env ?? process.env).CC_DINGTALK_SELF_ID;
         const sameChannelOwner = ref.channel === source.channel && actor === requester.senderId;
@@ -2411,7 +2411,7 @@ export class CCApplication {
       if (!task || this.#inFlight.has(task.id)) continue;
       const deferred = this.#deferredReviews.get(task.id);
       this.#deferredReviews.delete(task.id);
-      if (task.phase !== "completed" || !task.work || task.followUp) continue;
+      if (task.phase !== "running" || !task.candidateEventId || !task.work || task.followUp) continue;
       const workEventId = task.work.eventId, interruption = task.interruption;
       const missedReviewReturn = interruption?.reason === "disconnected" &&
         interruption.detail === reviewReturnDisconnected && task.review?.accepted === true ? interruption : undefined;
@@ -2449,7 +2449,7 @@ export class CCApplication {
       if (basedOn) {
         const latest = this.ledger.task(task.id);
         if (latest?.work?.eventId !== basedOn.workEventId || latest.requirementEventId !== basedOn.requirementEventId ||
-            latest.phase !== "completed" || latest.followUp) return;
+            latest.phase !== "running" || latest.candidateEventId !== basedOn.workEventId || latest.followUp) return;
       }
       const current = due ? due.kind === "schedule" ? this.ledger.startScheduledWork(due, task) : this.ledger.startDueWork(due)
         : this.ledger.task(task.id) ?? ("phase" in task ? task : undefined);
@@ -2490,7 +2490,7 @@ export class CCApplication {
       const persistWork = (result: RoleResult, verified = true) => {
         if (completed) return;
         const active = this.ledger.task(task.id);
-        if (active?.phase !== "running") return;
+        if (active?.phase !== "running" || active.candidateEventId && active.candidateEventId !== workEventId) return;
         this.ledger.record(task.id, {kind:"link-session",role:"work",sessionId:result.sessionId});
         const {rawOperation,replySelection,...candidate}=workCompletion(result.text, verified && !current.operationGoal);
         completed = this.ledger.record(task.id, {id:workEventId, kind:"work-complete", sessionId:result.sessionId,
@@ -2527,8 +2527,10 @@ export class CCApplication {
           event => event.kind === "work-complete" && !!event.operation?.authorization) : undefined;
         const previousChallenge = historicalAttempt?.kind === "work-complete" ? historicalAttempt.operation?.authorization : undefined;
         const priorAttempt = previousChallenge ? Date.parse(previousChallenge.expiresAt) > Date.now() ? "active" : "expired" : "none";
-        const continuation = inputs.some(entry => this.#routeContext(entry).assistanceTask?.id === current.id) && !!previous?.operation?.authorization;
-        const requestPhase = continuation ? "confirmation" : inputs.length ? "new-input" : "internal";
+        const operationInput = (inputs.length ? inputs.at(-1) : responseRequest && linkedRequest(responseRequest.source));
+        const continuation = !!operationInput && this.#routeContext(operationInput).assistanceTask?.id === current.id;
+        const requestPhase = continuation ? "confirmation" : operationInput ? "new-input" : "internal";
+        const freshAfterExpiry = !!current.operationGoal && requestPhase === "new-input" && priorAttempt === "expired";
         const privateNativeOutput = (original?.message.channel === "web" && original.message.senderId === "console-operator") ||
           inputs.some(entry => entry.message.channel === "web" && entry.message.senderId === "console-operator" &&
           entry.message.operatorTaskInput?.taskId === current.id);
@@ -2539,7 +2541,7 @@ export class CCApplication {
             ? "History from an ended attempt; not a current instruction to keep that attempt waiting: "
             : "Recorded requirement update: ") + entry.message.text)
         ];
-        const priorFacts = previous ? [
+        const priorFacts = previous && !freshAfterExpiry ? [
           "Prior Work report (compare with the underlying evidence; not a fresh verification): " + previous.result,
           ...(previous.operation ? ["Prior operation checkpoint: " + JSON.stringify(operationSummary(previous.operation)) +
             ". Verify the current effect before retrying any previous initiation."] : []),
@@ -2548,21 +2550,23 @@ export class CCApplication {
         ] : [];
         const message = inputs.length > 1
           ? JSON.stringify(inputs.map(({ message }, i) => ({ position: i + 1, text: message.text })))
-          : inputs[0]?.message.text ?? [...priorUpdates].sort((a,b)=>b.sequence-a.sequence)[0]?.message.text ?? original?.message.text ?? task.title;
+          : inputs[0]?.message.text ?? (current.operationGoal ? operationInput?.message.text : undefined) ?? [...priorUpdates].sort((a,b)=>b.sequence-a.sequence)[0]?.message.text ?? original?.message.text ?? task.title;
         workResult = await this.#role("work", {
           objective: current.operationGoal
             ? "Required operation outcome: " + current.operationGoal + ". " + (continuation
               ? "Verify the previously started operation. Use the official client to check its current state. Do not start it again. " + operationReportGuide
               : "Carry out the requested operation through its supported native tools. If authorization requires a later human step, first initiate the approved request and record the client result; the host separately handles reviewed delivery and the account holder confirms personally. " + operationReportGuide)
             : instruction,
-          ...(current.operationGoal && { assignmentHint: instruction,
+          ...(current.operationGoal && { ...(!operationInput && {assignmentHint: instruction}),
             operationAttempt: { prior:priorAttempt, request:requestPhase, expiresAt:previousChallenge?.expiresAt } }),
           message, task: task.id, attachments: workAttachments, citations: sources.map(requestReference),
-          history: [...carriedRequirements, ...new Set(sources.flatMap(entry => this.#sourceHistory(entry))), ...priorFacts],
+          history: freshAfterExpiry
+            ? carriedRequirements
+            : [...carriedRequirements, ...new Set(sources.flatMap(entry => this.#sourceHistory(entry))), ...priorFacts],
           currentFacts: [...assistanceFacts, ...(responseRequest ? ["Current conversation for a task response: " + JSON.stringify(responseRequest.source),
             "Original task conversation: " + JSON.stringify(current.source)] : []), ...(current.operationGoal ? [
             "Required final outcome: " + current.operationGoal,
-            "Verified private handoff route: " + (this.#accountHolderRoute(current) ? "available" : "unavailable"),
+            "Verified private handoff route: " + (this.#accountHolderRoute(current, responseRequest) ? "available" : "unavailable"),
             ...(privateNativeOutput ? ["Originating client output is available to this authenticated console requester: the ordinary execution history in this same task shows the original native tool result. Return only the officially displayed user-facing challenge there, never machine credentials. The holder can compare that original output with the private notification; the message alone is not the source to trust. No additional terminal is missing for viewing that output."] : []),
             "Prior effects: " + (current.interruption?.reason === "unknown-effect" ? "inspect the existing effect before initiating anything again"
               : priorAttempt === "expired" && requestPhase === "new-input" ? "the previous device attempt expired. Any one-at-a-time or wait-for-confirmation instruction for that attempt has ended. A fresh explicit request to start is not a repeat of the previous attempt; keep lasting scope and provider rules, and use the native client for the new action."
@@ -2581,14 +2585,14 @@ export class CCApplication {
         if (sessionId) this.ledger.record(task.id, { kind: "link-session", role: "work", sessionId });
         if (error instanceof RoleRunError && error.previousResult) persistWork(error.previousResult, false);
         const active = this.ledger.task(task.id);
-        if (active?.phase === "running" || active?.phase === "completed" && active.work?.eventId === workEventId)
+        if (active?.phase === "running" && (!active.candidateEventId || active.candidateEventId === workEventId))
           this.ledger.record(task.id, { kind: "interrupted", sessionId, ...roleInterruption(error) });
         throw error;
       }
       try {
         persistWork(workResult);
         const recorded = this.ledger.task(task.id);
-        if (recorded?.phase !== "completed" || recorded.work?.eventId !== workEventId) return;
+        if (recorded?.phase !== "running" || recorded.candidateEventId !== workEventId) return;
         if (workResult.supplementInterruption) {
           this.ledger.record(task.id, { kind: "interrupted", sessionId: workResult.sessionId, reason: workResult.supplementInterruption,
             detail: workResult.supplementInterruption === "refused" ? "Native supplement relay was refused; the original Work result is preserved."
@@ -2628,7 +2632,7 @@ export class CCApplication {
     const original = current.source && readSource(current.source);
     const updates = (current.requirementSources ?? []).map(readSource)
       .filter((entry): entry is InboxEntry => !!entry && entry.sequence !== original?.sequence);
-    if (current.phase !== "completed" || current.work?.eventId !== work.eventId) return;
+    if (current.phase !== "running" || current.candidateEventId !== work.eventId) return;
     const notifyRequest = async (destination: Pick<SourceRef, "channel" | "conversationId">, text: string, statusEvidence: readonly string[]) => {
       const request = work.responseRequest;
       if (!request || inConversation(destination, request.source) || !this.channels.hasAdapter(request.source.channel)) return;
@@ -2648,13 +2652,13 @@ export class CCApplication {
     const requirements = requirementsKey(current);
     const staleReview = () => {
       const row = this.ledger.task(task.id);
-      if (row?.phase !== "completed" || row.work?.eventId !== work.eventId || row.followUp) return;
+      if (row?.phase !== "running" || row.candidateEventId !== work.eventId || row.followUp) return;
       this.ledger.record(task.id, { kind:"interrupted", reason:"review-requirements-changed",
         detail:"Task requirements changed. The original Lead must apply the new input; the prior Review does not authorize delivery." });
     };
     const currentResult = (reworkOnly = false) => {
       const row = this.ledger.task(task.id);
-      if (row?.phase !== "completed" || row.work?.eventId !== work.eventId || row.followUp) return;
+      if (row?.phase !== "running" || row.candidateEventId !== work.eventId || row.followUp) return;
       if (!reworkOnly && row.review?.accepted !== false && (requirementsKey(row) !== requirements ||
           row.review && row.review.requirementEventId !== row.requirementEventId ||
           row.review?.requirements && row.review.requirements !== requirements)) {
@@ -2699,8 +2703,7 @@ export class CCApplication {
           ? ["Work-time injected principles and confirmed native memory reads: " + JSON.stringify(work.memoryEvidence)]
           : ["No Work-time memory trace is recorded for this result. Current memory is not proof of what was in effect."];
         const review = await this.#role("review", interruptedCandidate ? {
-          objective: "Continue the unfinished review of the same Work result already received in this session. Use the recorded request and findings; continue incomplete native Workflow checks from their original run.", message: task.title,
-          evidence: [...deliverable, ...memoryBasis]
+          objective: "Continue the unfinished review of the same Work result already received in this session. Use the recorded request and findings; continue incomplete native Workflow checks from their original run.", message: "Resume the previously received native review handoff."
         } : {
           objective: "Independently review the current candidate against the latest user-authorized requirements and actual provider evidence. This is a new candidate; prior verdicts and role-supplied approaches cannot override those requirements.",
           message: original ? original.message.text || (original.message.attachments?.length
@@ -2712,14 +2715,12 @@ export class CCApplication {
             ...updates.map(entry => "Requirement update: " + JSON.stringify({
               source: sourceOf(entry), revision: entry.message.revision, text: entry.message.text
             })),
-            ...(work.instruction ? [current.operationGoal
-              ? "Prior proposed approach, only evidence of what was proposed (not requester permission or provider requirements): " + work.instruction
-              : "Assigned Work instruction: " + work.instruction] : []),
+            ...(work.instruction && !current.operationGoal ? ["Assigned Work instruction: " + work.instruction] : []),
             ...deliverable, ...memoryBasis,
             ...(work.permissionDenials?.length ? ["Observed Work SDK permission denials (not approval requests): " + JSON.stringify(work.permissionDenials)] : []),
             ...(current.operationGoal || work.operation?.authorization ? [
               "Required operation outcome: " + (current.operationGoal ?? "verified"),
-              "Recorded operation checkpoint (host matched any positive stage to a native tool result; check its semantics independently): " + JSON.stringify(operationSummary(work.operation)),
+              "This candidate’s operation checkpoint (not the state of an earlier attempt; validate it against this candidate’s native receipts): " + JSON.stringify(operationSummary(work.operation)),
               "Observed native tool receipts for that candidate: " + JSON.stringify(work.toolReceipts ?? []),
               ...this.#deviceChallengeEvidence(work)
             ] : []),
@@ -2749,7 +2750,7 @@ export class CCApplication {
         const latest = this.ledger.task(task.id);
         const code = error instanceof RoleRunError ? error.code : "review-error";
         if ((code === "refusal" || !this.#closed && !this.#options.abortController?.signal.aborted) &&
-          latest?.phase === "completed" && latest.work?.eventId === work.eventId && !latest.review) {
+          latest?.phase === "running" && latest.candidateEventId === work.eventId && !latest.review) {
           const detail = "Temporary review ended without a verdict: " + code;
           this.ledger.record(task.id, { kind: "interrupted", reason: code === "refusal" ? "refused" : "disconnected",
             detail: requestRejected(error) ? requestRejectedCode : detail });
@@ -2977,7 +2978,7 @@ export class CCApplication {
       if (!attach && !externalText) return;
       const receipt = await this.#reply(source, externalText, deliveryId, current, true, attach ? file : undefined, traceId);
       const after = this.ledger.task(task.id), confirmed = this.ledger.receipt(receipt.id);
-      if (receipt.state === "sent" && after?.phase === "completed" && after.work?.eventId === work.eventId &&
+      if (receipt.state === "sent" && after?.phase === "running" && after.candidateEventId === work.eventId &&
           after.review?.accepted === true && confirmed && deliveryFulfillsRequest(after, confirmed))
         this.ledger.record(task.id, { kind: "delivered", receiptId: receipt.id });
       if (receipt.state === "sent" && receipt.messageId)
@@ -3053,7 +3054,7 @@ export class CCApplication {
         ...(task?.work?.permissionDenials?.length ? ["SDK-observed permission denials for that result (tool names only): " + JSON.stringify(task.work.permissionDenials.map(item => item.tool))] : [])
       ]
     }, {taskId:task?.id, traceId, sessionName:task ? undefined : "Reply review", replyReview:true,
-      ...(task?.work && (purpose === "delivery" || purpose === "assistance") && {
+      ...(task?.work && {
         handoff: { taskId: task.id, sessionId: task.work.sessionId, from: "work" as const }
       }),
       schema:{type:"object",properties:{accepted:{type:"boolean"},text:{type:"string"},reason:{type:"string"},
@@ -3070,7 +3071,7 @@ export class CCApplication {
     if (!approved) {
       const detail = verdict?.reason?.trim().slice(0, 500) || "The reply reviewer returned no approved text.";
       this.#event("reply.review", detail, "review", task?.id, undefined, {state:"failed",traceId});
-      if (task && purpose === "delivery" && this.ledger.task(task.id)?.phase === "completed")
+      if (task && purpose === "delivery" && this.ledger.task(task.id)?.candidateEventId)
         this.ledger.record(task.id,{kind:"interrupted",reason:"reply-review-rejected",detail});
       throw new RoleRunError("reply-review-rejected");
     }

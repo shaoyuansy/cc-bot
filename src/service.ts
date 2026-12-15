@@ -48,7 +48,7 @@ export async function startService(options: ServiceOptions) {
   const channels = new ChannelGateway({ store: inbox, adapters, onInboxAdded: wakeRouter, signal: stop.signal });
   const ledger = new TaskLedger(join(dataDir, "tasks.sqlite"));
   const workLog = await createWorkLog(dataDir, ledger);
-  for (const task of ledger.tasks()) if (task.phase === "running" && !task.interruption) {
+  for (const task of ledger.tasks()) if (task.phase === "running" && !task.candidateEventId && !task.interruption && !task.followUp) {
     const sessionId = task.sessions.work;
     ledger.record(task.id, { kind: "interrupted", sessionId, reason: sessionId ? "unknown-effect" : "disconnected" });
   }

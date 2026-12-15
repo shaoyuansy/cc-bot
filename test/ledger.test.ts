@@ -27,7 +27,7 @@ test("work, review and real delivery are separate durable facts", async t => {
 
   db.record("t", { kind: "work-complete", id: "attempt1", sessionId: "work", result: "draft", at: at(2) });
   db.record("t", { kind: "review", sessionId: "review1", accepted: false, reason: "missing evidence", at: at(3) });
-  assert.equal(db.task("t")?.phase, "completed");
+  assert.equal(db.task("t")?.phase, "running");
   assert.equal(db.task("t")?.review?.accepted, false);
 
   db.record("t", { kind: "resume", at: at(4) });
@@ -36,7 +36,7 @@ test("work, review and real delivery are separate durable facts", async t => {
   db.record("t", { kind: "link-session", role: "review", sessionId: "review2" });
   assert.throws(() => db.record("t", { kind: "review", sessionId: "review2", workEventId: "attempt1", accepted: true }), /no matching/);
   db.record("t", { kind: "review", sessionId: "review2", workEventId: "attempt2", accepted: true, at: at(6) });
-  assert.equal(db.task("t")?.phase, "completed");
+  assert.equal(db.task("t")?.phase, "running");
 
   db.recordReceipt({ id: "send", taskId: "t", source, outcome: "unknown", final: true, workEventId: "attempt2", at: at(7) });
   db.recordReceipt({ id: "late", taskId: "t", source, outcome: "unknown", final: true, workEventId: "attempt2", at: at(7) });
@@ -50,7 +50,7 @@ test("work, review and real delivery are separate durable facts", async t => {
   assert.deepEqual(db.recentReceiptsInScope("t", source).map(({ id, outcome }) => [id, outcome]),
     [["send", "sent"], ["late", "unknown"]]);
 
-  assert.equal(db.task("t")?.phase, "completed");
+  assert.equal(db.task("t")?.phase, "running");
   assert.throws(() => db.record("elsewhere", { kind: "delivered", receiptId: receipt.id }), /No confirmed/);
   db.record("t", { kind: "delivered", id: "deliver", receiptId: receipt.id, at: at(9) });
   const events = db.events("t").length;
@@ -77,7 +77,7 @@ test("work, review and real delivery are separate durable facts", async t => {
     messageId: "progress-message", at: at(12) });
   assert.equal(progress.workEventId, undefined);
   assert.throws(() => db.record("t", { kind: "delivered", receiptId: progress.id }), /No confirmed delivery/);
-  assert.equal(db.task("t")?.phase, "completed");
+  assert.equal(db.task("t")?.phase, "running");
   db.record("t", { kind: "cancel", reason: "request withdrawn", at: at(12) });
   assert.equal(db.task("t")?.closure?.cancelled, true);
 });
@@ -213,7 +213,7 @@ test("delivery requires approval; a current final failure becomes a Router inter
   assert.deepEqual(db.pendingDeliveries().map(r => r.taskId).sort(), ["approved", "closed", "reopened"]);
   for (const taskId of ["unreviewed", "returned"]) {
     assert.throws(() => db.record(taskId, { kind: "delivered", receiptId: taskId + "-final" }), /approved review/);
-    assert.equal(db.task(taskId)?.phase, "completed");
+    assert.equal(db.task(taskId)?.phase, "running");
   }
 
   for (const taskId of ["approved", "reopened", "closed"])
@@ -221,7 +221,7 @@ test("delivery requires approval; a current final failure becomes a Router inter
   db.recordReceipt({ id: "progress", taskId: "approved", source, outcome: "failed", at: at(6) });
   assert.equal(db.task("reopened")?.interruption, undefined);
   assert.equal(db.task("closed")?.interruption, undefined);
-  assert.equal(db.task("approved")?.phase, "completed");
+  assert.equal(db.task("approved")?.phase, "running");
   assert.equal(db.task("approved")?.review?.accepted, true);
   const due = db.nextDue(at(7))!;
   assert.equal(due.kind === "interruption" && due.reason, "delivery-failed");
@@ -336,4 +336,23 @@ test("old estimates cannot fire after resume or a confirmed wait, including reta
   ledger.record(task.id,{kind:"estimate",expectedAt:at(16),at:at(13)});
   ledger.recordReceipt({id:"new:ack",taskId:task.id,source,promisedAt:at(16),outcome:"sent",messageId:"new-promise",at:at(13)});
   assert.equal(ledger.nextEstimateDue(at(16))?.promiseReceiptId,"new:ack","only a new explicit promise supersedes the wait");
+});
+
+test("legacy review-pending rows remain active and preserve the exact result", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "cc-lead-state-")), path = join(dir, "tasks.sqlite");
+  let ledger = new TaskLedger(path);
+  t.after(async () => { ledger.close(); await rm(dir, {recursive:true,force:true}); });
+  ledger.createTask({id:"legacy", title:"Existing task"});
+  ledger.record("legacy", {kind:"work-complete", id:"existing-result", sessionId:"original-lead", result:"Saved result"});
+  ledger.close();
+  const legacy = new DatabaseSync(path);
+  legacy.prepare("UPDATE tasks SET body=json_remove(json_set(body, '$.phase', 'completed'), '$.candidateEventId') WHERE id=?").run("legacy");
+  legacy.close();
+  ledger = new TaskLedger(path);
+  const current = ledger.task("legacy");
+  assert.equal(current?.phase, "running");
+  assert.equal(current?.candidateEventId, "existing-result");
+  assert.equal(current?.sessions.work, "original-lead");
+  ledger.record("legacy", {kind:"start"});
+  assert.throws(() => ledger.record("legacy", {kind:"review", sessionId:"old-review", accepted:true, workEventId:"existing-result"}), /no matching work result/);
 });
