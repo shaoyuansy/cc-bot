@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { TaskLedger } from "../src/ledger/index.ts";
 import type { SourceRef } from "../src/ledger/index.ts";
 
@@ -301,4 +302,38 @@ test("ordinary wake is consumed only by its durable start; stale waits cannot ap
     assert.equal(ledger.events("original").filter(event => event.kind === "start").length, 1);
     assert.equal(ledger.nextDue(date(5)), undefined);
   } finally { ledger.close(); }
+});
+
+test("old estimates cannot fire after resume or a confirmed wait, including retained snapshots", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "cc-stale-estimate-"));
+  const path=join(dir,"ledger.sqlite");
+  const ledger=new TaskLedger(path);
+  t.after(async()=>{ledger.close();await rm(dir,{recursive:true,force:true});});
+  const task=ledger.createTask({id:"same",title:"Check a fixture",source,at:at(0)});
+  ledger.record(task.id,{kind:"link-session",role:"work",sessionId:"same-lead",at:at(0)});
+  ledger.record(task.id,{kind:"estimate",expectedAt:at(2),at:at(0)});
+  ledger.recordReceipt({id:"original:ack",taskId:task.id,source,promisedAt:at(2),outcome:"sent",messageId:"original-promise",at:at(0)});
+  const original=ledger.nextEstimateDue(at(2))!;
+  assert.ok(original);
+  ledger.record(task.id,{kind:"close",reason:"Waiting for new direction",at:at(3)});
+  ledger.record(task.id,{kind:"resume",at:at(4)});
+  assert.equal(ledger.task(task.id)?.expectedAt,undefined);
+  assert.equal(ledger.currentEstimate(original),undefined);
+  assert.equal(ledger.task(task.id)?.sessions.work,"same-lead");
+  // Model the prior release retaining expectedAt on a reopened persisted row.
+  const keepObsoleteField=()=>{const d=new DatabaseSync(path);try{d.prepare("update tasks set body=json_set(body,'$.expectedAt',?) where id=?").run(at(2),task.id);}finally{d.close();}};
+  keepObsoleteField();
+  assert.equal(ledger.nextEstimateDue(at(5)),undefined);
+  const assistance={id:"help",taskId:task.id,source,purpose:"assistance" as const,recipientId:"helper",
+    assistance:{channel:source.channel,conversationId:source.conversationId,nextStep:"Check the reply",requestedAt:at(5),checkAt:at(12)}};
+  ledger.recordReceipt({...assistance,outcome:"unknown",at:at(5)});
+  assert.equal(ledger.task(task.id)?.followUp,undefined);
+  ledger.recordReceipt({...assistance,outcome:"sent",messageId:"help-sent",at:at(6)});
+  assert.equal(ledger.task(task.id)?.expectedAt,undefined);
+  keepObsoleteField();
+  assert.equal(ledger.nextEstimateDue(at(12)),undefined);
+  assert.equal(ledger.nextDue(at(12))?.kind,"follow-up");
+  ledger.record(task.id,{kind:"estimate",expectedAt:at(16),at:at(13)});
+  ledger.recordReceipt({id:"new:ack",taskId:task.id,source,promisedAt:at(16),outcome:"sent",messageId:"new-promise",at:at(13)});
+  assert.equal(ledger.nextEstimateDue(at(16))?.promiseReceiptId,"new:ack","only a new explicit promise supersedes the wait");
 });

@@ -611,14 +611,21 @@ export class TaskLedger {
         AND NOT EXISTS (SELECT 1 FROM due_suspensions a WHERE a.id=p.id)
         AND (n.id IS NULL OR json_extract(n.body, '$.outcome')='sent')
     `).all(timestamp(at)) as EstimateDue[];
-    return rows.find(entry => !busy?.(entry.taskId));
+    return rows.find(entry => !busy?.(entry.taskId) && !!this.currentEstimate(entry));
   }
 
   currentEstimate(notice: EstimateDue): {task: Task; promise: RecordedReceipt} | undefined {
     if (this.#db.prepare("SELECT 1 FROM due_acknowledgements WHERE id=?").get(notice.id)) return;
     const task = this.task(notice.taskId), promise = this.receipt(notice.promiseReceiptId);
-    if (!task || isTerminal(task) || (task.expectedAt ?? task.checkInAt) !== notice.expectedAt || promise?.taskId !== task.id ||
+    if (!task || isTerminal(task) ||
+        (task.expectedAt ?? task.checkInAt) !== notice.expectedAt || promise?.taskId !== task.id ||
         promise.promisedAt !== notice.expectedAt || promise.outcome !== "sent" || !promise.messageId) return;
+    // Older task snapshots may still have a deadline from before the last resume or confirmed person wait.
+    const last = this.#db.prepare(`SELECT json_extract(body, '$.kind') kind FROM task_events
+      WHERE task_id=? AND (json_extract(body, '$.kind') IN ('estimate','resume') OR
+        (json_extract(body, '$.kind')='follow-up' AND json_extract(body, '$.plan.kind')='person'))
+      ORDER BY seq DESC LIMIT 1`).get(task.id);
+    if (last ? last.kind !== "estimate" : task.followUp?.plan.kind === "person") return;
     return {task, promise};
   }
 
@@ -793,6 +800,8 @@ export class TaskLedger {
           detail: event.detail, at };
         return;
       case "resume":
+        delete task.expectedAt;
+        delete task.checkInAt;
         task.phase = "queued";
         task.interruption = undefined;
         task.followUp = undefined;
@@ -838,6 +847,8 @@ export class TaskLedger {
           if (receipt.recipientId !== plan.assignee) throw new Error("Assistance was sent to a different recipient");
           if (!assistanceDeadline(receipt.assistance?.checkAt)) throw new Error("Assistance requires a recorded deadline");
           plan.checkAt = timestamp(receipt.assistance!.checkAt);
+          delete task.expectedAt;
+          delete task.checkInAt;
           if (task.interruption?.reason === "assistance-failed" || task.interruption?.eventId === assistanceBreakpointId(plan.receiptId)) task.interruption = undefined;
         }
         if (plan.kind === "prerequisite") {

@@ -1315,8 +1315,9 @@ test("a planned progress check asks the original Lead and can be replaced by a c
     assert.equal(resume, "same-lead");
     assert.equal(readOnlyProgress, true);
     assert.match(turn.objective, /first promised progress update/);
+    assert.match(turn.objective, /like a colleague in this conversation/);
     checks++;
-    return result("same-lead","",{text:"Access confirmed, comparison is underway.",expectedAt:revised});
+    return result("same-lead","",{text:"权限有了，我正在对数据。",expectedAt:revised});
   });
   const source = {channel:"fixture",conversationId:"test-room",messageId:"check-start"};
   const task = f.ledger.createTask({id:"initial-check",title:"Check access",source});
@@ -1328,7 +1329,8 @@ test("a planned progress check asks the original Lead and can be replaced by a c
   await f.app.patrol(); await f.app.waitForWork();
   assert.equal(checks,1);
   assert.equal(f.sent.length,1);
-  assert.match(f.sent[0]!.text,/Access confirmed/);
+  assert.match(f.sent[0]!.text,/^权限有了，我正在对数据。应该 (?:明天 )?\d{2}:\d{2} 前能做完。$/u);
+  assert.doesNotMatch(f.sent[0]!.text,/预计完成|北京时间|\n/u);
   assert.equal(f.ledger.task(task.id)?.expectedAt,revised);
   assert.equal(f.ledger.task(task.id)?.checkInAt,undefined);
 });
@@ -1497,4 +1499,26 @@ test("Thread Review uses the result ownership specialist and can repair wording 
   assert.equal(f.ledger.tasks()[0]?.phase,"delivered");
   assert.deepEqual(f.sent.map(x=>x.text).filter(x=>x.startsWith("Two publish")),["Two publish attempts failed validation because the same required field was missing."]);
   assert.ok(f.sent.every(x=>!x.text.includes("原因无法确定")&&!x.text.includes("Two fixture records match")));
+});
+
+test("a confirmed newer reply deadline cancels an estimate update already being drafted", async t => {
+  let f: Awaited<ReturnType<typeof fixture>>;
+  let calls=0;
+  const source={channel:"fixture",conversationId:"test-room",messageId:"original-for-estimate"};
+  const expectedAt=new Date(Date.now()-60_000).toISOString(), checkAt=new Date(Date.now()+300_000).toISOString();
+  f=await fixture(t,async ({role})=>{
+    assert.equal(role,"work");calls++;
+    f.ledger.recordReceipt({id:"helper-asked",taskId:"in-progress-estimate",source,outcome:"sent",purpose:"assistance",messageId:"assistance-sent",recipientId:"helper",
+      assistance:{channel:source.channel,conversationId:source.conversationId,nextStep:"Check their answer",requestedAt:new Date().toISOString(),checkAt}});
+    return result("original-lead","",{text:"An update that is now obsolete."});
+  });
+  f.ledger.createTask({id:"in-progress-estimate",title:"Existing task",source});
+  f.ledger.record("in-progress-estimate",{kind:"link-session",role:"work",sessionId:"original-lead"});
+  f.ledger.record("in-progress-estimate",{kind:"estimate",expectedAt});
+  f.ledger.recordReceipt({id:"old-promise",taskId:"in-progress-estimate",source,promisedAt:expectedAt,outcome:"sent",messageId:"promised"});
+  await f.app.patrol();await f.app.waitForWork();
+  assert.equal(calls,1);
+  assert.equal(f.sent.length,0);
+  assert.equal(f.ledger.task("in-progress-estimate")?.followUp?.plan.checkAt,checkAt);
+  assert.equal(f.ledger.nextEstimateDue(),undefined);
 });
