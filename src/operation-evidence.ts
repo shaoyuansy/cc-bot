@@ -39,14 +39,21 @@ export class OperationEvidence {
   snapshot(raw?: unknown): WorkToolReceipt[] {
     const candidate = raw as Partial<OperationCheckpoint> | undefined;
     const challenge = authorizationHandoff(candidate?.authorization);
+    const matches = challenge ? [...this.#calls.values()].filter(receipt => {
+      const output = this.#output.get(receipt.id)?.body;
+      return receipt.outcome === "tool-returned" && output !== undefined &&
+        output.match(/https:\/\/[^\s<>"'\x60\uFFFD]+/gu)?.includes(challenge.verificationUrl) &&
+        output.includes(challenge.userCode);
+    }) : [];
+    const source = matches.find(receipt => receipt.id === candidate?.receiptId) ?? (matches.length === 1 ? matches[0] : undefined);
     return [...this.#calls.values()].map(receipt => {
       const output = this.#output.get(receipt.id);
-      const matched = challenge && receipt.id === candidate?.receiptId && receipt.outcome === "tool-returned" &&
-        output?.body.match(/https:\/\/[^\s<>"'`，。]+/gu)?.some(url => url === challenge.verificationUrl) &&
-        output.body.includes(challenge.userCode);
-      return { ...receipt, ...(matched && {userHandoffFingerprint: handoffFingerprint(challenge), deviceChallenge:{
-        origin:new URL(challenge.verificationUrl).origin,observedAt:output!.observedAt,expiresAt:challenge.expiresAt,source:"native-tool-output" as const
-      }}) };
+      return { ...receipt, ...(challenge && source?.id === receipt.id && output && {
+        userHandoffFingerprint: handoffFingerprint(challenge), deviceChallenge: {
+          origin:new URL(challenge.verificationUrl).origin, observedAt:output.observedAt,
+          expiresAt:challenge.expiresAt, source:"native-tool-output" as const
+        }
+      }) };
     });
   }
 }
@@ -68,8 +75,9 @@ function authorizationHandoff(raw: unknown): AuthorizationHandoff | undefined {
     const url = new URL(verificationUrl);
     if (url.protocol !== "https:" || url.username || url.password) return;
     // Retain the provider's full URL string, including query and fragment; never recompose it.
-    if (presentation !== undefined && presentation !== "originating-client" && presentation !== "private-message") return;
-    return { verificationUrl, userCode, expiresAt: new Date(expiresAt).toISOString(), ...(presentation && {presentation}) };
+    // An unrecognized mode cannot opt out of matching the originating client.
+    const trustedPresentation = presentation === "private-message" ? "private-message" : "originating-client";
+    return { verificationUrl, userCode, expiresAt: new Date(expiresAt).toISOString(), presentation:trustedPresentation };
   } catch { return; }
 }
 
@@ -89,12 +97,15 @@ export function operationCheckpoint(raw: unknown, receipts: readonly WorkToolRec
   if (c.nextOwner !== "lead" && c.nextOwner !== "requester" && c.nextOwner !== "provider" && c.nextOwner !== "none") return;
   if ((c.stage === "verified") !== (c.nextOwner === "none")) return;
   if (typeof c.nextStep !== "string" || !c.nextStep.trim() || c.nextStep.length > 360) return;
-  if (c.stage !== "not-started" && !receipts.some(receipt => receipt.id === c.receiptId && receipt.outcome === "tool-returned")) return;
   const authorization = c.stage === "started" && c.nextOwner === "requester" ? authorizationHandoff(c.authorization) : undefined;
-  if (c.authorization !== undefined && (!authorization || !receipts.some(receipt =>
-    receipt.id === c.receiptId && receipt.userHandoffFingerprint === handoffFingerprint(authorization)))) return;
+  const candidates = authorization ? receipts.filter(receipt => receipt.outcome === "tool-returned" &&
+    receipt.userHandoffFingerprint === handoffFingerprint(authorization)) : [];
+  const observed = candidates.find(receipt => receipt.id === c.receiptId) ?? (candidates.length === 1 ? candidates[0] : undefined);
+  const receiptId = observed?.id ?? c.receiptId;
+  if (c.authorization !== undefined && (!authorization || !observed)) return;
+  if (c.stage !== "not-started" && !receipts.some(receipt => receipt.id === receiptId && receipt.outcome === "tool-returned")) return;
   return { stage:c.stage, nextOwner:c.nextOwner, nextStep:c.nextStep.trim(),
-    ...(c.stage !== "not-started" && {receiptId:c.receiptId}), ...(authorization && {authorization}) };
+    ...(c.stage !== "not-started" && {receiptId}), ...(authorization && {authorization}) };
 }
 
 export function meetsOperationGoal(goal: OperationGoal | undefined, checkpoint: OperationCheckpoint | undefined): boolean {

@@ -67,6 +67,10 @@ test("authorization requires exact URL and user code in the same observed receip
   assert.equal(checkpoint?.authorization?.verificationUrl,url);
   assert.equal(checkpoint?.authorization?.userCode,verificationCode);
   assert.equal(meetsOperationGoal("started",checkpoint),false);
+  const misformatted = {...raw,receiptId:"model-selected-wrong-call",authorization:{...raw.authorization,presentation:"private"}};
+  const recovered = operationCheckpoint(misformatted,e.snapshot(misformatted));
+  assert.equal(recovered?.receiptId,"official");
+  assert.equal(recovered?.authorization?.presentation,"originating-client");
   const changed={...raw,authorization:{...raw.authorization,verificationUrl:"https://example.test/verify/"}};
   assert.equal(operationCheckpoint(changed,e.snapshot(changed)),undefined);
   assert.equal(operationCheckpoint({...raw,authorization:{...raw.authorization,userCode:"invented"}},evidence),undefined);
