@@ -84,6 +84,11 @@ test("channel → Router → Work → review → original Work → confirmed del
     }
     if (options.role === "work") {
       workResume.push(options.resume);
+      if (options.resume) {
+        assert.match(turn.objective, /Fix only the missing condition.*Verify the last condition/);
+        assert.ok(turn.history?.some(line => line.includes("Prior Work report") && line.includes("Partial evidence")));
+        assert.ok(!turn.currentFacts?.some(line => line.includes("Partial evidence")));
+      }
       return result("work", options.resume ? "Full evidence" : "Partial evidence");
     }
     reviewResume.push(options.resume);
