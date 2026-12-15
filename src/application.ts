@@ -241,6 +241,16 @@ const leadMessageSchema = {type:"object",required:["kind","action"],properties:{
 type LeadMessage = {kind:typeof leadMessageKinds[number]; action:"observe"|"reply"|"work"; text?:string;
   replyRoute?:"current"|"original"|"current-private"; instruction?:string; updatedTitle?:string; operationGoal?:"started"|"verified"};
 
+const outboundCheckpointSchema = {
+  type: "object", required: ["accepted", "reason", "finalApproved", "authorizationHandoffApproved"],
+  properties: {
+    accepted: { type: "boolean" }, reason: { type: "string" },
+    finalApproved: { enum: [false] },
+    authorizationHandoffApproved: { type: "boolean" }
+  },
+  additionalProperties: false
+};
+
 const reviewSchema = {
   type: "object", required: ["accepted", "reason", "finalApproved"],
   properties: { accepted: { type: "boolean" }, reason: { type: "string" }, artifact: artifactSchema,
@@ -2811,15 +2821,21 @@ export class CCApplication {
     if (work.verificationReceiptId && work.operation?.stage !== "verified") {
       const receipt = this.ledger.receipt(work.verificationReceiptId);
       const attempt = receipt?.assistance;
-      if (receipt?.recipientId && attempt && Date.parse(attempt.checkAt) > Date.now()) {
-        this.ledger.record(task.id, {kind:"follow-up",plan:{kind:"person",receiptId:receipt.id,checkAt:attempt.checkAt,
-          assignee:receipt.recipientId,nextStep:attempt.nextStep}});
-        return;
-      }
+      // This result is from checking a specific already-issued authorization.
+      // The old expiry is not a new reason to wait for the requester again.
       if (receipt && attempt) {
+        const response = work.responseRequest && readSource(work.responseRequest.source);
+        const samePrivateRoute = (ref: Pick<SourceRef, "channel" | "conversationId">) =>
+          ref.channel === attempt.channel && ref.conversationId === attempt.conversationId;
+        const confirmationSource = response && response.sequence === work.responseRequest?.sequence &&
+          response.message.senderId === receipt.recipientId && samePrivateRoute(response.message)
+          ? sourceOf(response)
+          : attempt.authorizationRequester && samePrivateRoute(attempt.authorizationRequester)
+          ? attempt.authorizationRequester
+          : receipt.messageId ? {channel:attempt.channel,conversationId:attempt.conversationId,messageId:receipt.messageId} : undefined;
         await this.#reportAssistanceBlocker(current, "这次授权没拿到可用的登录结果，客户端仍未验证成功。要重试的话，再明确发起一次就行。",
           work.eventId, traceId, "The issued authorization did not produce a verified client session.", undefined, undefined,
-          attempt.authorizationRequester ?? receipt.source, true);
+          confirmationSource ?? receipt.source, true);
         return;
       }
     }
@@ -2839,7 +2855,7 @@ export class CCApplication {
       const resume = interruptedCandidate ? receivedSession.sessionId : current.sessions.review;
       try {
         const directory = join(this.#taskWorkspace(task.id), "inputs");
-        const attachments = interruptedCandidate ? undefined : [...new Set(await Promise.all(
+        const attachments = interruptedCandidate || challengeCanBeApproved ? undefined : [...new Set(await Promise.all(
           requestRecords.flatMap(entry => this.channels.resourcesFor(sourceOf(entry))).map(async ({ source, attachment }) => {
             const receipt = await this.channels.resourceReceipt(source, directory);
             const file = receipt?.state === "downloaded" && await this.#artifact(task.id, { name: receipt.path, kind: "file" });
@@ -2857,7 +2873,16 @@ export class CCApplication {
         const memoryBasis = work.memoryEvidence
           ? ["Work-time injected principles and confirmed native memory reads: " + JSON.stringify(work.memoryEvidence)]
           : ["No Work-time memory trace is recorded for this result. Current memory is not proof of what was in effect."];
-        const reviewTurn: Turn = interruptedCandidate ? {
+        const reviewTurn: Turn = challengeCanBeApproved ? {
+          objective: "Review only the pending outward confirmation notice. Check that the requested action, the native observation, and the verified private recipient match. Return a single verdict. This notice is not completion of the operation.",
+          message: original?.message.text || current.title,
+          evidence: [
+            ...updates.map(entry => "Latest requester update: " + entry.message.text),
+            ...challengeEvidence,
+            "Operation scope: " + JSON.stringify({accountHolderHandoff:true, expectedOutcome: current.operationGoal}),
+            "The host has bound the private account-holder route. The notice directs that holder to the official confirmation page, asks them to verify using the provider's presented information, and does not ask them to return a code."
+          ]
+        } : interruptedCandidate ? {
           objective: "Continue the unfinished review of the same Work result already received in this session. Use the recorded request and findings; continue incomplete native Workflow checks from their original run.", message: "Resume the previously received native review handoff."
         } : {
           objective: "Independently review the current candidate against the latest user-authorized requirements and actual provider evidence. This is a new candidate; prior verdicts and role-supplied approaches cannot override those requirements.",
@@ -2883,7 +2908,7 @@ export class CCApplication {
             "Work result to verify: " + work.result
           ]
         };
-        const reviewOptions = { taskId: task.id, traceId, schema: challengeCanBeApproved ? { ...reviewSchema, required: [...reviewSchema.required, "authorizationHandoffApproved"] } : reviewSchema, guidance: challengeCanBeApproved ? "Check whether the supplied official authorization handoff is requested, current and appropriate for its bound private recipient. The host matched the exact provider fields to native output. Return accepted and authorizationHandoffApproved only for a valid handoff; finalApproved is false because sign-in is still pending." : reviewGuide + " For an accepted result, even if the task is still open or the overall attempt failed, consider one optional reusable lesson only from a finding that you independently verified. The task status is not a condition for learning. Propose memoryChanges only if it will change a future action and neither Lead nor Router has already saved it. When the Lead saved the lesson, check it rather than proposing a duplicate. Use the existing index to reuse a correction target. State when it applies and what to do. Capture only shareable operational knowledge, never raw messages, temporary task status, names, private data, credentials, one-off URLs or guesses. Do not delay the verdict or start another role for this. Omit the field when there is nothing new.", resume, receivedSessionEventId,
+        const reviewOptions = { taskId: task.id, traceId, reviewScope: challengeCanBeApproved ? "outward" as const : undefined, schema: challengeCanBeApproved ? outboundCheckpointSchema : reviewSchema, guidance: challengeCanBeApproved ? "Check whether the supplied official authorization handoff is requested, current and appropriate for its bound private recipient. The host matched the exact provider fields to native output. Return accepted and authorizationHandoffApproved only for a valid handoff; finalApproved is false because sign-in is still pending." : reviewGuide + " For an accepted result, even if the task is still open or the overall attempt failed, consider one optional reusable lesson only from a finding that you independently verified. The task status is not a condition for learning. Propose memoryChanges only if it will change a future action and neither Lead nor Router has already saved it. When the Lead saved the lesson, check it rather than proposing a duplicate. Use the existing index to reuse a correction target. State when it applies and what to do. Capture only shareable operational knowledge, never raw messages, temporary task status, names, private data, credentials, one-off URLs or guesses. Do not delay the verdict or start another role for this. Omit the field when there is nothing new.", resume: challengeCanBeApproved ? undefined : resume, receivedSessionEventId,
           handoff: interruptedCandidate ? undefined : { taskId: task.id, sessionId: work.sessionId, from: "work" as const } };
         const review = await this.#role("review", reviewTurn, reviewOptions).catch((error: unknown) => {
           if (interruptedCandidate || !(error instanceof RoleRunError) || error.code !== "peer-not-received" ||
@@ -2898,7 +2923,7 @@ export class CCApplication {
         const reviewed = { kind: "review" as const, sessionId: review.sessionId, accepted: verdict.accepted,
           reason: verdict.reason, artifact: verdict.accepted ? verdict.artifact : undefined, workEventId: work.eventId,
           requirements,
-          authorizationHandoffApproved: challengeCanBeApproved ? verdict.authorizationHandoffApproved : undefined,
+          authorizationHandoffApproved: challengeCanBeApproved ? verdict.authorizationHandoffApproved === true && verdict.accepted === true : undefined,
           finalApproved: verdict.accepted ? meetsOperationGoal(current.operationGoal,work.operation) ? verdict.finalApproved : false : undefined,
           requesterReply: verdict.accepted && verdict.finalApproved && typeof verdict.requesterReply === "string"
             ? requesterReadyText(verdict.requesterReply) || undefined : undefined };
@@ -3368,7 +3393,7 @@ export class CCApplication {
 
   #failureDiagnostics = new Map<Role, ReturnType<typeof createSdkFailureDiagnostics>>();
 
-  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; replyReview?: boolean; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}): Promise<RoleResult> {
+  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; replyReview?: boolean; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}): Promise<RoleResult> {
     const preparingAt = role === "router" && input.traceId && this.#options.resources ? performance.now() : undefined;
     const resources = await this.#options.resources?.(role);
     if (role === "router" && !input.relay && resources?.operatorPrinciples !== undefined)
@@ -3455,14 +3480,14 @@ export class CCApplication {
       const options: RoleRunOptions = {
         role, workspace, dataDir, model, env, effort, abortController,
         resume: isolatedReadback ? undefined : input.resume, sessionName,
-        relayOnly: !!input.relay, readOnlyProgress: input.readOnlyProgress, replyReview: input.replyReview, resources: input.relay ? undefined : resources?.sdk,
+        relayOnly: !!input.relay, readOnlyProgress: input.readOnlyProgress, replyReview: input.replyReview, reviewScope: input.reviewScope, resources: input.relay ? undefined : resources?.sdk,
         guidance: input.relay ? undefined : formatRoleGuidance({ role, guidance: input.guidance, indexes: resources?.indexes, principles: resources?.principles }),
         outputFormat: input.schema ? { type: "json_schema", schema: input.schema } : undefined,
         agents: workTaskId ? { [workControlAgent]: {
           description: "Get current read-only task status, source metadata, and confirmed or unconfirmed receipts for your assigned task.",
           prompt: "You are the read-only Control facts specialist. Answer the question using only the provided facts. Point out what is not recorded.",
           tools: [], omitClaudeMd: true, model: "inherit"
-        } } : role === "review" && !input.relay && !input.replyReview ? reviewAgents : undefined,
+        } } : role === "review" && !input.relay && !input.replyReview && !input.reviewScope ? reviewAgents : undefined,
         hooks: workTaskId ? { ...relayHooks, PreToolUse: [...(relayHooks?.PreToolUse ?? []), { matcher: "^Agent$", hooks: [async event => {
           if (event.hook_event_name !== "PreToolUse") return {};
           const request = event.tool_input as { subagent_type?: unknown };

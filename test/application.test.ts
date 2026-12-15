@@ -124,6 +124,9 @@ for (const confirmationResult of ["verified", "not-verified", "no-confirmation"]
     } : {action:"work",taskId,instruction:"Check the existing authenticated client; do not initiate login.",operationGoal:"verified"});
     if(options.role==="review") {
       if(verifyCalls) return result("review","",{accepted:true,reason:"Authenticated provider check passed.",finalApproved:true,requesterReply:"Login verified."});
+      assert.equal(options.reviewScope,"outward");
+      assert.equal(options.agents,undefined);
+      assert.equal(turn.attachments,undefined);
       assert.ok(turn.evidence?.some(e=>e.includes('"accountHolderHandoff":true')));
       assert.ok(!turn.evidence?.some(e=>e.includes(authorization.userCode)));
       assert.ok(turn.evidence?.some(e=>e.includes('"source":"native-tool-output"') && e.includes('"sameProcessOutput":true')));
@@ -179,7 +182,9 @@ for (const confirmationResult of ["verified", "not-verified", "no-confirmation"]
   assert.equal(f.ledger.tasks().length,1);
   assert.equal(verifyCalls,1);
   if(confirmationResult==="not-verified") {
-    assert.equal(f.ledger.task(task.id)?.followUp?.plan.kind,"person");
+    assert.equal(f.ledger.task(task.id)?.followUp,undefined);
+    assert.equal(f.ledger.task(task.id)?.phase,"closed");
+    assert.equal(f.sent.filter(x=>x.conversationId==="operator-dm" && !x.text.includes(authorization.userCode)).length,1,"notify the requester immediately instead of waiting for the same authorization again");
     await f.app.patrol(new Date(Date.parse(authorization.expiresAt)+1_000).toISOString());
     await f.app.waitForWork();
     assert.equal(verifyCalls,1,"an unsuccessful explicit confirmation does not start another verification or login at expiry");
@@ -195,7 +200,7 @@ for (const [privateAvailable, ownerVerified] of [[false,true],[true,false],[true
   const auth={verificationUrl:"https://example.test/confirm/?client=cli",userCode:"FIXTURE-A1",expiresAt:new Date(Date.now()+600000).toISOString(),presentation:"originating-client"};
   const f=await fixture(t,async (o,turn,observe)=>{
     if(o.role==="router")return result("router","",turn.message===start?{action:"work",taskId,instruction:start,operationGoal:"verified"}:{action:"ignore"});
-    if(o.role==="review")return result("review","",{accepted:true,finalApproved:false,reason:"Official client waiting for user"});
+    if(o.role==="review")return result("review","",{accepted:true,finalApproved:false,reason:"Official client waiting for user",authorizationHandoffApproved: o.reviewScope === "outward"});
     assert.equal(o.resume,"existing-lead");
     assert.match(o.guidance??"",/Choose where the reply belongs/);
     assert.ok(turn.currentFacts?.some(x=>x.includes("Current conversation")&&x.includes("ding-current")));
@@ -2327,7 +2332,7 @@ test("stale review recovery cannot reopen the Lead after a newer operation resul
     if(o.role==="router")return result("router","",{action:"work",title:"Authorized operation",instruction:turn.message,operationGoal:"verified"});
     if(o.role==="review"){
       if(++reviewed===1){pending.resolve();await release.promise;return result("review","",{accepted:false,reason:"Old result needs rework"});}
-      return result("review","",{accepted:true,reason:"The native client returned a user challenge.",finalApproved:false});
+      return result("review","",{accepted:true,reason:"The native client returned a user challenge.",finalApproved:false,authorizationHandoffApproved: o.reviewScope === "outward"});
     }
     calls.push(turn.message);
     if(turn.message===first) return result("original-lead","Old result.\n<operation-checkpoint>"+JSON.stringify({stage:"not-started",nextOwner:"lead",nextStep:"Old attempt only."})+"</operation-checkpoint>");

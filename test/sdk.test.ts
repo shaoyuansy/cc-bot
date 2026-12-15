@@ -183,6 +183,23 @@ test("the review role does not offer shell or write tools to the model", { timeo
   assert.equal(toolNames.some((name: string) => /^(Bash|Write|Edit|mcp__)/.test(name)), false);
 });
 
+test("a scoped outward review uses one native verdict without spawning specialists", { timeout: 30000 }, async (t) => {
+  const verdict = {accepted:true,reason:"The notice is supported."};
+  const f = await fixture(t, request => {
+    assert.ok(request.tools.some((tool: {name:string}) => tool.name === "StructuredOutput"));
+    assert.ok(!request.tools.some((tool: {name:string}) => /^(Agent|Workflow|Read|Glob|SendMessage)$/.test(tool.name)));
+    return {type:"tool_use",id:"toolu_outward_verdict",name:"StructuredOutput",input:verdict};
+  });
+  const {runRole}=await import("../src/role-runner.ts");
+  const out=await runRole({...f,role:"review",reviewScope:"outward",agents:reviewAgents,
+    outputFormat:{type:"json_schema",schema:{type:"object",required:["accepted","reason"],
+      properties:{accepted:{type:"boolean"},reason:{type:"string"}},additionalProperties:false}}},{
+    objective:"Review only the outward notice",message:"The provider is waiting for the requester to confirm."
+  });
+  assert.deepEqual(out.output,verdict);
+  assert.equal(f.requests.length,1);
+});
+
 test("native peer messaging connects two live SDK sessions in both directions", { timeout: 40000 }, async (t) => {
   const routerName = "cc-router-" + process.pid;
   const controlName = "cc-control-" + process.pid;
