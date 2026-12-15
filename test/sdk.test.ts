@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { describe } from "node:test";
 import { buildSessionOptions, startSession } from "../src/runtime.ts";
+import { reviewAgents } from "../src/review/roles.ts";
 import { openConversation } from "../src/conversation.ts";
 import { fixture } from "./sdk-fixture.ts";
 
@@ -828,3 +829,29 @@ function progressAcceptance(at: string | undefined) {
   const when = new Intl.DateTimeFormat("zh-CN", {timeZone:"Asia/Shanghai", year:"numeric", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hourCycle:"h23"}).format(new Date(at));
   return "接到了，我来处理。\n我会在 " + when + "（北京时间） 前更新进展。";
 }
+
+test("native Review invokes the read-only result ownership specialist", {timeout:60000}, async t=>{
+  const marker="what Work will do with it";
+  let examined=false, returned=false;
+  const f=await fixture(t,(body,n)=>{
+    const system=JSON.stringify(body.system), messages=JSON.stringify(body.messages);
+    if(system.includes(marker)){
+      examined=true;
+      assert.ok(body.tools.every((x:{name:string})=>!(/^(Bash|Write|Edit|SendMessage|mcp__)/u.test(x.name))));
+      return {type:"text",text:"Actionable missing work: read the existing fixture record before asking the requester."};
+    }
+    if(n===1)return {type:"tool_use",id:"toolu_fixture_ownership",name:"Agent",input:{
+      description:"Check ownership and missing evidence",subagent_type:"result-ownership-reviewer",
+      prompt:"Review this fixture result with the recorded observation that an authorized local read is still available: 原因无法确定."
+    }};
+    returned=messages.includes("Actionable missing work: read the existing fixture record");
+    return {type:"text",text:"Return one specific next check to this task's Lead."};
+  });
+  let reply:string|undefined;
+  for await(const event of startSession({...f,role:"review",agents:reviewAgents,input:"Check the fixture result using the assigned specialist.",maxTurns:5})){
+    if(event.type==="result"&&event.subtype==="success")reply=event.result;
+  }
+  assert.ok(examined,"native Agent received the actual specialist instructions");
+  assert.ok(returned,"the finding went back to the parent Review");
+  assert.equal(reply,"Return one specific next check to this task's Lead.");
+});

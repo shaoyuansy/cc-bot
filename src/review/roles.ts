@@ -8,7 +8,8 @@ const files = [
   ["silent-failure-hunter", "Look for silent failures and inappropriate fallback in changed error handling."],
   ["type-design-analyzer", "Evaluate introduced or materially changed types and their invariants."],
   ["code-simplifier", "Identify unnecessary complexity in the changed code. Suggest edits to Work; do not edit."],
-  ["memory-use-reviewer", "Compare applicable memory already in effect during Work with recorded execution."]
+  ["memory-use-reviewer", "Compare applicable memory already in effect during Work with recorded execution."],
+  ["result-ownership-reviewer", "Check that the result states observed findings and concrete gaps, and that Work owns the next step rather than deflecting it."]
 ] as const;
 
 export const reviewAgents: Record<string, AgentDefinition> = Object.fromEntries(files.map(([name, description]) => {
