@@ -66,59 +66,6 @@ async function fixture(t: import("node:test").TestContext, run: ApplicationOptio
   return { app, channels, ledger, sent };
 }
 
-test("a registered device client starts from the original task without another Lead refusal", {timeout:15000}, async t => {
-  const url="https://example.test/authorize/?client=cli#confirm";
-  const code="TEST-123";
-  const taskId="registered-operation", cmd="登录 Example";
-  const processCode="process.stderr.write("+JSON.stringify("Open "+url+"\nCode "+code+"\n")+");setTimeout(()=>{},30000)";
-  const controller=new AbortController();
-  t.after(()=>controller.abort());
-  let work=0, review=0;
-  const f=await fixture(t,async (options,turn)=>{
-    if (options.role==="review") {
-      ++review;
-      assert.ok(turn.evidence?.some(x=>x.includes("RegisteredDeviceClient")));
-      assert.ok(turn.evidence?.some(x=>x.includes('"sameProcessOutput":true') && x.includes('"authenticatedSessionVerified":false')));
-      assert.ok(!turn.evidence?.some(x=>x.includes(code)));
-      return result("review","",{accepted:true,reason:"Official client issued a real fixture challenge, not a completed login.",finalApproved:false});
-    }
-    if (options.role==="work") ++work;
-    return result("unneeded","",{action:"ignore"});
-  },undefined,undefined,undefined,undefined,
-  actor=>actor==="operator"?{channel:"fixture",conversationId:"operator-dm",recipientId:actor}:undefined,
-  true,{abortController:controller,env:{CC_BOT_DEVICE_CLIENT:JSON.stringify({
-    taskId,commands:[cmd],executable:process.execPath,args:["-e",processCode],origin:"https://example.test",
-    output:"Open (?<url>https://[^\\s]+)\\r?\\nCode (?<code>[A-Z0-9-]+)\\r?\\n",validitySeconds:60
-  })}});
-  const origin=message("register-origin","Use my account for the official client.");
-  f.channels.receive(origin);
-  await f.app.poll();
-  f.ledger.createTask({id:taskId,title:"Example client login",source:{channel:origin.channel,conversationId:origin.conversationId,messageId:origin.messageId}});
-  f.ledger.record(taskId,{kind:"operation-goal",goal:"verified"});
-  f.ledger.record(taskId,{kind:"link-session",role:"work",sessionId:"original-lead"});
-  const send=(id:string)=>f.channels.receive({...message(id,cmd),channel:"web",senderId:"console-operator",
-    operatorTaskInput:{taskId,sessionId:"original-lead"}});
-  send("start-real-client");
-  await f.app.poll(); await f.app.waitForWork();
-  const task=f.ledger.task(taskId)!;
-  assert.equal(work,0);
-  assert.equal(review,1);
-  assert.equal(task.sessions.work,"original-lead");
-  assert.equal(task.followUp?.plan.kind,"person");
-  assert.deepEqual(f.sent.filter(i=>i.text.includes(code)).map(i=>i.conversationId),["operator-dm"]);
-  assert.ok(f.sent.find(i=>i.text.includes(code))?.text.includes(url));
-  const {api}=createWebAPI({app:f.app,channels:f.channels,ledger:f.ledger,history:{leadExecutionMilliseconds:()=>null},
-    dataDir:".",workspace:".",knowledge:{skillsDir:"."},adapters:[],options:{}} as unknown as Parameters<typeof createWebAPI>[0]);
-  const detail=(await api({path:"/tasks/"+taskId,query:new URLSearchParams(),method:"GET",base:"http://127.0.0.1",sessionId:"test",body:async()=>({})}))?.value as Record<string,unknown>;
-  assert.equal(detail.pendingFollowUp,true);
-  assert.equal(detail.originatingAuthorization,undefined);
-  assert.ok(!JSON.stringify(detail).includes(code) && !JSON.stringify(detail).includes(url));
-  send("do-not-duplicate");
-  await f.app.poll(); await f.app.waitForWork();
-  assert.equal(f.ledger.task(taskId)?.work?.eventId,task.work?.eventId);
-  assert.equal(f.sent.filter(i=>i.text.includes(code)).length,1);
-});
-
 for (const scenario of ["private", "unreachable", "expired"] as const) {
   test("account-holder verification uses only the bound private channel: " + scenario, { timeout: 3000 }, async t => {
     const code = "TEST-ONLY";
@@ -179,6 +126,7 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
       if(verifyCalls) return result("review","",{accepted:true,reason:"Authenticated provider check passed.",finalApproved:true,requesterReply:"Login verified."});
       assert.ok(turn.evidence?.some(e=>e.includes('"accountHolderHandoff":true')));
       assert.ok(!turn.evidence?.some(e=>e.includes(authorization.userCode)));
+      assert.ok(turn.evidence?.some(e=>e.includes('"source":"native-tool-output"') && e.includes('"sameProcessOutput":true')));
       return result("review","",{accepted:true,reason:"Issued a user challenge; login not yet verified.",finalApproved:false});
     }
     if(turn.objective.includes("interim verdict")) { dispositionTurns++; return result("wrong"); }
@@ -216,6 +164,10 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
   assert.equal(dispositionTurns,0);
   assert.equal(task.followUp?.plan.kind,"person");
   assert.equal(task.followUp?.plan.checkAt,authorization.expiresAt);
+  const {api}=createWebAPI({app:f.app,channels:f.channels,ledger:f.ledger,history:{leadExecutionMilliseconds:()=>null},dataDir:".",workspace:".",knowledge:{skillsDir:"."},adapters:[],options:{}} as unknown as Parameters<typeof createWebAPI>[0]);
+  const detail=(await api({path:"/tasks/"+task.id,query:new URLSearchParams(),method:"GET",base:"http://127.0.0.1",sessionId:"test",body:async()=>({})}))?.value as Record<string,unknown>;
+  assert.equal(detail.pendingFollowUp,true);
+  assert.ok(!JSON.stringify(detail).includes(authorization.userCode) && !JSON.stringify(detail).includes(authorization.verificationUrl));
   assert.equal(task.review?.finalApproved,false);
   assert.equal(task.delivery,undefined);
   taskId=task.id;
