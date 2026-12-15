@@ -239,6 +239,20 @@ export class TaskLedger {
     });
   }
 
+  taskForAssistanceReply(source: SourceRef, recipientId: string): Task | undefined {
+    const rows = this.#db.prepare(`
+      SELECT DISTINCT t.body FROM receipts r JOIN tasks t ON t.id=json_extract(r.body, '$.taskId')
+      WHERE json_extract(r.body, '$.purpose')='assistance'
+        AND json_extract(r.body, '$.outcome')='sent'
+        AND json_extract(r.body, '$.assistance.channel')=?
+        AND json_extract(r.body, '$.assistance.conversationId')=?
+        AND json_extract(r.body, '$.messageId')=?
+        AND json_extract(r.body, '$.recipientId')=?
+      LIMIT 2
+    `).all(source.channel, source.conversationId, source.messageId, recipientId) as BodyRow[];
+    return rows.length === 1 ? bodyOf<Task>(rows[0]) : undefined;
+  }
+
   tasksForMessage(source: SourceRef): Task[] {
     const rows = this.#db.prepare(`
       SELECT t.body

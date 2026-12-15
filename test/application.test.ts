@@ -1422,3 +1422,45 @@ test("progress on a closed investigation does not recycle the old evidence reque
   assert.equal(f.sent.length,1);
   assert.equal(f.sent[0]?.text,publicText);
 });
+
+test("a quoted answer from an assistance recipient continues the original Lead, not a new task", async t => {
+  const contexts: string[] = [];
+  const leadSessions: Array<string | undefined> = [];
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "router") {
+      contexts.push(turn.evidence?.join("\n") ?? "");
+      if (turn.message === "I will check later.") return result("router","",{action:"ignore"});
+      return result("router","",{action:"work",title:"Accidental new title",text:"Acknowledged, I will report soon.",estimateMinutes:5,
+        instruction:"Use the supplied record."});
+    }
+    assert.equal(options.role,"work");
+    assert.equal(turn.task,"existing-assistance-task");
+    leadSessions.push(options.resume);
+    return result("same-lead","Confirmed from the supplied record.\n<lead-verified>Read back the fixture record.</lead-verified>");
+  });
+  const source={channel:"fixture",conversationId:"test-room",messageId:"original-assistance-task"};
+  const id="existing-assistance-task";
+  f.ledger.createTask({id,title:"Original task title",source});
+  f.ledger.record(id,{kind:"link-session",role:"work",sessionId:"same-lead"});
+  f.ledger.recordReceipt({id:"assist-fixture",taskId:id,source,outcome:"sent",messageId:"ask-for-help",
+    recipientId:"helper",purpose:"assistance",assistance:{channel:"fixture",conversationId:"test-room",
+      nextStep:"Check the fixture input",checkAt:new Date(Date.now()+3600_000).toISOString(),requestedAt:new Date().toISOString()}});
+  assert.equal(f.ledger.taskForAssistanceReply({...source,messageId:"ask-for-help"},"someone-else"),undefined);
+  assert.equal(f.ledger.taskForAssistanceReply({...source,messageId:"ask-for-help",conversationId:"another-room"},"helper"),undefined);
+  f.channels.receive({...message("courtesy-answer","I will check later.","ask-for-help"),senderId:"helper"});
+  await f.app.poll(); await f.app.waitForWork();
+  assert.equal(f.ledger.task(id)?.followUp?.plan.kind,"person");
+  assert.equal(f.sent.length,0);
+  f.channels.receive({...message("useful-answer","Here is the requested fixture input.","ask-for-help"),senderId:"helper"});
+  await f.app.poll(); await f.app.waitForWork();
+  assert.ok(contexts.every(s=>s.includes("Its original task is "+id)));
+  assert.deepEqual(leadSessions,["same-lead"]);
+  assert.equal(f.ledger.tasks().length,1);
+  const original=f.ledger.task(id)!;
+  assert.equal(original.title,"Original task title");
+  assert.ok(original.requirementSources?.some(item=>item.messageId==="useful-answer"));
+  assert.equal(original.followUp,undefined);
+  assert.equal(original.expectedAt,undefined);
+  assert.deepEqual(f.sent.map(x=>x.text),["Confirmed from the supplied record."]);
+  assert.equal(f.ledger.receipt(f.sent[0]!.id)?.source.messageId,source.messageId);
+});
