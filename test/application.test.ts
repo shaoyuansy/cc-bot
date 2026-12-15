@@ -1350,9 +1350,10 @@ test("multi-line evidence is available to independent Review but is not sent to 
 
 test("a late blocked-report receipt updates the task detail without re-opening or re-sending", async t => {
   let queries = 0;
-  const f = await fixture(t, async ({role,readOnlyProgress}, turn) => {
+  const f = await fixture(t, async ({role,readOnlyProgress,guidance}, turn) => {
     if (role === "router") return result("router","",{action:"work",title:"Synthetic read-only query",instruction:"Check the agreed interval"});
     if (role === "work" && !readOnlyProgress) {
+      assert.match(guidance ?? "", /trace the producing and consuming steps/);
       queries++;
       return result("lead","Verified one observation; the current state is still unknown."
         + "\n<review-evidence>\nSource: fixture\nScope: agreed interval\nResponse: success; one matching record\n</review-evidence>");
@@ -1361,7 +1362,9 @@ test("a late blocked-report receipt updates the task detail without re-opening o
       assert.ok(turn.evidence?.some(x=>x.includes("Response: success; one matching record")));
       return result("review","",{accepted:true,finalApproved:false,reason:"Verified the scoped observation, not the current state."});
     }
-    return result("lead","",{action:"close",blockedSummary:{blocker:"Fixture blocked: the current state is still unknown.",ask:"Please share the current version if it changes."}});
+    assert.match(turn.objective, /specific missing record or upstream step/);
+    assert.match(turn.objective, /not attempted, returned no match, or was unavailable/);
+    return result("lead","",{action:"close",blockedSummary:{blocker:"Fixture blocked: the producer output wasn’t checked, so we cannot tell whether the value was generated."}});
   });
   f.channels.receive(message("fixture-readonly-source","Check the agreed interval"));
   await f.app.poll();
@@ -1382,5 +1385,6 @@ test("a late blocked-report receipt updates the task detail without re-opening o
   assert.doesNotMatch((await detail()).closeReason,/未确认送达/u);
   assert.equal(f.ledger.receipt(receiptId)?.outcome,"sent");
   assert.equal(f.sent.filter(x=>x.id===receiptId).length,1);
+  assert.match(f.sent.find(x=>x.id===receiptId)!.text,/producer output wasn’t checked/u);
   assert.equal(queries,1);
 });
