@@ -379,6 +379,9 @@ export class TaskLedger {
         task.work?.verificationReceiptId && task.work.operation?.stage !== "verified" &&
         this.#db.prepare("SELECT 1 FROM due_suspensions WHERE id=? AND reason='no-progress'").get(base))
       return base + ":round-status";
+    if (task.interruption.reason === "review-decision-missing" && task.reviewDisposition?.decision.action === "reply" &&
+        this.#db.prepare("SELECT 1 FROM due_suspensions WHERE id=? AND reason='no-progress'").get(base))
+      return base + ":lead-next-step";
     return base;
   }
 

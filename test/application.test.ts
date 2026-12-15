@@ -2514,12 +2514,47 @@ test("two review rejections on unchanged requirements turn into a Lead dispositi
   assert.equal(executions,2);
 });
 
+test("progress review returns its concrete finding to the original Lead instead of dropping the question", async t => {
+  let drafts=0, reviews=0;
+  const f=await fixture(t,async(o,turn)=>{
+    if(o.role==="router") return result("router","",{action:"task_progress",taskId:"progress-retry"});
+    assert.equal(o.role,"work");
+    assert.equal(o.resume,"progress-lead");
+    assert.equal(o.readOnlyProgress,true);
+    if (++drafts === 1) return result("progress-lead","It worked.");
+    assert.ok(turn.currentFacts?.some(fact=>fact.includes("Distinguish the two attempts.")));
+    return result("progress-lead","The first attempt worked. The later check did not identify the current account.");
+  },undefined,undefined,undefined,async(_,turn)=>{
+    assert.ok(turn.currentFacts?.includes("Reply purpose: round-status"));
+    if (++reviews === 1) return result("replies","",{accepted:false,text:"",reason:"Distinguish the two attempts."});
+    return result("replies","",{accepted:true,text:turn.message,reason:"Accurate recorded status."});
+  });
+  const original=message("initial","Verify the client");
+  f.ledger.createTask({id:"progress-retry",title:"Verify client",source:original});
+  f.ledger.record("progress-retry",{kind:"link-session",role:"work",sessionId:"progress-lead"});
+  f.channels.receive(message("question","Did it work?","initial"));
+  await f.app.poll(); await f.app.waitForControl();
+  assert.equal(reviews,2);
+  assert.equal(f.sent.length,1);
+  assert.equal(f.sent[0]?.replyTo,"question");
+  assert.equal(f.ledger.task("progress-retry")?.phase,"queued");
+});
+
 test("an unfinished operation can send its approved blocker without claiming final delivery",async t=>{
+  let executions=0, decisions=0;
   const report = "The client answers, but its output does not identify the signed-in account.";
   const f=await fixture(t,async(o,turn)=>{
     if(o.role==="router")return result("router","",{action:"work",title:"Verify login",instruction:"Verify current account",operationGoal:"verified"});
     if(o.role==="review")return result("review","",{accepted:true,finalApproved:false,reason:"Only an authenticated endpoint was checked."});
-    if(o.readOnlyProgress)return result("lead","",{action:"reply",text:report});
+    if(o.readOnlyProgress) {
+      if (++decisions === 1) return result("lead","",{action:"reply",text:report});
+      assert.ok(turn.currentFacts?.some(fact=>fact.includes("already reached")));
+      const schema = (o.outputFormat as {schema?: {required?: string[]; properties?: Record<string,unknown>}})?.schema;
+      assert.ok(schema?.required?.includes("instruction"));
+      assert.equal(schema?.properties?.text,undefined);
+      return result("lead","",{action:"close",instruction:"Account identity was not observable."});
+    }
+    executions++;
     return result("lead","The endpoint responded; account identity unavailable.");
   },undefined,undefined,undefined,async(_,turn)=>result("reply-review","",{accepted:true,text:turn.message,reason:"Truthful interim reply."}));
   f.channels.receive(message("nonfinal-reply","Verify the current login."));
@@ -2529,4 +2564,48 @@ test("an unfinished operation can send its approved blocker without claiming fin
   assert.equal(task.delivery,undefined);
   assert.equal(task.review?.finalApproved,false);
   assert.equal(f.sent.filter(r=>r.text===report).length,1);
+  assert.equal(task.interruption?.reason,"review-decision-missing");
+  await f.app.patrol(new Date(Date.now()+60_000).toISOString());
+  assert.equal(f.ledger.task(task.id)?.phase,"closed");
+  assert.equal(f.ledger.task(task.id)?.closure?.reason,"Account identity was not observable.");
+  assert.equal(f.sent.filter(r=>r.text===report).length,1);
+  assert.equal(executions,1);
+});
+
+test("a verified client workflow is learned even if Lead omitted the marker and the task result is rejected",async t=>{
+  const {openKnowledge}=await import("../src/knowledge/index.ts");
+  const dir=await mkdtemp(join(tmpdir(),"cc-verify-learn-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const knowledge=await openKnowledge(dir);
+  const lesson={entry:"client-authorized-workflow.md",text:"> Reuse the client sign-in procedure and confirm the local configuration location.\n\nSummary: The fixture client stores authorization metadata in $HOME/.config/fixture/config.json.\n\n**Why:** A successful sign-in must not be confused with a later probe.\n\n**How to apply:** Sign in through the provider, use the same client to verify the account, then verify a read-only resource. Record the location, never the authorization values."};
+  const saved=Promise.withResolvers<void>();
+  let reviews=0,used=false;
+  const f=await fixture(t,async(o,turn,observe)=>{
+    if(o.role==="router")return result("router","",{action:"work",title:turn.message,instruction:turn.message});
+    if(o.role==="review"){
+      if(turn.message==="Use the recorded client workflow.")return result("review","",{accepted:true,finalApproved:true});
+      ++reviews;
+      assert.match(o.guidance??"",/preserve a new reusable lesson even if the task is still open and even if you reject the overall outcome/);
+      return result("review","",{accepted:false,reason:"This specific account is not established, but the installed client's documented workflow is independently verified.",
+        ...(reviews===1 && {memoryChanges:[lesson]})});
+    }
+    if(o.readOnlyProgress)return result("lead","",{action:"close",text:"The route is known, but the current account was not returned."});
+    if(turn.message==="Use the recorded client workflow.") {
+      used=(await readFile(knowledge.memoryIndexPath,"utf8")).includes(lesson.entry) &&
+        (await readFile(join(knowledge.memoryEntriesDir,lesson.entry),"utf8")).includes("$HOME/.config/fixture/config.json");
+      return result("lead","Use the same client for the verification.");
+    }
+    const receiptId="fixture-source-workflow";
+    observe?.({type:"assistant",message:{content:[{type:"tool_use",id:receiptId,name:"Read"}]}} as SDKMessage);
+    observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:receiptId,content:"The installed client source defines CONFIG = $HOME/.config/fixture/config.json."}]}} as SDKMessage);
+    return result("lead","The method and configuration directory are known, but the current account was not returned.");
+  },undefined,undefined,undefined,undefined,undefined,false,{stageRouterMemory:async changes=>{
+    await knowledge.stageRouterMemory(changes);saved.resolve();
+  }});
+  f.channels.receive(message("learn-the-procedure","Verify the client procedure."));
+  await f.app.poll();await f.app.waitForWork();await saved.promise;
+  assert.equal(f.ledger.tasks()[0]?.phase,"closed");
+  f.channels.receive(message("apply-the-procedure","Use the recorded client workflow."));
+  await f.app.poll();await f.app.waitForWork();
+  assert.ok(used,"Later Lead reads the actual generated index and written entry");
 });
