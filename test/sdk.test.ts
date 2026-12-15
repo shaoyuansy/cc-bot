@@ -63,6 +63,36 @@ test("a completed SDK turn persists its result without joining a background Bash
   assert.equal(persisted, result.text);
 });
 
+test("Lead can stop its own non-actionable background attempt and report the missing handoff", { timeout: 25000 }, async (t) => {
+  let shellId: string | undefined;
+  const f = await fixture(t, (request, n) => {
+    assert.ok(request.tools.some((tool: {name: string}) => tool.name === "TaskStop"));
+    if (n === 1) return { type: "tool_use", id: "toolu_wait_attempt", name: "Bash", input: {
+      command: 'cd ../.. && node -e "setTimeout(() => {}, 12000)"',
+      run_in_background: true,
+      description: "Run a harmless pending fixture"
+    } };
+    assert.ok(shellId);
+    if (n === 2) return { type: "tool_use", id: "toolu_stop_own_attempt", name: "TaskStop", input: { task_id: shellId } };
+    return { type: "text", text: "Stopped the attempt; the person has no usable confirmation surface." };
+  });
+  const { runRole } = await import("../src/role-runner.ts");
+  const { OperationEvidence } = await import("../src/operation-evidence.ts");
+  const evidence = new OperationEvidence();
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const result = await runRole({ ...f, role: "work", abortController: controller }, {
+    objective: "Stop the attempt if the handoff cannot be made", message: "There is no confirmation surface"
+  }, event => {
+    evidence.observe(event);
+    if (event.type === "system" && event.subtype === "task_started" && event.task_type === "local_bash") shellId = event.task_id;
+  });
+  assert.equal(result.text,"Stopped the attempt; the person has no usable confirmation surface.");
+  assert.deepEqual(evidence.snapshot().find(receipt => receipt.tool === "TaskStop"),
+    {id:"toolu_stop_own_attempt",tool:"TaskStop",outcome:"tool-returned"});
+  assert.equal(f.requests.length,3);
+});
+
 describe("Native SDK scenarios", { concurrency: 2 }, () => {
 describe("Native protocol, resident session and Control resumption", () => {
 test("natural chat guidance reaches Router but not Work", { timeout: 60000 }, async (t) => {
