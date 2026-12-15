@@ -253,7 +253,7 @@ const reviewSchema = {
 
 const approvalEvidenceGuide = "Separate an observed denial, a pending approval, and an untested capability. Continue safe independent read-only checks; do not repeat a denied action. A past denial cannot prove present access: when access may have changed, verify a distinct, harmless operation. Never ask the requester to look for an approval screen or record that does not exist.";
 
-const focusedReplyGuide = "Answer the current question first. For blockers distinguish a missing link, a missing identity, a missing permission, and missing data. State the verified gap and the smallest useful ask. Do not repeat prior findings or list downstream checks unless they help the recipient act.";
+const focusedReplyGuide = "Answer the current question, not the whole thread. For blockers distinguish a missing link, a missing identity, a missing permission, and missing data. State the verified gap and make one actionable ask when the recipient can help. Do not repeat prior findings or list downstream checks unless they help the recipient act.";
 
 const diagnosticReplyGuide = focusedReplyGuide + " In investigations, give the confirmed finding, the exact missing evidence and what it would establish. Distinguish not checked, no match and unavailable. Report an access restriction only if observed for that check.";
 const conversationalReply = "Write like a teammate, in first person (I or 我). Use a name only when useful. Give the result and next step in everyday language.";
@@ -283,9 +283,9 @@ function formatBlockedReply(decision: Decision | undefined): string | undefined 
   return decision?.blockedReport?.trim() || undefined;
 }
 
-const assistanceContentGuide = "First check what is already available. Ask for the smallest missing record, value or exact usable route, with enough context to identify it and why it matters. Distinguish missing evidence from unavailable access. Keep the investigation and other available checks with the Lead.";
+const assistanceContentGuide = "First check available sources. Ask for the smallest specific record, field, value or yes/no confirmation that resolves the gap. Identify the case and say what its answer will distinguish. This is not an ask for a general method: ask for an exact usable route only when access is the blocker. Keep the rest of the investigation with the Lead.";
 
-const externalAssistanceGuide = "Finish available checks first. For a specific reachable helper use assist with the observed recipientRef or exact recipientName, concrete ask and deadline. Wait for a person only after confirmed delivery. For a real condition use follow_up. If no next action or reachable helper remains, choose close with blockedSummary; the host reports to the known owner or original requester without claiming the issue was fixed.";
+const externalAssistanceGuide = "Finish available checks first. External help requires an identified, reachable person. Use assist with the observed recipientRef or exact recipientName, concrete ask and deadline. Wait for a person only after confirmed delivery. For a real condition use follow_up. If no next action or reachable helper remains, choose close with blockedSummary; the host reports to the known owner or original requester without claiming the issue was fixed.";
 
 const replyJudgment = "Read the current message, cited context and prior outcomes together. Answer a direct question, request, needed confirmation or undelivered result. A new request or material change needs handling; a follow-on with nothing new generally needs no reply.";
 const dispatchGuide = [
