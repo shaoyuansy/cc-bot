@@ -115,7 +115,7 @@ export function buildSessionOptions({
     ] } },
     ...(!replyReview && resources && { additionalDirectories: resources.additionalDirectories, plugins: resources.plugins, skills: resources.skills }),
     systemPrompt: { type: "preset", preset: "claude_code", append: instructions },
-    tools: replyReview ? [] : relayOnly ? ["SendMessage"] : readOnlyProgress ? ["Agent"] : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
+    tools: replyReview ? ["StructuredOutput"] : relayOnly ? ["SendMessage"] : readOnlyProgress ? ["Agent"] : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
     allowedTools: replyReview ? [] : relayOnly ? ["SendMessage"] : readOnlyProgress ? ["Agent"] : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel),
       ...(githubCredential ? githubReadTools.map(tool => `mcp__${githubReadServer}__${tool}`) : [])],
     ...(githubCredential && {

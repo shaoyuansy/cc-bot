@@ -25,8 +25,10 @@ export async function fixture(t: import("node:test").TestContext, response: (bod
         return;
       }
       const n = requests.push(body);
-      const output = JSON.stringify(body.system).includes("You are the independent outward reply reviewer")
-        ? fixtureReplyReview(body) : response(body, n);
+      const current = JSON.stringify(body.messages.at(-1));
+      const isReplyReview = current.includes("<objective>Review the exact outward reply.") ||
+        current.includes('"tool_use_id":"toolu_reply_review"');
+      const output = isReplyReview ? fixtureReplyReview(body) : response(body, n);
       const { inputTokens, hold, wait, ...content } = output;
       if (wait) await wait;
       const textBlock = content.type === "text";
@@ -83,7 +85,8 @@ export async function fixture(t: import("node:test").TestContext, response: (bod
 }
 
 function fixtureReplyReview(body: any): Record<string, any> {
-  assert.ok(!body.tools?.some((tool: {name:string}) => ["Bash","Write","SendMessage"].includes(tool.name)));
+  const names = (body.tools ?? []).map((tool: {name:string}) => tool.name);
+  assert.ok(!names.some((name: string) => ["Bash","Write","SendMessage"].includes(name)), "Unexpected reply-review tools: " + names.join(", "));
   const current = JSON.stringify(body.messages.at(-1));
   if (current.includes("Structured output provided successfully")) return { type:"text", text:"Reply checked." };
   const candidate = current.match(/<message>(.*?)<\/message>/u)?.[1];

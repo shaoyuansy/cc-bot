@@ -2923,7 +2923,7 @@ export class CCApplication {
             else relayRejected = !receipt.success;
           }
         }
-        if (input.taskId && !input.relay && event.type === "system" && event.subtype === "init") {
+        if (input.taskId && !input.relay && !input.replyReview && event.type === "system" && event.subtype === "init") {
           this.ledger.record(input.taskId, { kind: "link-session", role, sessionId: event.session_id });
         }
         const reviewReceived = reviewInputId && event.type === "user" && event.uuid === reviewInputId &&
