@@ -45,7 +45,7 @@ function taskLedgerLabel(row:Data) {
   if(state==='delivered'||typeof completion.goalDeliveredAt==='string')return '已交付';
   if(row.pendingFollowUp===true||state==='follow-up')return '等待中';
   if(state==='peer-wait'||row.lifecycleStage==='peer-wait')return '内部协作';
-  if(row.pendingReview===true)return '待复核';
+  if(row.pendingReview===true)return '执行中';
   if(state==='queued'||row.lifecycleStage==='queued')return '排队';
   if(state==='running'||row.lifecycleStage==='executing'||state==='active'&&row.drained===false)return '执行中';
 }

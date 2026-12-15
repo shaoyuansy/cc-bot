@@ -133,7 +133,7 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
     if(turn.message===confirmation) {
       ++verifyCalls;
       assert.equal(options.resume,"lead");
-      assert.match(turn.assignmentHint ?? "",/Verify the existing operation/);
+      assert.match(turn.objective,/Verify the previously started operation/);
       observe?.({type:"assistant",message:{content:[{type:"tool_use",id:"verified-client",name:"Bash"}]}} as SDKMessage);
       observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:"verified-client",content:"The account's authenticated read succeeded."}]}} as SDKMessage);
       return result("lead","Login verified.\n<operation-checkpoint>"+JSON.stringify({
@@ -142,7 +142,7 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
     }
     assert.equal(turn.message,start);
     assert.ok(!turn.objective.includes(staleApproach));
-    assert.equal(turn.assignmentHint,staleApproach);
+    assert.equal(turn.assignmentHint,undefined);
     observe?.({type:"assistant",message:{content:[{type:"tool_use",id:receiptId,name:"Bash"}]}} as SDKMessage);
     observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:receiptId,
       content:"Open "+authorization.verificationUrl+" confirmation code "+authorization.userCode}]}} as SDKMessage);
@@ -296,7 +296,7 @@ test("channel → Router → Work → review → original Work → confirmed del
   assert.deepEqual(workResume, [undefined, "work"]);
   assert.equal(reviews, 2);
   assert.deepEqual(reviewResume, [undefined, "review-1"]);
-  assert.equal(task!.phase, "completed");
+  assert.equal(task!.phase, "running");
   assert.equal(task!.expectedAt, "2027-01-01T12:00:00.000Z");
   assert.equal(f.sent[1]?.replyTo, "original");
   assert.equal(f.sent.length, 2);
@@ -568,7 +568,7 @@ test("review failure preserves the task and notifies the original Lead without d
   const [task] = f.ledger.tasks();
   assert.equal(task?.sessions.work, "original-work");
   assert.equal(task?.work?.result, "Committed Work result");
-  assert.equal(task?.phase, "completed");
+  assert.equal(task?.phase, "running");
   assert.equal(task?.review, undefined);
   assert.equal(task?.delivery, undefined);
   assert.equal(task?.interruption?.reason, "disconnected");
@@ -778,7 +778,7 @@ test("progress reports observed Work permission denials without repeating the de
   await f.app.waitForWork();
   const [task] = f.ledger.tasks();
   assert.deepEqual(task?.work?.permissionDenials, permissionDenials);
-  assert.equal(task?.phase, "completed");
+  assert.equal(task?.phase, "running");
   f.channels.receive(message("status-inspect", "Fixture inspection progress?", "start-inspect"));
   await f.app.poll();
   await f.app.waitForControl();
@@ -1053,7 +1053,7 @@ test("a direct recheck reports the reviewed interim result to that request and k
   const task = f.ledger.task(taskId)!;
   assert.equal(work, 1);
   assert.equal(review, 1);
-  assert.equal(task.phase, "completed");
+  assert.equal(task.phase, "running");
   assert.equal(task.followUp?.plan.nextStep, next.nextStep);
   assert.equal(task.delivery, undefined);
   assert.equal(f.sent.length, 1);
@@ -1179,7 +1179,7 @@ for (const knownOwner of [false, true]) test("patrol reports and closes when no 
   f.ledger.record(task.id,{kind:"follow-up",plan:{kind:"time",nextStep:"Check historical record",checkAt:"2030-01-01T06:00:00Z",assignee:"Bot"}});
   await f.app.patrol("2030-01-01T06:00:01Z");
   await f.app.patrol("2030-01-01T06:01:00Z");
-  assert.deepEqual(phases,["completed"]);
+  assert.deepEqual(phases,["running"]);
   assert.equal(f.sent.length,1);
   assert.equal(f.sent[0]?.replyTo,knownOwner ? "owner" : "original");
   assert.equal(f.sent[0]?.text,report);
@@ -1780,8 +1780,8 @@ test("a short unquoted account instruction resumes the uniquely matched login ta
     }
     assert.equal(o.role,"work");assert.equal(o.resume,"existing-cli-lead");assert.equal(turn.task,"old-cli");assert.equal(turn.message,ask);
     assert.match(turn.objective,/Required operation outcome: verified/);
-    assert.match(turn.assignmentHint ?? "",/prepare the service's official sign-in/);
-    assert.match(turn.assignmentHint ?? "",/do not sign in for the user/i);
+    assert.match(turn.objective,/supported native tools/);
+    assert.equal(turn.assignmentHint,undefined);
     assert.match((turn.history??[]).join(" "),/Example CLI/);
     lead++;
     return result("existing-cli-lead",'还没发起登录。\n<operation-checkpoint>{"stage":"not-started","nextOwner":"lead","nextStep":"Find the official private verification surface"}</operation-checkpoint>');
@@ -2102,7 +2102,7 @@ for(const state of ["probe","waiting","verified"] as const)test("operation contr
   assert.equal(task.operationGoal,"verified");
   assert.equal(outcomeReview,1,"Lead self-check cannot bypass evidence review for an external operation");
   assert.equal(task.work?.operation?.stage,state==="probe"?undefined:state==="waiting"?"started":"verified");
-  assert.equal(task.phase,state==="verified"?"delivered":"completed");
+  assert.equal(task.phase,state==="verified"?"delivered":"running");
   assert.equal(Boolean(task.followUp),state!=="verified","unfinished operation keeps a tracked next step");
   assert.equal(task.review?.finalApproved,state==="verified");
   assert.equal(f.sent.some(s=>s.text==="Verified connection"),state==="verified");

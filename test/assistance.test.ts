@@ -147,7 +147,7 @@ test("a reviewed blocker without a named contact reports to the original request
     // An independent acceptance may finish before or after the short Work turn.
     if (!intent.id.endsWith(":ack")) {
       const task = ledger.tasks()[0];
-      assert.equal(task?.phase,"completed","the blocker report is sent before recording closure");
+      assert.equal(task?.phase,"running","the blocker report is sent before recording closure");
     }
     sends.push(intent);
     return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"blocked-receipt"};

@@ -4,7 +4,6 @@ import { Badge } from './BoardPrimitives';
 
 export const taskStates = {
   running: {label: '执行中', icon: RiPulseLine},
-  review: {label: '待复核', icon: RiCheckboxCircleLine},
   'follow-up': {label: '等待中', icon: RiTimeLine},
   'peer-wait': {label: '内部协作', icon: RiGroupLine},
   finished: {label: '已完成', icon: RiCheckboxCircleLine},
@@ -33,7 +32,6 @@ export function taskPresentation(task: Task): TaskPresentation {
   if (task.lifecycleStage === 'executing' || !task.lifecycleStage && task.state === 'running') return {state: 'running'};
   if (task.lifecycleStage === 'queued' || !task.lifecycleStage && task.state === 'queued') return {state: 'running', detail: '排队'};
   if (task.lifecycleStage === 'peer-wait') return {state: 'peer-wait'};
-  if (task.pendingReview) return {state: 'review'};
   if (task.state === 'recovering') return {state: 'running', badgeLabel: '恢复中'};
   if (task.state === 'completed' || task.state === 'interrupted') return {ledgerGap: true};
   return {};

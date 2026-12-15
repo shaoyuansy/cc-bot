@@ -115,7 +115,7 @@ test("a service restart closes already-confirmed delivery and persists explicit 
     await reached(() => notices.length > 0);
     assert.deepEqual(notices, ["delivery-failed"]);
     assert.equal(service.ledger.task("confirmed")?.phase, "delivered");
-    assert.equal(service.ledger.task("rejected")?.phase, "completed");
+    assert.equal(service.ledger.task("rejected")?.phase, "running");
     assert.equal(service.ledger.task("rejected")?.interruption?.reason, "delivery-failed");
     assert.equal(service.ledger.receipt("op-confirmed")?.messageId, "delivered-id");
     assert.deepEqual(service.ledger.pendingDeliveries(), []);

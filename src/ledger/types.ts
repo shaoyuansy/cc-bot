@@ -1,5 +1,5 @@
 export type SessionRole = "router" | "control" | "work" | "review";
-export type TaskPhase = "queued" | "running" | "completed" | "delivered" | "closed";
+export type TaskPhase = "queued" | "running" | "delivered" | "closed";
 export type ModelAvailability = "available" | "unavailable" | "quota";
 
 export interface SourceRef {
@@ -44,6 +44,7 @@ export interface Task {
   updatedAt: string;
   expectedAt?: string;
   checkInAt?: string;
+  candidateEventId?: string;
   work?: { eventId: string; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; memoryEvidence?: WorkMemoryEvidence; toolReceipts?: WorkToolReceipt[]; operation?: OperationCheckpoint; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; resultRequest?: WorkProgressRequest; responseRequest?: WorkProgressRequest; replySelection?: "current" | "original"; transcriptEntryId?: string; at: string };
   review?: { eventId?: string; requirementEventId?: string; requirements?: string; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; finalApproved?: boolean; requesterReply?: string; verifiedBy?: "lead"; at: string };
   reviewDisposition?: { workEventId: string; reviewId: string; requirements: string; decision: ReviewDecision };

@@ -82,19 +82,17 @@ function projectTask(task: Task, executionMilliseconds: number | null, ledger: T
   const reportStatus = reportOutcome === "failed" ? "（原路汇报发送失败，见回执）"
     : reportOutcome === "unknown" ? "（原路汇报未确认送达，见回执）" : "";
   const status = task.phase === "closed" ? "closed" : task.phase === "delivered" ? "delivered"
-    : task.interruption ? "interrupted" : task.phase === "completed" ? "completed" : task.phase;
+    : task.interruption ? "interrupted" : task.phase;
   const lifecycleStage = task.interruption ? "attention" : task.phase === "queued" ? "queued"
-    : task.phase === "running" && !waiting ? "executing"
-    : task.phase === "completed" && !!task.review && !waiting ? owned ? "executing" : "recovering" : undefined;
+    : task.phase === "running" && !waiting ? task.candidateEventId && !owned ? "recovering" : "executing" : undefined;
   return {
     taskId: task.id, title: task.title, state: status, lifecycleStage, createdAt: task.createdAt, updatedAt: task.updatedAt,
-    pendingReview: task.phase === "completed" && !task.review && !task.interruption,
     pendingFollowUp: !!waiting,
     followUpPlan: waiting && { action: waiting.nextStep, owner: waiting.assignee, expectedAt: waiting.checkAt,
       ...(waiting.kind === "prerequisite" && { waitKind: "prerequisite", waitingFor: waiting.taskId }) },
     closeReason: closeReason && closeReason + reportStatus, closedAt: task.closure?.at,
     result: task.work && { summary: task.work.result, transcriptEntryId: task.work.transcriptEntryId },
-    session: task.sessions.work && { sessionId: task.sessions.work, role: "execution", status: task.phase === "running" ? "running" : "idle" },
+    session: task.sessions.work && { sessionId: task.sessions.work, role: "execution", status: task.phase === "running" && !waiting && !task.interruption ? "running" : "idle" },
     durations: {
       observedAt: new Date().toISOString(),
       total: { milliseconds: end ? Date.parse(end) - Date.parse(task.createdAt) : 0, activeSince: end ? null : task.createdAt },
