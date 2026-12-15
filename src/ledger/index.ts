@@ -369,12 +369,25 @@ export class TaskLedger {
     });
   }
 
+  #interruptionDueId(task: Task): string | undefined {
+    if (!task.interruption) return;
+    const base = "interruption:" + task.interruption.eventId;
+    // Old versions parked these status replies after reviewing them as final
+    // delivery. Give the same saved outcome one attempt under the corrected
+    // reply contract, without waking the original operation again.
+    if (task.interruption.reason === "reply-review-rejected" && !task.followUp &&
+        task.work?.verificationReceiptId && task.work.operation?.stage !== "verified" &&
+        this.#db.prepare("SELECT 1 FROM due_suspensions WHERE id=? AND reason='no-progress'").get(base))
+      return base + ":round-status";
+    return base;
+  }
+
   currentDueTask(notice: TaskDue): Task | undefined {
     if (this.#db.prepare("SELECT 1 FROM due_acknowledgements WHERE id=? UNION ALL SELECT 1 FROM due_suspensions WHERE id=?").get(notice.id, notice.id)) return;
     const task = this.task(notice.taskId);
     if (!task || isTerminal(task)) return;
     if (notice.kind === "interruption") {
-      return task.interruption && notice.id === "interruption:" + task.interruption.eventId ? task : undefined;
+      return notice.id === this.#interruptionDueId(task) ? task : undefined;
     }
     if (!task.followUp) return;
     const id = "follow-up:" + task.followUp.eventId;
@@ -681,7 +694,7 @@ export class TaskLedger {
       if (task.interruption) {
         const { eventId, at: dueAt, reason } = task.interruption;
         const restoringDelivery = task.work && eventId === unavailableDeliveryChannelEventId(task.work.eventId) && hasActiveWork?.(task.id);
-        if (!restoringDelivery) add({ id: "interruption:" + eventId, kind: "interruption", taskId: task.id, dueAt, reason });
+        if (!restoringDelivery) add({ id: this.#interruptionDueId(task)!, kind: "interruption", taskId: task.id, dueAt, reason });
       }
       if (task.followUp) {
         const { eventId, plan } = task.followUp;

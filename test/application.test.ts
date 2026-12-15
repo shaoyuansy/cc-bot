@@ -212,6 +212,11 @@ for (const confirmationResult of ["verified", "not-verified", "verification-reje
     assert.equal(f.ledger.task(task.id)?.interruption?.reason,"reply-review-rejected");
     assert.equal(f.ledger.task(task.id)?.followUp,undefined);
     assert.equal(roundStatusReviews,1);
+    const oldNotice=f.ledger.nextDue(new Date(Date.now()+60_000).toISOString());
+    assert.ok(oldNotice);
+    f.ledger.suspendDue(oldNotice,"no-progress");
+    const recovery=f.ledger.nextDue(new Date(Date.now()+60_000).toISOString());
+    assert.equal(recovery?.id,oldNotice.id+":round-status","a legacy suspension is eligible once under the corrected contract");
     await f.app.patrol(new Date(Date.now()+60_000).toISOString());await f.app.waitForWork();
     assert.equal(verifyCalls,1,"recover only the reply: do not re-run verification or sign in");
     assert.equal(roundStatusReviews,2);
