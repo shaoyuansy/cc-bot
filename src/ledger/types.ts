@@ -36,7 +36,7 @@ export interface Task {
   work?: { eventId: string; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; at: string };
   review?: { sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; finalApproved?: boolean; requesterReply?: string; verifiedBy?: "lead"; at: string };
   delivery?: { eventId: string; receiptId: string; at: string };
-  closure?: { eventId: string; reason: string; cancelled: boolean; at: string };
+  closure?: { eventId: string; reason: string; cancelled: boolean; at: string; reportReceiptId?: string };
   followUp?: { eventId: string; plan: FollowUp };
   interruption?: {
     eventId: string;
@@ -61,7 +61,7 @@ export type TaskEvent = (
   | { kind: "interrupted"; sessionId?: string; reason: InterruptionReason; detail?: string }
   | { kind: "resume" }
   | { kind: "delivered"; receiptId: string }
-  | { kind: "close"; reason: string }
+  | { kind: "close"; reason: string; reportReceiptId?: string }
   | { kind: "cancel"; reason: string }
   | { kind: "follow-up"; plan: FollowUp | null }
 ) & { id?: string; at?: string };

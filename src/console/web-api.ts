@@ -66,9 +66,17 @@ export function createWebChannel(store: ChannelStore, dataDir: string): ChannelA
 const taskFilter = (task: Task) => task.phase === "closed" || task.phase === "delivered" ? "finished"
   : task.followUp || task.interruption ? "follow-up" : "progressing";
 
-function projectTask(task: Task, executionMilliseconds: number | null = null) {
+function projectTask(task: Task, executionMilliseconds: number | null, ledger: TaskLedger) {
   const waiting = task.followUp?.plan;
   const end = task.delivery?.at ?? task.closure?.at;
+  const blockedClose = task.closure?.eventId;
+  const reportId = task.closure?.reportReceiptId ?? (blockedClose?.endsWith(":blocked-close")
+    ? blockedClose.slice(0, -":blocked-close".length) + ":blocked-report" : undefined);
+  const receipt = reportId ? ledger.receipt(reportId) : undefined;
+  const reportOutcome = receipt?.taskId === task.id ? receipt.outcome : undefined;
+  const closeReason = reportOutcome ? task.closure?.reason.replace(/（原路汇报未确认送达，见回执）$/u, "") : task.closure?.reason;
+  const reportStatus = reportOutcome === "failed" ? "（原路汇报发送失败，见回执）"
+    : reportOutcome === "unknown" ? "（原路汇报未确认送达，见回执）" : "";
   const status = task.phase === "closed" ? "closed" : task.phase === "delivered" ? "delivered"
     : task.interruption ? "interrupted" : task.phase === "completed" ? "completed" : task.phase;
   const lifecycleStage = task.interruption ? "attention" : task.phase === "queued" ? "queued"
@@ -79,7 +87,7 @@ function projectTask(task: Task, executionMilliseconds: number | null = null) {
     pendingFollowUp: !!waiting,
     followUpPlan: waiting && { action: waiting.nextStep, owner: waiting.assignee, expectedAt: waiting.checkAt,
       ...(waiting.kind === "prerequisite" && { waitKind: "prerequisite", waitingFor: waiting.taskId }) },
-    closeReason: task.closure?.reason, closedAt: task.closure?.at,
+    closeReason: closeReason && closeReason + reportStatus, closedAt: task.closure?.at,
     result: task.work && { summary: task.work.result },
     session: task.sessions.work && { sessionId: task.sessions.work, role: "execution", status: task.phase === "running" ? "running" : "idle" },
     durations: {
@@ -226,8 +234,8 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     if (get && path === "/overview") {
       const tasks = ledger.tasks();
       const recent = tasks.toSorted((a, b) => Number(isExecuting(b)) - Number(isExecuting(a)) || latestFirst(a, b));
-      return ok({ tasks: page(recent.map(task => projectTask(task)), 0, 10), running: page(tasks.filter(isExecuting).map(task => projectTask(task)), 0, 30),
-        interrupted: page(tasks.filter(x => x.interruption).map(task => projectTask(task)), 0, 30), channels: await listChannels(),
+      return ok({ tasks: page(recent.map(task => projectTask(task, null, ledger)), 0, 10), running: page(tasks.filter(isExecuting).map(task => projectTask(task, null, ledger)), 0, 30),
+        interrupted: page(tasks.filter(x => x.interruption).map(task => projectTask(task, null, ledger)), 0, 30), channels: await listChannels(),
         conversations: await listRooms(), timestamp: new Date().toISOString() });
     }
     if (get && path === "/tasks") {
@@ -235,13 +243,13 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const state = requested === "closed" || requested === "delivered" ? "finished" : requested;
       const rows = ledger.tasks().filter(t => !state || (state === "not-running" ? t.phase === "queued" : taskFilter(t) === state));
       rows.sort(latestFirst);
-      return ok(page(rows.map(task => projectTask(task)), offset, limit));
+      return ok(page(rows.map(task => projectTask(task, null, ledger)), offset, limit));
     }
     const taskRow = /^\/tasks\/([^/]+)(?:\/(session|context-window|learning|dialogue|executions))?$/.exec(path);
     if (get && taskRow) {
       const task = taskAt(taskRow[1]!);
       switch (taskRow[2]) {
-        case undefined: return ok(projectTask(task, history.leadExecutionMilliseconds(task.id)));
+        case undefined: return ok(projectTask(task, history.leadExecutionMilliseconds(task.id), ledger));
         case "context-window": return ok(contexts("work", task));
         case "learning": return ok({ status: "unavailable", reason: "CC_SDK_LEARNING_PROVENANCE_UNAVAILABLE", reviews: null, changes: null });
         case "session": return ok(await session(task));
@@ -412,9 +420,9 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       }
       if (get && conversation[2] === "tasks") {
         const tasks = ledger.tasksInScope({channel, conversationId});
-        if (!conversation[3]) return ok(page(tasks.map(task => projectTask(task)), offset, limit));
+        if (!conversation[3]) return ok(page(tasks.map(task => projectTask(task, null, ledger)), offset, limit));
         const task = tasks.find(x => x.id === decodeURIComponent(conversation[3]!));
-        return task ? ok(projectTask(task, history.leadExecutionMilliseconds(task.id))) : webError(404, "TASK_NOT_FOUND");
+        return task ? ok(projectTask(task, history.leadExecutionMilliseconds(task.id), ledger)) : webError(404, "TASK_NOT_FOUND");
       }
       if (method === "PATCH" && conversation[2] === "name") {
         const next = await body();
@@ -442,7 +450,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     }
     if (get && path === "/chat/" + webRoom) {
       const { items, total } = channels.store.conversationMessages(webChannel, webRoom, 0, 500);
-      const taskSummaries = ledger.tasksInScope({ channel: webChannel, conversationId: webRoom }).map(task => projectTask(task));
+      const taskSummaries = ledger.tasksInScope({ channel: webChannel, conversationId: webRoom }).map(task => projectTask(task, null, ledger));
       return ok({ conversationId: webRoom, messages: items.map(writtenBody).reverse(),
         status: items.some(x => !x.message.own && !x.disposition && !x.handedOffAt) ? "pending" : "ready",
         truncated: total > items.length, taskIds: taskSummaries.map(x => x.taskId), taskSummaries, taskHistoryStatus: "ready" });

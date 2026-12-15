@@ -790,7 +790,8 @@ export class TaskLedger {
       case "close":
       case "cancel":
         task.phase = "closed";
-        task.closure = { eventId: event.id, reason: event.reason, cancelled: event.kind === "cancel", at };
+        task.closure = { eventId: event.id, reason: event.reason, cancelled: event.kind === "cancel", at,
+          ...(event.kind === "close" && event.reportReceiptId && { reportReceiptId: event.reportReceiptId }) };
         task.followUp = undefined;
         task.interruption = undefined;
         return;
