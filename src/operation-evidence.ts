@@ -71,7 +71,7 @@ function authorizationHandoff(raw: unknown): AuthorizationHandoff | undefined {
   } catch { return; }
 }
 
-const handoffFingerprint = (challenge: AuthorizationHandoff) =>
+export const handoffFingerprint = (challenge: AuthorizationHandoff) =>
   createHash("sha256").update(JSON.stringify(challenge)).digest("hex");
 
 export function operationSummary(checkpoint: OperationCheckpoint | undefined) {
