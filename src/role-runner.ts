@@ -22,6 +22,7 @@ export interface RoleResult {
   toolReceipts?: WorkToolReceipt[];
   permissionDenials?: WorkPermissionDenial[];
   supplementInterruption?: "unknown-effect" | "refused";
+  dispatchIntentSubmitted?: boolean;
 }
 
 export class RoleRunError extends Error {

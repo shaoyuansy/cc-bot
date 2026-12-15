@@ -1,6 +1,6 @@
 import { withReplyReview } from "./fixtures/reply-review.ts";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -901,6 +901,44 @@ test("Lead uses linked request history to report the concrete blocker once via t
   assert.deepEqual(f.sent.map(m=>[m.replyTo,m.text]),[[source.messageId,draft]]);
   assert.equal(f.ledger.task(taskId)?.phase,"closed");
   assert.equal(f.ledger.task(taskId)?.delivery,undefined);
+});
+
+test("a completed independent review saves one reusable lesson for a later task, without a learning turn", async t => {
+  const first="Verify the source comparison", second="Check another source comparison";
+  const lesson={entry:"comparison-source-key.md",text:"> Match both records by a stable ID before comparing fields.\n\nSummary: Match immutable IDs.\n\n**Why:** Names can repeat.\n\n**How to apply:** Join by stable ID."};
+  const staged:unknown[]=[];
+  const directory=await mkdtemp(join(tmpdir(),"cc-learned-memory-"));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const knowledge=await (await import("../src/knowledge/index.ts")).openKnowledge(directory);
+  let reviews=0, used=false;
+  const f=await fixture(t,async (options,turn)=>{
+    if(options.role==="router")return result("router","",{action:"work",title:turn.message,instruction:turn.message});
+    if(options.role==="review"){
+      reviews++;
+      assert.match(options.guidance??"",/one optional reusable lesson/);
+      return result("review","",{accepted:true,finalApproved:true,reason:"Confirmed comparison",...(reviews===1&&{memoryChanges:[lesson]})});
+    }
+    if(turn.message===second){
+      assert.deepEqual(staged,[lesson]);
+      const index=await readFile(knowledge.memoryIndexPath,"utf8");
+      const body=await readFile(join(knowledge.memoryEntriesDir,lesson.entry),"utf8");
+      assert.match(index,/comparison-source-key/);
+      assert.ok(body.includes("Join by stable ID."));
+      used=true;
+    }
+    return result("lead-"+turn.message,"Comparison verified.");
+  },undefined,undefined,undefined,undefined,undefined,false,{stageRouterMemory:async changes=>{
+    await knowledge.stageRouterMemory(changes);
+    staged.push(...changes);
+  }});
+  f.channels.receive(message("learn-original",first));
+  await f.app.poll();await f.app.waitForWork();
+  assert.deepEqual(staged,[lesson]);
+  f.channels.receive(message("learn-following",second));
+  await f.app.poll();await f.app.waitForWork();
+  assert.equal(used,true);
+  assert.equal(reviews,2);
+  assert.deepEqual(staged,[lesson]);
 });
 
 for (const verdict of ["empty", "reply-rejected"] as const)
