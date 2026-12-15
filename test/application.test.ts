@@ -132,7 +132,7 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
     if(turn.message===confirmation) {
       ++verifyCalls;
       assert.equal(options.resume,"lead");
-      assert.match(turn.assignmentHint ?? "",/existing authenticated client/);
+      assert.match(turn.assignmentHint ?? "",/Verify the existing operation/);
       observe?.({type:"assistant",message:{content:[{type:"tool_use",id:"verified-client",name:"Bash"}]}} as SDKMessage);
       observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:"verified-client",content:"The account's authenticated read succeeded."}]}} as SDKMessage);
       return result("lead","Login verified.\n<operation-checkpoint>"+JSON.stringify({
@@ -180,6 +180,31 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
   assert.equal(originatingAuthorization(f.ledger.task(task.id)!,f.ledger),undefined);
 });
 }
+
+test("a short input on an explicitly selected operation reaches its original Lead, not Router", async t=>{
+  let routerCalls=0;
+  let workCalls=0;
+  const f=await fixture(t,async(options,turn)=>{
+    if(options.role==="router"){routerCalls++;return result("router","",{action:"reply",text:"I did not start it."});}
+    if(options.role==="review")return result("review","",{accepted:false,reason:"This draft contains no new evidence.",finalApproved:false});
+    assert.equal(turn.message,"登录 Example");
+    assert.equal(options.resume,"original-lead");
+    workCalls++;
+    return result("original-lead",'Missing the official confirmation route.\n<operation-checkpoint>{"stage":"not-started","nextOwner":"lead","nextStep":"Identify an approved confirmation route."}</operation-checkpoint>');
+  });
+  const origin=message("operation-original","Use my own account.");
+  f.ledger.createTask({id:"selected-operation",title:"Verify Example CLI",source:{channel:origin.channel,conversationId:origin.conversationId,messageId:origin.messageId}});
+  f.ledger.record("selected-operation",{kind:"operation-goal",goal:"verified"});
+  f.ledger.record("selected-operation",{kind:"link-session",role:"work",sessionId:"original-lead"});
+  f.channels.receive({...message("short-operation","登录 Example"),channel:"web",conversationId:"primary",senderId:"console-operator",
+    operatorTaskInput:{taskId:"selected-operation",sessionId:"original-lead"}});
+  await f.app.poll();await f.app.waitForWork();
+  assert.equal(routerCalls,0);
+  assert.equal(workCalls,2);
+  assert.equal(f.ledger.tasks().length,1);
+  assert.equal(f.ledger.task("selected-operation")?.phase,"closed");
+  assert.equal(f.ledger.task("selected-operation")?.closure?.reason,"Identify an approved confirmation route.");
+});
 
 test("channel → Router → Work → review → original Work → confirmed delivery", async t => {
   const workResume: (string | undefined)[] = [];
