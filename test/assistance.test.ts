@@ -369,6 +369,8 @@ for (const needsHelp of [true, false]) test("existing task gives the original Le
       assert.equal(role,"work");
       assert.equal(resume,"original-lead");
       assert.equal(turn.task,task.id);
+      assert.match(turn.objective, /answer the current question, not the whole thread/i);
+      assert.match(turn.objective, /one actionable ask/i);
       assert.match(turn.currentFacts!.join(" "), /Missing prior entitlement snapshot/);
       assert.equal(sends.length,0);
       leadCalls++;
