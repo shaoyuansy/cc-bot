@@ -135,10 +135,17 @@ test("DingTalk exact contact discovery cannot acquire a new outbound private rou
 
 test("Lead asks the named person for specific missing evidence, not a general investigation method", async t=>{
   const ask = "The build log confirms the calculated total is missing. For the same record, please check the calculation output and the frozen publish payload and tell me whether each contains the total. That distinguishes a missing calculation from a value lost during publishing.";
-  const f = await fixture(t,async ({role,readOnlyProgress},turn)=>{
-    if(role==="router") return result({action:"work",title:"Trace a missing value",instruction:"Find where the result went missing",estimateMinutes:3});
+  let executions=0;
+  const f = await fixture(t,async ({role,readOnlyProgress,resume},turn)=>{
+    if(role==="router") return turn.message==="The output has the total; the publish payload does not."
+      ? result({action:"work",title:"Would otherwise create a duplicate",text:"Starting again",estimateMinutes:3})
+      : result({action:"work",title:"Trace a missing value",instruction:"Find where the result went missing",estimateMinutes:3});
     if(role==="review") return result({accepted:true,finalApproved:false,reason:"The log confirms the validation error; the upstream inputs are missing."});
-    if(!readOnlyProgress) return result(undefined,"The direct error is confirmed; the calculation output and frozen publish payload have not been compared.");
+    if(!readOnlyProgress){
+      if(++executions===1) return result(undefined,"The direct error is confirmed; the calculation output and frozen publish payload have not been compared.");
+      assert.equal(resume,"session");
+      return result(undefined,"The total existed in the calculation output but was absent from the publish payload.\n<lead-verified>Compared the two values from the named recipient’s fixture reply.</lead-verified>");
+    }
     assert.match(turn.objective,/smallest specific record, field, value or yes\/no confirmation/);
     assert.match(turn.objective,/what its answer will distinguish/);
     assert.match(turn.objective,/not an ask for a general method/);
@@ -155,5 +162,18 @@ test("Lead asks the named person for specific missing evidence, not a general in
   assert.deepEqual(asks[0]?.mentions,["owner"]);
   assert.ok(asks[0]?.text.startsWith(ask));
   assert.ok(!asks[0]?.text.includes("Compare the two observed values"));
-  assert.equal(f.ledger.tasks()[0]?.followUp?.plan.kind,"person");
+  const original=f.ledger.tasks()[0]!;
+  assert.equal(original.followUp?.plan.kind,"person");
+
+  f.channels.receive(incoming("actual-evidence","The output has the total; the publish payload does not.",{
+    conversationId:"owner-dm",senderId:"owner",replyTo:"out-2"
+  }));
+  await f.app.poll(); await f.app.waitForWork();
+  assert.equal(executions,2);
+  assert.equal(f.ledger.tasks().length,1);
+  assert.equal(f.ledger.task(original.id)?.phase,"delivered");
+  assert.ok(f.ledger.task(original.id)?.requirementSources?.some(item=>item.messageId==="actual-evidence"));
+  assert.equal(f.sends.length,3);
+  assert.equal(f.sends[2]?.conversationId,room.conversationId);
+  assert.equal(f.sends[2]?.text,"The total existed in the calculation output but was absent from the publish payload.");
 });
