@@ -17,6 +17,9 @@ export type FollowUp = FollowUpDetails & (
 export type InterruptionReason = "disconnected" | "model-unavailable" | "model-quota" | "refused" | "unknown-effect" | "assistance-failed" | "assistance-unconfirmed" | "delivery-failed" | "review-decision-missing" | "unreviewed-result" | "review-requirements-changed" | "reply-review-rejected";
 
 export type WorkProgressRequest = { source: SourceRef; sequence: number };
+export type OperationStage = "not-started" | "started" | "verified";
+export type OperationCheckpoint = { stage: OperationStage; nextOwner: "lead" | "requester" | "provider" | "none"; nextStep: string; receiptId?: string };
+export type OperationGoal = Exclude<OperationStage, "not-started">;
 export type WorkArtifact = { name: string; kind: "image" | "file" };
 export type ResultDelivery = { kind: "artifact" | "text"; source: SourceRef; revision: string };
 
@@ -31,12 +34,13 @@ export interface Task {
   requirementSources?: SourceRef[];
   requirementEventId?: string;
   resultDelivery?: ResultDelivery;
+  operationGoal?: OperationGoal;
   sessions: Partial<Record<SessionRole, string>>;
   createdAt: string;
   updatedAt: string;
   expectedAt?: string;
   checkInAt?: string;
-  work?: { eventId: string; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; resultRequest?: WorkProgressRequest; transcriptEntryId?: string; at: string };
+  work?: { eventId: string; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; memoryEvidence?: WorkMemoryEvidence; toolReceipts?: WorkToolReceipt[]; operation?: OperationCheckpoint; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; resultRequest?: WorkProgressRequest; transcriptEntryId?: string; at: string };
   review?: { eventId?: string; requirementEventId?: string; requirements?: string; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; finalApproved?: boolean; requesterReply?: string; verifiedBy?: "lead"; at: string };
   reviewDisposition?: { workEventId: string; reviewId: string; requirements: string; decision: ReviewDecision };
   delivery?: { eventId: string; receiptId: string; at: string };
@@ -51,15 +55,17 @@ export interface Task {
   };
 }
 
+export type WorkToolReceipt = {id:string; tool:string; outcome:"no-result" | "tool-error" | "tool-returned"};
 export type WorkMemoryEvidence = { principles: string[]; reads: string[] };
 export type WorkPermissionDenial = { tool: string; count: number };
 
 export type TaskEvent = (
   | { kind: "add-source"; source: SourceRef; requirement?: true; resultDelivery?: ResultDelivery; updatedTitle?: string }
+  | { kind: "operation-goal"; goal: OperationGoal }
   | { kind: "link-session"; role: SessionRole; sessionId: string }
   | { kind: "start" }
   | { kind: "estimate"; expectedAt: string; progressOnly?: true }
-  | { kind: "work-complete"; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; resultRequest?: WorkProgressRequest; transcriptEntryId?: string }
+  | { kind: "work-complete"; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; memoryEvidence?: WorkMemoryEvidence; toolReceipts?: WorkToolReceipt[]; operation?: OperationCheckpoint; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; resultRequest?: WorkProgressRequest; transcriptEntryId?: string }
   | { kind: "review"; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; workEventId?: string; requirements?: string; finalApproved?: boolean; requesterReply?: string }
   | { kind: "lead-verified"; sessionId: string; workEventId: string; requirements?: string }
   | ({ kind: "review-disposition" } & NonNullable<Task["reviewDisposition"]>)

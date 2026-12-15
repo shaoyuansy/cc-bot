@@ -1,3 +1,4 @@
+import { meetsOperationGoal, operationCheckpoint } from "../operation-evidence.ts";
 import { deliveryFulfillsRequest } from "./types.ts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -741,21 +742,27 @@ export class TaskLedger {
           delete task.checkInAt;
         }
         return;
+      case "operation-goal":
+        task.operationGoal = event.goal;
+        return;
       case "start":
         if (isTerminal(task)) throw new Error("Resume the closed task before starting");
         task.phase = "running";
         task.interruption = undefined;
         task.followUp = undefined;
         return;
-      case "work-complete":
+      case "work-complete": {
         if (isTerminal(task)) throw new Error("Resume the closed task before recording work");
         this.#sameSession(task, "work", event.sessionId);
         task.phase = "completed";
         task.reviewDisposition = undefined;
+        const operation = operationCheckpoint(event.operation, event.toolReceipts ?? []);
         task.work = { eventId: event.id, sessionId: event.sessionId, result: event.result, instruction: event.instruction,
           ...(event.artifact && { artifact: event.artifact }), ...(event.leadVerification && { leadVerification: event.leadVerification }),
           ...(event.reviewEvidence && { reviewEvidence: event.reviewEvidence }),
           ...(event.memoryEvidence && { memoryEvidence: event.memoryEvidence }),
+          ...(event.toolReceipts && { toolReceipts: event.toolReceipts }),
+          ...(operation && { operation }),
           ...(event.permissionDenials?.length && { permissionDenials: event.permissionDenials }),
           ...(event.progressRequest && { progressRequest: event.progressRequest }),
           ...(event.resultRequest && { resultRequest: event.resultRequest }),
@@ -763,8 +770,9 @@ export class TaskLedger {
         task.review = undefined;
         task.interruption = undefined;
         return;
+      }
       case "lead-verified":
-        if (task.phase !== "completed" || !task.work?.leadVerification || task.work.eventId !== event.workEventId)
+        if (task.phase !== "completed" || task.operationGoal || !task.work?.leadVerification || task.work.eventId !== event.workEventId)
           throw new Error("Lead verification has no matching work result");
         this.#sameSession(task, "work", event.sessionId);
         task.reviewDisposition = undefined;
@@ -772,19 +780,21 @@ export class TaskLedger {
           verifiedBy: "lead", reason: task.work.leadVerification, artifact: task.work.artifact, at };
         if (task.interruption?.reason === "unreviewed-result") task.interruption = undefined;
         return;
-      case "review":
+      case "review": {
         if (task.phase !== "completed" || !task.work ||
           (event.workEventId && event.workEventId !== task.work.eventId)) {
           throw new Error("Review has no matching work result");
         }
         this.#sameSession(task, "review", event.sessionId);
         task.reviewDisposition = undefined;
+        const finalApproved = meetsOperationGoal(task.operationGoal, task.work.operation) ? event.finalApproved : false;
         task.review = { eventId: event.id, requirements: event.requirements, requirementEventId: task.requirementEventId, sessionId: event.sessionId, accepted: event.accepted, reason: event.reason,
           ...(event.accepted && event.artifact && { artifact: event.artifact }),
-          ...(event.accepted && event.finalApproved !== undefined && { finalApproved: event.finalApproved }),
-          ...(event.accepted && event.finalApproved && event.requesterReply && { requesterReply: event.requesterReply }), at };
+          ...(event.accepted && finalApproved !== undefined && { finalApproved }),
+          ...(event.accepted && finalApproved && event.requesterReply && { requesterReply: event.requesterReply }), at };
         if (task.interruption?.reason === "unreviewed-result") task.interruption = undefined;
         return;
+      }
       case "review-disposition": {
         const { workEventId, reviewId, requirements, decision } = event;
         if (task.phase !== "completed" || task.work?.eventId !== workEventId || !task.review?.accepted ||
@@ -812,6 +822,7 @@ export class TaskLedger {
         task.reviewDisposition = undefined;
         return;
       case "delivered": {
+        if (!meetsOperationGoal(task.operationGoal, task.work?.operation)) throw new Error("Operation outcome is not verified for delivery");
         const receipt = this.#sentReceipt(task, event.receiptId, "reply");
         if (!task.work || task.phase !== "completed") {
           throw new Error("There is no work result ready for delivery");
