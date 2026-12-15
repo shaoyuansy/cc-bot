@@ -1,3 +1,4 @@
+import { withReplyReview } from "./fixtures/reply-review.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -104,10 +105,10 @@ test("a service restart closes already-confirmed delivery and persists explicit 
   };
   const service = await startService({
     dataDir, workspace: dataDir, adapters: [adapter],
-    async run(options, turn) {
+    run: withReplyReview(async (options, turn ) => {
       if (options.role === "router" && turn.objective.includes("due item")) notices.push(JSON.parse(turn.message).reason);
       return { sessionId: "router", text: "", output: { action: "ignore" }, durationMs: 1 };
-    }
+    })
   });
   try {
     await reached(() => service.ledger.receipt("op-rejected")?.outcome === "failed");

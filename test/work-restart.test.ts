@@ -1,3 +1,4 @@
+import { withReplyReview } from "./fixtures/reply-review.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -94,7 +95,7 @@ for (const stage of ["running", "returned", "reviewed", "delivery-not-started", 
         sentTexts.push(intent.text);
         return { id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"unexpected-send" };
       }
-    }], run:async (options, turn) => {
+    }], run:withReplyReview(async (options, turn) => {
       const result = (sessionId: string, text = "", output?: unknown) => ({sessionId,text,output,durationMs:0});
       if (options.role === "work" && options.readOnlyProgress) {
         assert.equal(stage, "running");
@@ -126,7 +127,7 @@ for (const stage of ["running", "returned", "reviewed", "delivery-not-started", 
         return result("router", "", {action:"work",taskId:original.id,instruction:"Inspect prior effects before next step"});
       }
       return result("router", "", {action:"ignore"});
-    }});
+    })});
     try {
       if (stage === "running") {
         assert.equal(service.ledger.task(original.id)?.interruption?.reason, "unknown-effect");

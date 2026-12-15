@@ -54,7 +54,7 @@ test("service patrol serves independent Leads during a blocked inbox turn and cl
       sends.push(intent.text);
       return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"reply-" + sends.length};
     }}],
-    run:async ({role,resume,readOnlyProgress,abortController},turn) => {
+    run:withReplyReview(async ({role,resume,readOnlyProgress,abortController},turn) => {
       if (role === "router") {
         if (turn.message.startsWith("{")) {
           routerPatrols++;
@@ -78,7 +78,7 @@ test("service patrol serves independent Leads during a blocked inbox turn and cl
       }
       assert.equal(resume,"lead-healthy-lead");
       return decision(resume,{action:"close",instruction:"Confirmed healthy task is complete"});
-    }
+    })
   });
   try {
     await until(() => routerBusy && leadRuns === 1 && service.ledger.task("healthy-lead")?.phase === "closed",
