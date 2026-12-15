@@ -74,7 +74,7 @@ interface Pending {
   error?: string;
   permissionDenials?: Map<string, string>;
   resultEntry?: { id: string; text: string };
-  background: Map<string, { runId?: string; parallel: boolean; wakesRole: boolean }>;
+  background: Map<string, { runId?: string; parallel: boolean; wakesRole: boolean; shell: boolean }>;
   nativeWakePending?: Set<string>;
   supplement?: ActiveSupplement;
   peer?: { remaining: Set<string>; received: boolean; publisher: AbortController; stopOnReceipt?: symbol; sending?: Promise<void>; timer?: ReturnType<typeof setTimeout> };
@@ -192,9 +192,16 @@ export function openRoleRunner(options: RoleRunOptions) {
         }
         if (event.type === "system" && event.subtype === "task_started") {
           const parallel = event.task_type === "local_agent" || event.task_type === "local_workflow";
-          turn.background.set(event.task_id, {
-            runId: event.run_id, parallel, wakesRole: parallel && event.is_backgrounded !== false
+          const shell = event.task_type === "local_bash";
+          // A detached shell's lifetime does not define the model turn. Its tool receipt
+          // and any later completion are distinct from the outcome reported in the result.
+          if (!(shell && event.is_backgrounded === true)) turn.background.set(event.task_id, {
+            runId: event.run_id, parallel, wakesRole: parallel && event.is_backgrounded !== false, shell
           });
+        }
+        if (event.type === "system" && event.subtype === "task_updated" && event.patch.is_backgrounded === true) {
+          const task = turn.background.get(event.task_id);
+          if (task?.shell && (!task.runId || !event.run_id || task.runId === event.run_id)) turn.background.delete(event.task_id);
         }
         if (event.type === "system" && event.subtype === "task_notification") {
           const task = turn.background.get(event.task_id);

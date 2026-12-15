@@ -33,6 +33,36 @@ test("official SDK executes the Work Bash call with no interactive approvals", {
   assert.match(JSON.stringify(f.requests[1].messages), /cc-bot-work-bash-ok/);
 });
 
+test("a completed SDK turn persists its result without joining a background Bash command", { timeout: 25000 }, async (t) => {
+  const f = await fixture(t, (_, n) => n === 1
+    ? { type: "tool_use", id: "toolu_background_bash", name: "Bash", input: {
+        command: 'cd ../.. && node -e "setTimeout(() => {}, 12000)"',
+        run_in_background: true,
+        description: "Run a harmless background fixture"
+      } }
+    : { type: "text", text: "Background operation started; confirmation is pending." });
+  const { runRole } = await import("../src/role-runner.ts");
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  let shellId: string | undefined;
+  let shellFinished = false;
+  let persisted: string | undefined;
+  const result = await runRole({ ...f, role: "work", abortController: controller }, {
+    objective: "Start the operation and report its handoff", message: "Do not wait for the command to finish"
+  }, event => {
+    if (event.type !== "system") return;
+    if (event.subtype === "task_started" && event.task_type === "local_bash" && event.is_backgrounded)
+      shellId = event.task_id;
+    if (event.subtype === "task_notification" && event.task_id === shellId) shellFinished = true;
+  }, undefined, result => {
+    assert.ok(shellId, "the real SDK did start a background shell");
+    assert.equal(shellFinished, false, "report the model turn before shell completion");
+    persisted = result.text;
+  });
+  assert.equal(result.text, "Background operation started; confirmation is pending.");
+  assert.equal(persisted, result.text);
+});
+
 describe("Native SDK scenarios", { concurrency: 2 }, () => {
 describe("Native protocol, resident session and Control resumption", () => {
 test("natural chat guidance reaches Router but not Work", { timeout: 60000 }, async (t) => {
