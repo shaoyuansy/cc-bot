@@ -2294,7 +2294,7 @@ export class CCApplication {
     const reviewId = verdict.eventId ?? work.eventId + ":legacy-review:" + verdict.at;
     const handoff = { taskId: task.id, sessionId: verdict.sessionId };
     if (!verdict.accepted) {
-      this.#startWork(judged, "Address this review in the original task Lead. Apply the latest requirements; fix only the missing condition that still applies and verify it. Keep previously verified work. For missing query evidence, recover the prior tool response or reviewed artifact and hand it over privately. If unavailable, report the supported findings and the gap; do not run the same query without a new reason or ask the requester for access already used. Review finding: " + verdict.reason, handoff, undefined, traceId,
+      this.#startWork(judged, "Address this review in the original task Lead. Apply the latest requirements. Fix only the missing condition that still applies and verify it. Keep previously verified work. For missing query evidence, recover the prior tool response or reviewed artifact and hand it over privately. If unavailable, report the supported findings and the gap; do not run the same query without a new reason or ask the requester for access already used. Review finding: " + verdict.reason, handoff, undefined, traceId,
         undefined, undefined, [], undefined, work.progressRequest);
       return;
     }

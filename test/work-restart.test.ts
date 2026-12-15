@@ -80,14 +80,18 @@ for (const stage of ["running", "returned", "reviewed", "delivery-not-started", 
     assert.equal(original.sessions.work, "sdk-original-work");
     assert.equal(original.phase, stage === "running" ? "running" : "completed");
     assert.equal(original.review?.accepted, ["reviewed", "delivery-not-started", "delivery-started"].includes(stage) ? true : undefined);
+    if (stage === "delivery-not-started" || stage === "delivery-started")
+      assert.equal(original.reviewDisposition?.decision.text, "Saved result");
     before.close();
 
     const calls: string[] = [];
     let resume: string | undefined;
     let sends = 0;
+    const sentTexts:string[] = [];
     const service = await startService({ dataDir, workspace:join(dataDir,"workspace"), adapters:[{
       id:"fixture", async send(intent) {
         sends++;
+        sentTexts.push(intent.text);
         return { id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"unexpected-send" };
       }
     }], run:async (options, turn) => {
@@ -142,11 +146,12 @@ for (const stage of ["running", "returned", "reviewed", "delivery-not-started", 
         const phase = stage === "delivery-not-started" ? "delivered" : "closed";
         await waitUntil(() => service.ledger.task(original.id)?.phase === phase, "The task stalled after host restart");
         assert.deepEqual(calls, stage === "running" ? ["lead-patrol","work","review","deliver"]
-          : stage === "returned" ? ["review","deliver"] : ["deliver"]);
+          : stage === "returned" ? ["review","deliver"] : stage === "delivery-not-started" ? [] : ["deliver"]);
         assert.equal(service.ledger.task(original.id)?.sessions.work, "sdk-original-work");
         assert.equal(resume, stage === "running" ? "sdk-original-work" : undefined);
       }
       assert.equal(sends, stage === "delivery-not-started" ? 1 : 0);
+      if (stage === "delivery-not-started") assert.deepEqual(sentTexts, ["Saved result"]);
     } finally {
       await service.close();
     }

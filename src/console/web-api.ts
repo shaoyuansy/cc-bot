@@ -121,6 +121,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       conversationName?: (channel: string, conversationId: string) => string | undefined;
       conversationConnected?: (channel: string, conversationId: string) => boolean | undefined }; adapters: readonly ChannelAdapter[]; dataDir: string; workspace: string;
     workLog: Awaited<ReturnType<typeof createWorkLog>>; modelSettings?: ReturnType<typeof openModelSettings> }) {
+  const project = (task:Task, milliseconds:number | null = null) => projectTask(task, milliseconds, ledger, app?.ownsTaskExecution?.(task.id) ?? false);
   const appearance = createAppearance(join(dataDir, "console-appearance.json"));
   const operatorSettings = createWebSettings({ dataDir, workspace, env: options.env, model: options.model, skillsDir: knowledge.skillsDir, workLog, modelSettings });
   const namesFile = join(dataDir, "console-conversation-names.json");
@@ -235,8 +236,8 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     if (get && path === "/overview") {
       const tasks = ledger.tasks();
       const recent = tasks.toSorted((a, b) => Number(isExecuting(b)) - Number(isExecuting(a)) || latestFirst(a, b));
-      return ok({ tasks: page(recent.map(task => projectTask(task, null, ledger, app.ownsTaskExecution(task.id))), 0, 10), running: page(tasks.filter(isExecuting).map(task => projectTask(task, null, ledger, app.ownsTaskExecution(task.id))), 0, 30),
-        interrupted: page(tasks.filter(x => x.interruption).map(task => projectTask(task, null, ledger, app.ownsTaskExecution(task.id))), 0, 30), channels: await listChannels(),
+      return ok({ tasks: page(recent.map(task => project(task)), 0, 10), running: page(tasks.filter(isExecuting).map(task => project(task)), 0, 30),
+        interrupted: page(tasks.filter(x => x.interruption).map(task => project(task)), 0, 30), channels: await listChannels(),
         conversations: await listRooms(), timestamp: new Date().toISOString() });
     }
     if (get && path === "/tasks") {
@@ -244,13 +245,13 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const state = requested === "closed" || requested === "delivered" ? "finished" : requested;
       const rows = ledger.tasks().filter(t => !state || (state === "not-running" ? t.phase === "queued" : taskFilter(t) === state));
       rows.sort(latestFirst);
-      return ok(page(rows.map(task => projectTask(task, null, ledger, app.ownsTaskExecution(task.id))), offset, limit));
+      return ok(page(rows.map(task => project(task)), offset, limit));
     }
     const taskRow = /^\/tasks\/([^/]+)(?:\/(session|context-window|learning|dialogue|executions))?$/.exec(path);
     if (get && taskRow) {
       const task = taskAt(taskRow[1]!);
       switch (taskRow[2]) {
-        case undefined: return ok(projectTask(task, history.leadExecutionMilliseconds(task.id), ledger, app.ownsTaskExecution(task.id)));
+        case undefined: return ok(project(task, history.leadExecutionMilliseconds(task.id)));
         case "context-window": return ok(contexts("work", task));
         case "learning": return ok({ status: "unavailable", reason: "CC_SDK_LEARNING_PROVENANCE_UNAVAILABLE", reviews: null, changes: null });
         case "session": return ok(await session(task));
@@ -421,9 +422,9 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       }
       if (get && conversation[2] === "tasks") {
         const tasks = ledger.tasksInScope({channel, conversationId});
-        if (!conversation[3]) return ok(page(tasks.map(task => projectTask(task, null, ledger, app.ownsTaskExecution(task.id))), offset, limit));
+        if (!conversation[3]) return ok(page(tasks.map(task => project(task)), offset, limit));
         const task = tasks.find(x => x.id === decodeURIComponent(conversation[3]!));
-        return task ? ok(projectTask(task, history.leadExecutionMilliseconds(task.id), ledger, app.ownsTaskExecution(task.id))) : webError(404, "TASK_NOT_FOUND");
+        return task ? ok(project(task, history.leadExecutionMilliseconds(task.id))) : webError(404, "TASK_NOT_FOUND");
       }
       if (method === "PATCH" && conversation[2] === "name") {
         const next = await body();
@@ -451,7 +452,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     }
     if (get && path === "/chat/" + webRoom) {
       const { items, total } = channels.store.conversationMessages(webChannel, webRoom, 0, 500);
-      const taskSummaries = ledger.tasksInScope({ channel: webChannel, conversationId: webRoom }).map(task => projectTask(task, null, ledger, app.ownsTaskExecution(task.id)));
+      const taskSummaries = ledger.tasksInScope({ channel: webChannel, conversationId: webRoom }).map(task => project(task));
       return ok({ conversationId: webRoom, messages: items.map(writtenBody).reverse(),
         status: items.some(x => !x.message.own && !x.disposition && !x.handedOffAt) ? "pending" : "ready",
         truncated: total > items.length, taskIds: taskSummaries.map(x => x.taskId), taskSummaries, taskHistoryStatus: "ready" });
