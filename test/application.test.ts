@@ -106,6 +106,73 @@ for (const scenario of ["private", "unreachable", "expired"] as const) {
   });
 }
 
+test("official user challenge survives the Lead/Review handoff unchanged and is not final delivery", { timeout: 5000 }, async t => {
+  const start = "Start and verify official login using my account.";
+  const authorization = {
+    verificationUrl:"https://example.test/confirm/?client=cli#approve",userCode:"FIXTURE-A9",
+    expiresAt:new Date(Date.now()+600000).toISOString()
+  };
+  let dispositionTurns=0, verifyCalls=0, taskId="";
+  const confirmation="I approved on the provider page";
+  const receiptId="toolu_official_user_info";
+  const staleApproach="Do not relay any user code; ask them to use the server terminal.";
+
+  const f=await fixture(t,async (options,turn,observe)=>{
+    if(options.role==="router") return result("router","",turn.message===start ? {
+      action:"work",title:"Verify official login",instruction:staleApproach,operationGoal:"verified"
+    } : {action:"work",taskId,instruction:"Check the existing authenticated client; do not initiate login.",operationGoal:"verified"});
+    if(options.role==="review") {
+      if(verifyCalls) return result("review","",{accepted:true,reason:"Authenticated provider check passed.",finalApproved:true,requesterReply:"Login verified."});
+      assert.ok(turn.evidence?.some(e=>e.includes('"accountHolderHandoff":true')));
+      assert.ok(!turn.evidence?.some(e=>e.includes(authorization.userCode)));
+      return result("review","",{accepted:true,reason:"Issued a user challenge; login not yet verified.",finalApproved:false});
+    }
+    if(turn.objective.includes("interim verdict")) { dispositionTurns++; return result("wrong"); }
+    if(turn.message===confirmation) {
+      ++verifyCalls;
+      assert.equal(options.resume,"lead");
+      assert.match(turn.assignmentHint ?? "",/existing authenticated client/);
+      observe?.({type:"assistant",message:{content:[{type:"tool_use",id:"verified-client",name:"Bash"}]}} as SDKMessage);
+      observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:"verified-client",content:"The account's authenticated read succeeded."}]}} as SDKMessage);
+      return result("lead","Login verified.\n<operation-checkpoint>"+JSON.stringify({
+        stage:"verified",nextOwner:"none",nextStep:"Authenticated provider check passed.",receiptId:"verified-client"
+      })+"</operation-checkpoint>");
+    }
+    assert.equal(turn.message,start);
+    assert.ok(!turn.objective.includes(staleApproach));
+    assert.equal(turn.assignmentHint,staleApproach);
+    observe?.({type:"assistant",message:{content:[{type:"tool_use",id:receiptId,name:"Bash"}]}} as SDKMessage);
+    observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:receiptId,
+      content:"Open "+authorization.verificationUrl+" confirmation code "+authorization.userCode}]}} as SDKMessage);
+    return result("lead","Official challenge received.\n<operation-checkpoint>"+JSON.stringify({
+      stage:"started",nextOwner:"requester",nextStep:"Confirm on the official page.",receiptId,authorization
+    })+"</operation-checkpoint>");
+  },undefined,undefined,undefined,async(_options,turn)=>{
+    if(turn.message.includes(authorization.userCode)) assert.ok(turn.message.includes(authorization.verificationUrl));
+    return result("reply-review","",{accepted:true,text:turn.message,reason:"Approved exact handoff"});
+  },actor=>actor==="operator"?{channel:"fixture",conversationId:"operator-dm",recipientId:actor}:undefined);
+  f.channels.receive(message("explicit-login",start));
+  await f.app.poll(); await f.app.waitForWork();
+  const task=f.ledger.tasks()[0]!;
+  const drafts=f.sent.filter(x=>x.text.includes(authorization.userCode));
+  assert.equal(drafts.length,1);
+  assert.equal(drafts[0]!.conversationId,"operator-dm");
+  assert.ok(drafts[0]!.text.includes(authorization.verificationUrl));
+  assert.equal(dispositionTurns,0);
+  assert.equal(task.followUp?.plan.kind,"person");
+  assert.equal(task.followUp?.plan.checkAt,authorization.expiresAt);
+  assert.equal(task.review?.finalApproved,false);
+  assert.equal(task.delivery,undefined);
+  taskId=task.id;
+  const challengeReceipt="sent-"+(f.sent.indexOf(drafts[0]!)+1);
+  f.channels.receive({...message("owner-approved",confirmation,challengeReceipt),conversationId:"operator-dm"});
+  await f.app.poll(); await f.app.waitForWork();
+  assert.equal(f.ledger.tasks().length,1);
+  assert.equal(verifyCalls,1);
+  assert.equal(f.ledger.task(task.id)?.phase,"delivered");
+  assert.equal(f.sent.filter(x=>x.text.includes(authorization.userCode)).length,1);
+});
+
 test("channel → Router → Work → review → original Work → confirmed delivery", async t => {
   const workResume: (string | undefined)[] = [];
   let reviews = 0;
@@ -1630,8 +1697,9 @@ test("a short unquoted account instruction resumes the uniquely matched login ta
       return result("existing-cli-lead","",{action:"close",blockedSummary:{blocker:"A private verification surface is missing.",ask:""}});
     }
     assert.equal(o.role,"work");assert.equal(o.resume,"existing-cli-lead");assert.equal(turn.task,"old-cli");assert.equal(turn.message,ask);
-    assert.match(turn.objective,/prepare the service's official sign-in/);
-    assert.match(turn.objective,/do not sign in for the user/i);
+    assert.match(turn.objective,/Required operation outcome: verified/);
+    assert.match(turn.assignmentHint ?? "",/prepare the service's official sign-in/);
+    assert.match(turn.assignmentHint ?? "",/do not sign in for the user/i);
     assert.match((turn.history??[]).join(" "),/Example CLI/);
     lead++;
     return result("existing-cli-lead",'还没发起登录。\n<operation-checkpoint>{"stage":"not-started","nextOwner":"lead","nextStep":"Find the official private verification surface"}</operation-checkpoint>');
