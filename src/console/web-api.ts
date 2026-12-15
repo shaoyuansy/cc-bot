@@ -103,19 +103,6 @@ function projectTask(task: Task, executionMilliseconds: number | null, ledger: T
   };
 }
 
-/** The authenticated task detail is the originating client's view. Lists and snapshots never carry this field. */
-export function originatingAuthorization(task: Task, ledger: TaskLedger, now = Date.now()) {
-  const challenge = task.work?.operation?.authorization;
-  const wait = task.followUp?.plan;
-  if (task.phase !== "completed" || task.interruption || !task.review?.accepted ||
-    challenge?.presentation !== "originating-client" || Date.parse(challenge.expiresAt) <= now ||
-    wait?.kind !== "person" || wait.receiptId !== task.work?.eventId + ":assistance") return undefined;
-  const receipt = ledger.receipt(wait.receiptId);
-  if (receipt?.outcome !== "sent" || receipt.taskId !== task.id || !receipt.messageId) return undefined;
-  const {verificationUrl, userCode, expiresAt} = challenge;
-  return {verificationUrl, userCode, expiresAt};
-}
-
 function projectEvent(event: ConsoleEvent) {
   const compaction = event.compact;
   return { id: event.id, createdAt: event.at, text: event.label, role: "assistant", kind: compaction ? "compaction" : "sdk-event",
@@ -268,8 +255,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     if (get && taskRow) {
       const task = taskAt(taskRow[1]!);
       switch (taskRow[2]) {
-        case undefined: return ok({ ...project(task, history.leadExecutionMilliseconds(task.id)),
-          originatingAuthorization: originatingAuthorization(task, ledger) });
+        case undefined: return ok(project(task, history.leadExecutionMilliseconds(task.id)));
         case "context-window": return ok(contexts("work", task));
         case "learning": return ok({ status: "unavailable", reason: "CC_SDK_LEARNING_PROVENANCE_UNAVAILABLE", reviews: null, changes: null });
         case "session": return ok(await session(task));

@@ -9,7 +9,7 @@ import { CCApplication } from "../src/application.ts";
 import { ChannelGateway, ChannelStore } from "../src/channels/index.ts";
 import type { ChannelAdapter, SendIntent, InboundMessage } from "../src/channels/index.ts";
 import { TaskLedger } from "../src/ledger/index.ts";
-import { createWebAPI, originatingAuthorization } from "../src/console/web-api.ts";
+import { createWebAPI } from "../src/console/web-api.ts";
 import { RoleRunError } from "../src/role-runner.ts";
 import type { ApplicationOptions } from "../src/application.ts";
 
@@ -105,9 +105,14 @@ test("a registered device client starts from the original task without another L
   assert.equal(review,1);
   assert.equal(task.sessions.work,"original-lead");
   assert.equal(task.followUp?.plan.kind,"person");
-  assert.equal(originatingAuthorization(task,f.ledger)?.userCode,code);
   assert.deepEqual(f.sent.filter(i=>i.text.includes(code)).map(i=>i.conversationId),["operator-dm"]);
   assert.ok(f.sent.find(i=>i.text.includes(code))?.text.includes(url));
+  const {api}=createWebAPI({app:f.app,channels:f.channels,ledger:f.ledger,history:{leadExecutionMilliseconds:()=>null},
+    dataDir:".",workspace:".",knowledge:{skillsDir:"."},adapters:[],options:{}} as unknown as Parameters<typeof createWebAPI>[0]);
+  const detail=(await api({path:"/tasks/"+taskId,query:new URLSearchParams(),method:"GET",base:"http://127.0.0.1",sessionId:"test",body:async()=>({})}))?.value as Record<string,unknown>;
+  assert.equal(detail.pendingFollowUp,true);
+  assert.equal(detail.originatingAuthorization,undefined);
+  assert.ok(!JSON.stringify(detail).includes(code) && !JSON.stringify(detail).includes(url));
   send("do-not-duplicate");
   await f.app.poll(); await f.app.waitForWork();
   assert.equal(f.ledger.task(taskId)?.work?.eventId,task.work?.eventId);
@@ -208,10 +213,6 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
   assert.equal(drafts[0]!.conversationId,"operator-dm");
   assert.ok(drafts[0]!.text.includes(authorization.userCode));
   if(presentation==="originating-client") assert.match(drafts[0]!.text,/核对同一个码/u);
-  const view=originatingAuthorization(task,f.ledger);
-  assert.equal(view?.userCode,presentation==="originating-client"?authorization.userCode:undefined);
-  assert.equal(view?.verificationUrl,presentation==="originating-client"?authorization.verificationUrl:undefined);
-  assert.equal(originatingAuthorization(task,f.ledger,Date.parse(authorization.expiresAt)),undefined);
   assert.equal(dispositionTurns,0);
   assert.equal(task.followUp?.plan.kind,"person");
   assert.equal(task.followUp?.plan.checkAt,authorization.expiresAt);
@@ -225,7 +226,6 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
   assert.equal(verifyCalls,1);
   assert.equal(f.ledger.task(task.id)?.phase,"delivered");
   assert.equal(f.sent.filter(x=>x.text.includes(authorization.userCode)).length,1);
-  assert.equal(originatingAuthorization(f.ledger.task(task.id)!,f.ledger),undefined);
 });
 }
 
