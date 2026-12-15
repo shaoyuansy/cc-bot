@@ -60,7 +60,8 @@ const point = (session: string, raw: string | null) => {
   return match && match[1] === session && Number.isSafeInteger(Number(match[2])) ? Number(match[2]) : undefined;
 };
 
-async function transcript(dataDir: string, sessionId: string) {
+export async function nativeTranscriptPath(dataDir: string, sessionId: string) {
+  if (!uuid.test(sessionId)) return;
   const root = join(dataDir, "claude", "projects");
   const dirs = await readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return [];
@@ -79,7 +80,7 @@ async function transcript(dataDir: string, sessionId: string) {
 /** Read only the exact recorded Router decision linked to an outbound attempt. Never expose its raw body to the console. */
 export async function nativeReplyText(dataDir: string, sessionId: string, callId: string, callAt: number): Promise<string | undefined> {
   if (!uuid.test(sessionId) || !/^[A-Za-z0-9_-]+$/.test(callId) || !Number.isFinite(callAt)) return;
-  const path = await transcript(dataDir, sessionId);
+  const path = await nativeTranscriptPath(dataDir, sessionId);
   if (!path) return;
   const file = await open(path, "r");
   try {
@@ -108,7 +109,7 @@ export async function nativeReplyText(dataDir: string, sessionId: string, callId
 export async function historicalFinalReply(dataDir: string, sessionId: string, operation: string,
   source: { channel: string; conversationId: string; messageId: string }, recordedAt: number): Promise<{text: string; at: number} | undefined> {
   if (!uuid.test(sessionId) || !Number.isFinite(recordedAt)) return;
-  const path = await transcript(dataDir, sessionId);
+  const path = await nativeTranscriptPath(dataDir, sessionId);
   if (!path) return;
   const file = await open(path, "r");
   try {
@@ -258,7 +259,7 @@ export async function nativeSessionPage({ dataDir, sessionId, query, active, rol
   dataDir: string; sessionId?: string; query: URLSearchParams; active: boolean; role?: "router" | "work"; secrets?: readonly string[]; resolveOrigin?: (value: RouterOrigin) => string;
 }) {
   if (!sessionId || !uuid.test(sessionId)) return;
-  const pathname = await transcript(dataDir, sessionId);
+  const pathname = await nativeTranscriptPath(dataDir, sessionId);
   if (!pathname) return;
   const handle = await open(pathname, "r");
   try {

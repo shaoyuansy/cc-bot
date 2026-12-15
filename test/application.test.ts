@@ -107,7 +107,7 @@ for (const scenario of ["private", "unreachable", "expired"] as const) {
 }
 
 for (const presentation of ["private-message", "originating-client"] as const) {
-for (const confirmationResult of ["verified", "not-verified", "verification-rejected", "deadline", "deadline-rejected"] as const) test("official user challenge survives the Lead/Review handoff: " + presentation + ", confirmed=" + confirmationResult, { timeout: 5000 }, async t => {
+for (const confirmationResult of ["verified", "verified-no-checkpoint", "unbound-review-receipt", "not-verified", "verification-rejected", "deadline", "deadline-rejected"] as const) test("official user challenge survives the Lead/Review handoff: " + presentation + ", confirmed=" + confirmationResult, { timeout: 5000 }, async t => {
   const start = "Start and verify official login using my account.";
   const authorization = {
     verificationUrl:"https://example.test/confirm/?client=cli#approve",userCode:"FIXTURE-A9",
@@ -115,6 +115,9 @@ for (const confirmationResult of ["verified", "not-verified", "verification-reje
   };
   let dispositionTurns=0, verifyCalls=0, taskId="", authorizationReplyReviews=0, roundStatusReviews=0;
   const confirmation="I approved on the provider page";
+  const blockerReply="The provider still reports no authenticated client session. No new login was started.";
+  const receiptGapReply="The provider result has no matching verification receipt. I did not restart login.";
+  const verified = confirmationResult === "verified" || confirmationResult === "verified-no-checkpoint";
   const receiptId="toolu_official_user_info";
   const staleApproach="Do not relay any user code; ask them to use the server terminal.";
 
@@ -128,7 +131,15 @@ for (const confirmationResult of ["verified", "not-verified", "verification-reje
       return result("lead","",{action:"close",blockedSummary:{blocker:"这轮确认的等待时间到了，我还没验到登录成功。",ask:""}});
     }
     if(options.role==="review") {
-      if(verifyCalls) return result("review","",{accepted:true,reason:"Authenticated provider check passed.",finalApproved:true,requesterReply:"Login verified."});
+      if(verifyCalls) {
+        const repair = confirmationResult === "verified-no-checkpoint" || confirmationResult === "unbound-review-receipt";
+        if (repair) {
+          assert.ok(turn.evidence?.some(e=>e.includes("A missing checkpoint is not evidence of failure")));
+          assert.ok(turn.evidence?.some(e=>e.includes("The original verification found an authenticated client.")));
+        }
+        return result("review","",{accepted:true,reason:verified ? "Authenticated provider check passed." : "Assess the current provider check only.",finalApproved:verified || repair,
+          ...(repair && {verifiedOperation:{receiptId:verified?"verified-client":"old-client",nextStep:"Authenticated read succeeded."}})});
+      }
       assert.equal(options.reviewScope,"outward");
       assert.equal(options.agents,undefined);
       assert.equal(turn.attachments,undefined);
@@ -137,7 +148,7 @@ for (const confirmationResult of ["verified", "not-verified", "verification-reje
       assert.ok(turn.evidence?.some(e=>e.includes('"source":"native-tool-output"') && e.includes('"sameProcessOutput":true')));
       return result("review","",{accepted:true,reason:"Issued a user challenge; login not yet verified.",finalApproved:false,authorizationHandoffApproved:true});
     }
-    if(turn.objective.includes("interim verdict")) { dispositionTurns++; return result("wrong"); }
+    if(turn.objective.includes("interim verdict")) { dispositionTurns++; return result("verification-lead","",{action:"close",text:confirmationResult==="unbound-review-receipt"?receiptGapReply:blockerReply}); }
     if(turn.message===confirmation) {
       ++verifyCalls;
       assert.equal(options.resume,"lead","take context from the exact session that started this attempt");
@@ -146,6 +157,8 @@ for (const confirmationResult of ["verified", "not-verified", "verification-reje
       if(confirmationResult==="not-verified" || confirmationResult==="verification-rejected") return result("verification-lead","The provider has not produced an authenticated client session.");
       observe?.({type:"assistant",message:{content:[{type:"tool_use",id:"verified-client",name:"Bash"}]}} as SDKMessage);
       observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:"verified-client",content:"The account's authenticated read succeeded."}]}} as SDKMessage);
+      if(confirmationResult==="verified-no-checkpoint" || confirmationResult==="unbound-review-receipt")
+        return result("verification-lead","The original verification found an authenticated client.");
       return result("verification-lead","Login verified.\n<operation-checkpoint>"+JSON.stringify({
         stage:"verified",nextOwner:"none",nextStep:"Authenticated provider check passed.",receiptId:"verified-client"
       })+"</operation-checkpoint>");
@@ -237,7 +250,15 @@ for (const confirmationResult of ["verified", "not-verified", "verification-reje
     await f.app.waitForWork();
     assert.equal(verifyCalls,1,"an unsuccessful explicit confirmation does not start another verification or login at expiry");
     assert.equal(f.ledger.task(task.id)?.phase,"closed");
-  } else assert.equal(f.ledger.task(task.id)?.phase,"delivered");
+    assert.ok(f.sent.some(x=>x.text===blockerReply));
+  } else if (confirmationResult==="unbound-review-receipt") {
+    assert.equal(f.ledger.task(task.id)?.phase,"closed");
+    assert.ok(f.sent.some(x=>x.text===receiptGapReply));
+    assert.ok(!f.sent.some(x=>x.text==="The original verification found an authenticated client."));
+  } else {
+    assert.equal(f.ledger.task(task.id)?.phase,"delivered");
+    if(confirmationResult==="verified-no-checkpoint") assert.ok(f.sent.some(x=>x.text==="The original verification found an authenticated client." && x.conversationId==="operator-dm"));
+  }
   assert.equal(f.sent.filter(x=>x.text.includes(authorization.userCode)).length,1);
 });
 }

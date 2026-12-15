@@ -820,6 +820,8 @@ export class TaskLedger {
         }
         this.#sameSession(task, "review", event.sessionId);
         task.reviewDisposition = undefined;
+        if (task.operationGoal && !task.work.operation && event.accepted && event.finalApproved && event.verification?.stage === "verified")
+          task.work.operation = operationCheckpoint(event.verification, task.work.toolReceipts ?? []);
         const finalApproved = meetsOperationGoal(task.operationGoal, task.work.operation) ? event.finalApproved : false;
         task.review = { eventId: event.id, requirements: event.requirements, requirementEventId: task.requirementEventId, sessionId: event.sessionId, accepted: event.accepted, reason: event.reason,
           ...(event.accepted && event.artifact && { artifact: event.artifact }),
