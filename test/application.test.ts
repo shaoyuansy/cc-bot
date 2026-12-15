@@ -107,13 +107,13 @@ for (const scenario of ["private", "unreachable", "expired"] as const) {
 }
 
 for (const presentation of ["private-message", "originating-client"] as const) {
-for (const confirmationResult of ["verified", "not-verified", "deadline", "deadline-rejected"] as const) test("official user challenge survives the Lead/Review handoff: " + presentation + ", confirmed=" + confirmationResult, { timeout: 5000 }, async t => {
+for (const confirmationResult of ["verified", "not-verified", "verification-rejected", "deadline", "deadline-rejected"] as const) test("official user challenge survives the Lead/Review handoff: " + presentation + ", confirmed=" + confirmationResult, { timeout: 5000 }, async t => {
   const start = "Start and verify official login using my account.";
   const authorization = {
     verificationUrl:"https://example.test/confirm/?client=cli#approve",userCode:"FIXTURE-A9",
     expiresAt:new Date(Date.now()+600000).toISOString(),presentation
   };
-  let dispositionTurns=0, verifyCalls=0, taskId="", authorizationReplyReviews=0;
+  let dispositionTurns=0, verifyCalls=0, taskId="", authorizationReplyReviews=0, roundStatusReviews=0;
   const confirmation="I approved on the provider page";
   const receiptId="toolu_official_user_info";
   const staleApproach="Do not relay any user code; ask them to use the server terminal.";
@@ -138,7 +138,7 @@ for (const confirmationResult of ["verified", "not-verified", "deadline", "deadl
       assert.equal(options.resume,"lead","take context from the exact session that started this attempt");
       assert.equal(options.forkSession,true,"verification runs in a fork, not the SDK process owning the original command");
       assert.match(turn.objective,/Verify the previously started operation/);
-      if(confirmationResult==="not-verified") return result("verification-lead","The provider has not produced an authenticated client session.");
+      if(confirmationResult==="not-verified" || confirmationResult==="verification-rejected") return result("verification-lead","The provider has not produced an authenticated client session.");
       observe?.({type:"assistant",message:{content:[{type:"tool_use",id:"verified-client",name:"Bash"}]}} as SDKMessage);
       observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:"verified-client",content:"The account's authenticated read succeeded."}]}} as SDKMessage);
       return result("verification-lead","Login verified.\n<operation-checkpoint>"+JSON.stringify({
@@ -156,6 +156,11 @@ for (const confirmationResult of ["verified", "not-verified", "deadline", "deadl
     })+"</operation-checkpoint>");
   },undefined,undefined,undefined,async(_options,turn)=>{
     if(turn.message.includes(authorization.userCode)) authorizationReplyReviews++;
+    if(turn.currentFacts?.includes("Reply purpose: round-status") && !confirmationResult.startsWith("deadline")) {
+      assert.match(turn.objective,/not that the requested operation succeeded/);
+      if (++roundStatusReviews === 1 && confirmationResult==="verification-rejected")
+        return result("reply-review","",{accepted:false,text:"",reason:"Revise the recorded outcome."});
+    }
     if (confirmationResult.startsWith("deadline") && turn.message.includes("等待时间到了")) {
       assert.ok(turn.currentFacts?.some(f=>f.includes("follow-up deadline has arrived")&&f.includes(authorization.expiresAt)));
       if (confirmationResult==="deadline-rejected") return result("reply-review","",{accepted:false,text:"",reason:"The draft needs correction."});
@@ -203,6 +208,17 @@ for (const confirmationResult of ["verified", "not-verified", "deadline", "deadl
   await f.app.poll(); await f.app.waitForWork();
   assert.equal(f.ledger.tasks().length,1);
   assert.equal(verifyCalls,1);
+  if(confirmationResult==="verification-rejected") {
+    assert.equal(f.ledger.task(task.id)?.interruption?.reason,"reply-review-rejected");
+    assert.equal(f.ledger.task(task.id)?.followUp,undefined);
+    assert.equal(roundStatusReviews,1);
+    await f.app.patrol(new Date(Date.now()+60_000).toISOString());await f.app.waitForWork();
+    assert.equal(verifyCalls,1,"recover only the reply: do not re-run verification or sign in");
+    assert.equal(roundStatusReviews,2);
+    assert.equal(f.ledger.task(task.id)?.phase,"closed");
+    assert.equal(f.sent.filter(x=>x.conversationId==="operator-dm").length,2);
+    return;
+  }
   if(confirmationResult==="not-verified") {
     assert.equal(f.ledger.task(task.id)?.followUp,undefined);
     assert.equal(f.ledger.task(task.id)?.phase,"closed");

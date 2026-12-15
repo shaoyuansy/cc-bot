@@ -938,6 +938,17 @@ export class CCApplication {
       }
       return notice;
     }
+    if (notice.kind === "interruption" && notice.reason === "reply-review-rejected" &&
+        task?.work?.verificationReceiptId && task.work.operation?.stage !== "verified" && !task.followUp) {
+      const saved = this.ledger.currentDueTask(notice);
+      if (!saved || this.#inFlight.has(saved.id)) return;
+      try {
+        await this.#finishWork(saved, notice.id, notice);
+      } catch (error) {
+        if (!replyReviewRejected(error) || !this.#stopUnchangedPatrol(notice, saved)) throw error;
+      }
+      return notice;
+    }
     if (notice.kind === "interruption" && notice.reason === "review-decision-missing" && task?.phase === "running" && task.candidateEventId && task.review && task.work && !task.followUp) {
       if (this.#inFlight.has(task.id)) return;
       const pending = task;
@@ -1255,7 +1266,7 @@ export class CCApplication {
       const source = request && inConversation(request, authorizationRequester!) ? authorizationRequester
         : request && receipt?.messageId ? {channel:request.channel,conversationId:request.conversationId,messageId:receipt.messageId}
         : pending.source;
-      return this.#reportAssistanceBlocker(pending, "这轮确认的等待时间到了，我还没验到登录成功。先到这里。",
+      return this.#reportAssistanceBlocker(pending, "这轮确认的等待时间到了，我还没验到登录成功。",
         notice.id, notice.id, "The authorization follow-up deadline passed without a verified client session.",
         undefined, notice, source, !!pending.sessions.work, [
           "The ledger's follow-up deadline has arrived: " + notice.plan.checkAt + ". The current task has no verified client session.",
@@ -2089,12 +2100,18 @@ export class CCApplication {
     try {
       if (target) reply = await this.#reply(target, text, operation + ":blocked-report", current, false, undefined, traceId,
         !requestedSource && owner ? [owner.senderId] : undefined, undefined, false, false,
-        statusEvidence, false, fromLead ? current : undefined);
+        statusEvidence, false, fromLead ? current : undefined, true);
     } catch (error) {
-      if (!replyReviewRejected(error) || notice?.kind !== "follow-up") throw error;
-      // The user is no longer the blocker. Don't pretend the failed draft was
-      // sent or keep redispatching the same, already-ended person wait.
-      this.ledger.interruptDueReply(notice, "The wait ended but its result message was not approved; Lead must correct the final status, not restart the operation.");
+      if (!replyReviewRejected(error)) throw error;
+      // The user is no longer the blocker. Preserve the internal reply issue,
+      // not a person wait or a false successful delivery.
+      const detail = "The round ended but its status reply was not approved; correct the recorded message without restarting the operation.";
+      if (notice?.kind === "follow-up") this.ledger.interruptDueReply(notice, detail);
+      else if (!notice && fromLead && current.work?.verificationReceiptId) {
+        const latest = this.ledger.task(current.id);
+        if (latest?.phase === "running" && latest.candidateEventId === current.candidateEventId && !latest.followUp)
+          this.ledger.record(current.id, {kind:"interrupted",reason:"reply-review-rejected",detail});
+      } else throw error;
       return false;
     }
     const reportState = target ? "" : "（无原始回复渠道）";
@@ -2870,8 +2887,8 @@ export class CCApplication {
           : attempt.authorizationRequester && samePrivateRoute(attempt.authorizationRequester)
           ? attempt.authorizationRequester
           : receipt.messageId ? {channel:attempt.channel,conversationId:attempt.conversationId,messageId:receipt.messageId} : undefined;
-        await this.#reportAssistanceBlocker(current, "这次授权没拿到可用的登录结果，客户端仍未验证成功。要重试的话，再明确发起一次就行。",
-          work.eventId, traceId, "The issued authorization did not produce a verified client session.", undefined, undefined,
+        await this.#reportAssistanceBlocker(current, "这轮核验没拿到可用的登录状态，我没有重新发起登录。",
+          work.eventId, traceId, "The issued authorization did not produce a verified client session.", undefined, dueReview,
           confirmationSource ?? receipt.source, true, [
             "The original authorization notice was sent; the new read-only verification round recorded no authenticated session. This update reports an unsuccessful check, not login success, expiry at the provider, or delivery of the operation."
           ]);
@@ -3252,7 +3269,7 @@ export class CCApplication {
   }
 
   async #reviewOutgoing(task: Task | undefined, source: SourceRef, draft: string,
-    purpose: "reply" | "delivery" | "assistance" | "acceptance", traceId?: string, deadline?: string, accountHolderAuthorization?: AuthorizationHandoff["presentation"], maySkip = false, statusEvidence: readonly string[] = []) {
+    purpose: "reply" | "delivery" | "assistance" | "acceptance" | "round-status", traceId?: string, deadline?: string, accountHolderAuthorization?: AuthorizationHandoff["presentation"], maySkip = false, statusEvidence: readonly string[] = []) {
     const readSource = () => this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
     const basis = () => {
       const current = task && this.ledger.task(task.id);
@@ -3269,12 +3286,14 @@ export class CCApplication {
     const snapshot = basis();
     const request = readSource();
     const result = await this.#role("review", {
-      objective: "Review the exact outward reply. This is reply review only, not execution or result verification.",
+      objective: "Review the exact outward reply. This is reply review only, not execution or result verification." +
+        (purpose === "round-status" ? " The draft reports what happened in an ended round or expired wait, not that the requested operation succeeded or that the whole task was delivered." : ""),
       message: draft,
       task: task?.id,
       history: request && !request.disposition ? [request.message.text, ...this.#sourceHistory(request), ...(maySkip ? this.#nearbyExchange(request) : [])] : [],
       currentFacts: [
         "Reply purpose: " + purpose,
+        ...(purpose === "round-status" ? ["Sending a factual blocker or round outcome does not require that the original task succeed. Verify what ran, what stopped and which evidence was unavailable. State any concrete continuation only if supported. Do not make successful execution or another tool call a prerequisite to sending a truthful status. The host owns any ledger transition separately."] : []),
         ...statusEvidence,
         ...(maySkip && task ? this.#progressFacts(task, source).map(fact => "Current linked task record: " + fact) : []),
         ...(accountHolderAuthorization ? ["Recipient is the verified account holder's approved private route. Preserve the provider's exact official page. " +
@@ -3315,10 +3334,10 @@ export class CCApplication {
   }
 
   async #reply(source: SourceRef, text: string, operation: string, task?: Task, delivery = false,
-    file?: {path:string;kind:"image"|"file"}, traceId?: string, mentions?: string[], promisedAt?: string, acceptance = false, alreadyReviewed = false, statusEvidence?: readonly string[], omitQuote = false, leadAuthor?: Task) {
+    file?: {path:string;kind:"image"|"file"}, traceId?: string, mentions?: string[], promisedAt?: string, acceptance = false, alreadyReviewed = false, statusEvidence?: readonly string[], omitQuote = false, leadAuthor?: Task, roundStatus = false) {
     const existing = this.channels.store.receipt(operation);
     if (text.trim() && !existing && !alreadyReviewed)
-      text = await this.#reviewOutgoing(task, source, text, delivery ? "delivery" : acceptance ? "acceptance" : "reply", traceId, promisedAt, undefined, false, statusEvidence);
+      text = await this.#reviewOutgoing(task, source, text, roundStatus ? "round-status" : delivery ? "delivery" : acceptance ? "acceptance" : "reply", traceId, promisedAt, undefined, false, statusEvidence);
     if (leadAuthor) await this.#handoffLeadDelivery(leadAuthor, operation,
       {text,channel:source.channel,conversationId:source.conversationId,kind:delivery ? "result" : "reply",...(file && {attachment:file.kind})}, traceId);
     if (delivery && task && !existing) {
