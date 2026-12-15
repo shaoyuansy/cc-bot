@@ -1890,6 +1890,37 @@ for (const accept of [true,false]) test("Router direct answers use the same inde
   assert.deepEqual(f.sent.map(s=>s.text),accept?[approved]:[]);
 });
 
+for (const draftForFollowOn of [false,true]) test("acknowledges a meaningful outcome once and still answers a new question: " + draftForFollowOn, async t => {
+  const outcome = "The migration finished.", followOn = "Nothing else on that.", question = "When is the next rollout?";
+  const acknowledgment = "\u597d\u7684\uff0c\u8f9b\u82e6\u4e86";
+  let reviews = 0;
+  const f = await fixture(t, async (options, turn) => {
+    assert.equal(options.role,"router");
+    if (turn.message === followOn || turn.message === question) {
+      assert.ok(turn.history?.some(item => item.includes(outcome) && item.includes('"priorReplyConfirmed":true')));
+    }
+    if (turn.message === followOn && !draftForFollowOn) return result("router","",{action:"ignore"});
+    return result("router","",{action:"reply",text:turn.message === outcome ? "Thank you very much for your hard work."
+      : turn.message === followOn ? "I will stop following it." : "Tomorrow."});
+  },undefined,undefined,undefined,async (options,turn) => {
+    reviews++;
+    assert.match(options.guidance??"", /like a teammate/);
+    if (turn.message === "I will stop following it.") {
+      assert.ok(turn.history?.some(item => item.includes(outcome) && item.includes('"priorReplyConfirmed":true')));
+      return result("reply-review","",{accepted:false,text:"",reason:"No new request or conclusion",noReplyNeeded:true});
+    }
+    return result("reply-review","",{accepted:true,text:turn.message === "Tomorrow." ? turn.message : acknowledgment,reason:"Fits conversation"});
+  });
+  for (const [id, text] of [["outcome",outcome],["follow-on",followOn],["question",question]]) {
+    f.channels.receive(message(id!,text!));
+    await f.app.poll();
+  }
+  assert.equal(reviews,draftForFollowOn ? 3 : 2);
+  assert.deepEqual(f.sent.map(({replyTo,text})=>[replyTo,text]),[["outcome",acknowledgment],["question","Tomorrow."]]);
+  assert.equal(f.channels.store.pendingCount(),0);
+  assert.equal(f.ledger.tasks().length,0);
+});
+
 for (const informational of [true,false]) test("reply review separates an environment probe from execution and an unfinished action from delivery: "+informational, async t => {
   const draft = "没开交互终端，所以命令启动不了。请你自己在服务器运行。";
   const approved = "我只检查了终端，没运行命令。还需要一个你能自己完成确认的入口。";

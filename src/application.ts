@@ -243,7 +243,8 @@ const focusedReplyGuide = "Answer the current question, not the whole thread. If
 
 const diagnosticReplyGuide = focusedReplyGuide + " For investigation replies, lead with the supported finding, then name the specific evidence still missing and the verified reason it could not be obtained, if known. If the Bot has not checked it, say so. Do not retell the investigation step by step or volunteer internal handoffs, review disagreements, or rework. Describe any real access or evidence limitation in terms of the task, not which internal session lacked it. Ask only for the minimum concrete input the recipient can provide when their help really is needed.";
 
-const requesterReplyGuide = "For outward replies, say what changed and what the requester needs next. " + diagnosticReplyGuide + " Keep private verification notes, filesystem paths, file line numbers, connector message IDs and tool or review traces in the task record. For a completed contact update, say who confirmed it and that the profile was updated, then list only the verified profile facts (for example: 已和对方确认，资料已更新： followed by the display name, identity and responsibilities). After a contact write, read back the changed fields and verify the contact can be found in the roster before saying the update is complete. Do not claim a confirmation or write that did not occur. Omit the 核对证据 section from the outward reply. A shareable link requested by the user is different from an internal locator.";
+const conversationalReply = "Write like a teammate in the conversation, not a formal notice. A meaningful acknowledgment can be a short, natural sentence. Be warm without ceremonial thanks, restating the update, or adding a name or mention unless it helps identify the addressee.";
+const requesterReplyGuide = "For outward replies, say what changed and what the requester needs next. " + conversationalReply + " " + diagnosticReplyGuide + " Keep private verification notes, filesystem paths, file line numbers, connector message IDs and tool or review traces in the task record. For a completed contact update, say who confirmed it and that the profile was updated, then list only the verified profile facts (for example: 已和对方确认，资料已更新： followed by the display name, identity and responsibilities). After a contact write, read back the changed fields and verify the contact can be found in the roster before saying the update is complete. Do not claim a confirmation or write that did not occur. Omit the 核对证据 section from the outward reply. A shareable link requested by the user is different from an internal locator.";
 
 const progressReplyGuide = diagnosticReplyGuide + " Treat earlier closeout wording and requests as historical, not facts or instructions to repeat. Do not replace a recorded direct error with a generic evidence or access blocker. Separate the recorded outcome from its uninvestigated upstream cause or an unverified current state. Name the exact missing input, output or record and what it would establish. Do not claim an access limitation unless observed for that specific check.";
 
@@ -274,7 +275,7 @@ const assistanceContentGuide = "For assistance, first distinguish missing eviden
 
 const externalAssistanceGuide = "Finish any authorized checks that can run now before deciding the disposition. " + assistanceContentGuide + " External help requires an identified, reachable person: use the contact index and linked conversation evidence to find the specific person. Use assist with an observed recipientRef, or recipientName when a named person is requested but no exact message reference is known yet. A team name, role, unidentified owner, or the Bot itself is not a person to wait for. Only a confirmed assistance message allows waiting for that person's answer. If no such person can be identified after checking, choose close with blockedSummary. Leave supporting evidence in the task. The Host notifies the known task owner via blockedOwnerRef or the original requester when no separate owner is known, then closes without claiming the underlying issue was fixed. Do not create a follow-up timer or prerequisite to wait for an unknown person or to repeat the same query later. A separate real prerequisite or actual time condition still uses follow_up. " + blockedReplyGuide;
 
-const replyJudgment = "Decide whether this particular message needs a reply from its intent, addressee and prior outcomes. A clear request to you, direct question, request for progress, or renewed request whose earlier answer did not arrive calls for a useful reply. For a direct request, answer what is known now, acknowledge the concrete work actually started, or ask one focused question only after checking available context. If you need a longer lookup, use progressText with Control only when a useful interim update is warranted; send the substantive answer after the lookup even if there is no new finding. Do not answer on other people's behalf, acknowledge every routine supplement, or repeat a confirmed answer for unchanged duplicate chatter. An internal decision, an unconfirmed send and a final result are different things.";
+const replyJudgment = "Decide whether this particular message needs a reply from its intent, addressee and prior outcomes. A clear request to you, direct question, request for progress, or renewed request whose earlier answer did not arrive calls for a useful reply. For a direct request, answer what is known now, acknowledge the concrete work actually started, or ask one focused question only after checking available context. If you need a longer lookup, use progressText with Control only when a useful interim update is warranted; send the substantive answer after the lookup even if there is no new finding. Read nearby turns and any confirmed replies as one exchange, not independent triggers. A meaningful outcome from a teammate can warrant a brief acknowledgment. A follow-on with no new conclusion, request, or change that needs acknowledgment does not warrant another reply; choose ignore. A new question, decision, or instruction still needs its own handling even on the same topic. Do not answer on other people's behalf. An internal decision, an unconfirmed send and a final result are different things.";
 const dispatchGuide = [
   replyJudgment,
   focusedReplyGuide,
@@ -1405,7 +1406,7 @@ export class CCApplication {
     const candidates = [...new Map([...(assistanceTask ? [assistanceTask] : []), ...exact, ...quote, ...candidatesByTitle].map(task => [task.id, task])).values()];
     const recipients = this.#recipientEvidence([source, ...(quoteSource ? [quoteSource] : []),
       ...candidates.filter(task => local.has(task.id)).flatMap(task => task.sources)]);
-    const turn: Turn = { objective: explicit ? "Process a supplement entered on this existing task's Work page." : "Understand and process this channel message.", message: text, history, attachments,
+    const turn: Turn = { objective: explicit ? "Process a supplement entered on this existing task's Work page." : "Understand and process this channel message.", message: text, history: [...history, ...this.#nearbyExchange(entry)], attachments,
       evidence: [...(explicit ? ["The console operator selected this task for the supplement: " + explicit.id] : []), ...candidates.map(task => this.#controlEvidence(task, source,
         exact.some(item => item.id === task.id), quote.some(item => item.id === task.id))),
         ...(assistanceTask ? ["The named recipient explicitly replied to this Bot assistance request. Its original task is " + assistanceTask.id + ". If the reply supplies requested facts or a usable next step, choose work for that task. For a courtesy-only reply, leave it waiting. Do not create another task or promise another start/check-in."] : []),
@@ -1604,12 +1605,15 @@ export class CCApplication {
       if (decision.text?.trim()) await this.#reply(source, decision.text, operation + ":reply",
         closed.length === 1 ? closed[0] : undefined, false, undefined, traceId);
     } else if (decision.action === "reply" && decision.text) {
+      const replyId = operation + ":reply";
+      const reply = this.channels.store.receipt(replyId) ? decision.text
+        : await this.#reviewOutgoing(task, source, decision.text, "reply", traceId, undefined, undefined, true);
       if (task) {
         const resultDelivery = this.#requestedDelivery(task, entry, decision.resultDelivery);
-        this.ledger.record(task.id, { id: operation + ":reply-source", kind: "add-source", source,
+        if (reply || resultDelivery) this.ledger.record(task.id, { id: operation + ":reply-source", kind: "add-source", source,
           ...(resultDelivery && { requirement: true, resultDelivery }) });
       }
-      await this.#reply(source, decision.text, operation + ":reply", task, false, undefined, traceId);
+      if (reply) await this.#reply(source, reply, replyId, task, false, undefined, traceId, undefined, undefined, false, true);
     } else if (decision.action === "control") {
       throw new Error("Router has not decided how to use the Control result");
     } else return false;
@@ -1824,6 +1828,17 @@ export class CCApplication {
       }
     }
     return history;
+  }
+
+  #nearbyExchange(entry: InboxEntry) {
+    if (entry.message.kind !== "message" || entry.message.own) return [];
+    return this.channels.store.recentBefore(entry, 3, 3 * 60_000).filter(previous => !previous.disposition).map(previous => {
+      const receipt = this.channels.store.receipt(operationOf(previous) + ":reply");
+      const confirmed = receipt?.state === "sent" && !!receipt.messageId && inConversation(receipt, sourceOf(previous));
+      return "Recent message from this same sender and conversation; context only, not another request: " +
+        JSON.stringify({ text: previous.message.text.slice(0, 350), priorReplyConfirmed: confirmed,
+          ...(confirmed && { priorReply: receipt.sentText?.slice(0, 350) }) });
+    });
   }
 
   #batchReceiptEvidence(applied: readonly { entry: InboxEntry; position: number }[]) {
@@ -2852,7 +2867,7 @@ export class CCApplication {
   }
 
   async #reviewOutgoing(task: Task | undefined, source: SourceRef, draft: string,
-    purpose: "reply" | "delivery" | "assistance" | "acceptance", traceId?: string, deadline?: string, accountHolderAuthorization?: AuthorizationHandoff["presentation"]) {
+    purpose: "reply" | "delivery" | "assistance" | "acceptance", traceId?: string, deadline?: string, accountHolderAuthorization?: AuthorizationHandoff["presentation"], maySkip = false) {
     const readSource = () => this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
     const basis = () => {
       const current = task && this.ledger.task(task.id);
@@ -2872,7 +2887,7 @@ export class CCApplication {
       objective: "Review the exact outward reply. This is reply review only, not execution or result verification.",
       message: draft,
       task: task?.id,
-      history: request && !request.disposition ? [request.message.text, ...this.#sourceHistory(request)] : [],
+      history: request && !request.disposition ? [request.message.text, ...this.#sourceHistory(request), ...(maySkip ? this.#nearbyExchange(request) : [])] : [],
       currentFacts: [
         "Reply purpose: " + purpose,
         ...(accountHolderAuthorization ? ["Recipient is the original requester's verified private route. Preserve the provider's exact official page. " +
@@ -2887,12 +2902,17 @@ export class CCApplication {
         ...(task?.work?.permissionDenials?.length ? ["SDK-observed permission denials for that result (tool names only): " + JSON.stringify(task.work.permissionDenials.map(item => item.tool))] : [])
       ]
     }, {taskId:task?.id, traceId, sessionName:"Reply review", replyReview:true,
-      schema:{type:"object",properties:{accepted:{type:"boolean"},text:{type:"string"},reason:{type:"string"}},
+      schema:{type:"object",properties:{accepted:{type:"boolean"},text:{type:"string"},reason:{type:"string"},
+        ...(maySkip && { noReplyNeeded:{type:"boolean"} })},
         required:["accepted","text","reason"],additionalProperties:false},
-      guidance: requesterReplyGuide + " You alone apply the outward reply rules. Keep the correct facts, recipient's concrete next step, timing, scope and intended audience. Check current account authorization rather than repeating an old identity assumption. Check natural first-person wording, truthful and specific blockers, no deflection or internal development detail. When wording is the only issue, return corrected text now; otherwise accept the draft unchanged. If the answer depends on a missing fact and the recipient can supply it, approve a focused question instead of asserting the answer. Otherwise reject and describe precisely what the author must supply. Never invent facts, agreements or credentials. Output only the accepted text or a rejection reason; do not contact anyone." });
-    const verdict = result.output as { accepted?: boolean; text?: string; reason?: string } | undefined;
+      guidance: requesterReplyGuide + (maySkip ? " " + replyJudgment + " Set noReplyNeeded true with accepted false and empty text only when this is an unnecessary conversational reply. Never use it to skip a direct request, a distinct question, a change that needs confirmation or a task result." : "") + " You alone apply the outward reply rules. Keep the correct facts, recipient's concrete next step, timing, scope and intended audience. Check current account authorization rather than repeating an old identity assumption. Check natural first-person wording, truthful and specific blockers, no deflection or internal development detail. When wording is the only issue, return corrected text now; otherwise accept the draft unchanged. If the answer depends on a missing fact and the recipient can supply it, approve a focused question instead of asserting the answer. Otherwise reject and describe precisely what the author must supply. Never invent facts, agreements or credentials. Output only the accepted text or a rejection reason; do not contact anyone." });
+    const verdict = result.output as { accepted?: boolean; text?: string; reason?: string; noReplyNeeded?: boolean } | undefined;
     const approved = verdict?.accepted === true && typeof verdict.text === "string" ? verdict.text.trim() : "";
     if (snapshot !== basis() || !this.#available()) throw new RoleRunError("stale-reply-review");
+    if (maySkip && verdict?.noReplyNeeded === true && verdict.accepted === false && verdict.text === "") {
+      this.#event("reply.review", "No separate reply needed", "review", task?.id, undefined, {state:"completed",traceId});
+      return "";
+    }
     if (!approved) {
       const detail = verdict?.reason?.trim().slice(0, 500) || "The reply reviewer returned no approved text.";
       this.#event("reply.review", detail, "review", task?.id, undefined, {state:"failed",traceId});
@@ -2905,9 +2925,9 @@ export class CCApplication {
   }
 
   async #reply(source: SourceRef, text: string, operation: string, task?: Task, delivery = false,
-    file?: {path:string;kind:"image"|"file"}, traceId?: string, mentions?: string[], promisedAt?: string, acceptance = false) {
+    file?: {path:string;kind:"image"|"file"}, traceId?: string, mentions?: string[], promisedAt?: string, acceptance = false, alreadyReviewed = false) {
     const existing = this.channels.store.receipt(operation);
-    if (text.trim() && !existing)
+    if (text.trim() && !existing && !alreadyReviewed)
       text = await this.#reviewOutgoing(task, source, text, delivery ? "delivery" : acceptance ? "acceptance" : "reply", traceId, promisedAt);
     if (task) this.ledger.recordReceipt({
       id: operation, taskId: task.id, source, outcome: "unknown", ...(promisedAt && {promisedAt}),
