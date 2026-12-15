@@ -181,6 +181,36 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
 });
 }
 
+test("a Web task continued from DingTalk keeps official confirmation private but replies to the current request", async t => {
+  const taskId="cross-channel-login", start="Use official sign-in for the existing task";
+  const auth={verificationUrl:"https://example.test/confirm/?client=cli",userCode:"FIXTURE-A1",expiresAt:new Date(Date.now()+600000).toISOString(),presentation:"originating-client"};
+  const f=await fixture(t,async (o,turn,observe)=>{
+    if(o.role==="router")return result("router","",turn.message===start?{action:"work",taskId,instruction:start,operationGoal:"verified"}:{action:"ignore"});
+    if(o.role==="review")return result("review","",{accepted:true,finalApproved:false,reason:"Official client waiting for user"});
+    assert.equal(o.resume,"existing-lead");
+    assert.match(o.guidance??"",/Choose where the reply belongs/);
+    assert.ok(turn.currentFacts?.some(x=>x.includes("Current conversation")&&x.includes("ding-group")));
+    observe?.({type:"assistant",message:{content:[{type:"tool_use",id:"login",name:"Bash"}]}} as SDKMessage);
+    observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:"login",content:"Open "+auth.verificationUrl+" confirmation code "+auth.userCode}]}} as SDKMessage);
+    return result("existing-lead","Official challenge received.\n<reply-route>current</reply-route>\n<operation-checkpoint>"+JSON.stringify({stage:"started",nextOwner:"requester",nextStep:"Confirm in the official client.",receiptId:"login",authorization:auth})+"</operation-checkpoint>");
+  },undefined,undefined,undefined,undefined, actor=>actor==="console-operator"?{channel:"web",conversationId:"primary",recipientId:actor}:undefined,true);
+  const origin={...message("web-original","Use my account"),channel:"web",conversationId:"primary",senderId:"console-operator"};
+  f.channels.receive(origin);
+  await f.app.poll();
+  f.ledger.createTask({id:taskId,title:"Official sign-in",source:{channel:"web",conversationId:"primary",messageId:"web-original"}});
+  f.ledger.record(taskId,{kind:"link-session",role:"work",sessionId:"existing-lead"});
+  f.channels.receive({...message("ding-request",start),conversationId:"ding-group"});
+  await f.app.poll();await f.app.waitForWork();
+  assert.equal(f.ledger.tasks().length,1);
+  assert.equal(f.ledger.task(taskId)?.followUp?.plan.kind,"person");
+  const group=f.sent.filter(x=>x.conversationId==="ding-group");
+  assert.equal(group.length,1);assert.equal(group[0]?.replyTo,"ding-request");
+  assert.match(group[0]!.text,/\u5de5\u4f5c\u53f0\u5bf9\u8bdd/u);
+  assert.ok(!group[0]?.text.includes(auth.userCode) && !group[0]?.text.includes(auth.verificationUrl));
+  assert.deepEqual(f.sent.filter(x=>x.text.includes(auth.userCode)).map(x=>x.conversationId),["primary"]);
+  assert.ok(!f.ledger.task(taskId)?.work?.result.includes("reply-route"));
+});
+
 test("a short input on an explicitly selected operation reaches its original Lead, not Router", async t=>{
   let routerCalls=0;
   let workCalls=0;
@@ -1796,6 +1826,23 @@ for (const sameSender of [true,false]) test("final delivery follows the original
  assert.equal(f.ledger.task("continued-task")?.phase,"delivered");
 });
 
+for(const route of ["current","original"] as const) test("Lead chooses one verified delivery route: "+route, async t=>{
+  const original=message("initial-route","Start the fixture"), fresh={...message("current-route","Continue this fixture"),conversationId:"new-room"};
+  const f=await fixture(t, async (o,turn)=>{
+    if(o.role==="router")return result("router","",turn.message===fresh.text?{action:"work",taskId:"route-choice",instruction:fresh.text}:{action:"ignore"});
+    return result("existing-lead","Checked.\n<lead-verified>Fixtures checked</lead-verified>\n<reply-route>"+route+"</reply-route>");
+  });
+  f.channels.receive(original);await f.app.poll();
+  f.ledger.createTask({id:"route-choice",title:"Fixture",source:{channel:original.channel,conversationId:original.conversationId,messageId:original.messageId}});
+  f.ledger.record("route-choice",{kind:"link-session",role:"work",sessionId:"existing-lead"});
+  f.channels.receive(fresh);await f.app.poll();await f.app.waitForWork();
+  const reply=f.sent.filter(x=>x.text==="Checked.");
+  assert.equal(reply.length,1);
+  assert.equal(reply[0]?.replyTo,route==="current"?fresh.messageId:original.messageId);
+  assert.equal(f.sent.length,route==="current"?1:2);
+  assert.equal(f.ledger.task("route-choice")?.phase,"delivered");
+});
+
 test("a quoted headless-login question carries the same requester's prior account context through Router and Lead", async t => {
   const consent = "Handler 用我授权的钉钉账号，登录我自己确认";
   const earlier = "Handler 支持哪种登录方式？";
@@ -1888,6 +1935,72 @@ for (const accept of [true,false]) test("Router direct answers use the same inde
   assert.equal(reviewed,1);
   assert.equal(f.ledger.tasks().length,0);
   assert.deepEqual(f.sent.map(s=>s.text),accept?[approved]:[]);
+});
+
+for (const draftForFollowOn of [false,true]) test("acknowledges a meaningful outcome once and still answers a new question: " + draftForFollowOn, async t => {
+  const outcome = "The migration finished.", followOn = "Nothing else on that.", question = "When is the next rollout?";
+  const acknowledgment = "\u597d\u7684\uff0c\u8f9b\u82e6\u4e86";
+  let reviews = 0;
+  const f = await fixture(t, async (options, turn) => {
+    assert.equal(options.role,"router");
+    if (turn.message === followOn || turn.message === question) {
+      assert.ok(turn.history?.some(item => item.includes(outcome) && item.includes('"priorReplyConfirmed":true')));
+    }
+    if (turn.message === followOn && !draftForFollowOn) return result("router","",{action:"ignore"});
+    return result("router","",{action:"reply",text:turn.message === outcome ? "Thank you very much for your hard work."
+      : turn.message === followOn ? "I will stop following it." : "Tomorrow."});
+  },undefined,undefined,undefined,async (options,turn) => {
+    reviews++;
+    assert.match(options.guidance??"", /like a teammate/);
+    if (turn.message === "I will stop following it.") {
+      assert.ok(turn.history?.some(item => item.includes(outcome) && item.includes('"priorReplyConfirmed":true')));
+      return result("reply-review","",{accepted:false,text:"",reason:"No new request or conclusion",noReplyNeeded:true});
+    }
+    return result("reply-review","",{accepted:true,text:turn.message === "Tomorrow." ? turn.message : acknowledgment,reason:"Fits conversation"});
+  });
+  for (const [id, text] of [["outcome",outcome],["follow-on",followOn],["question",question]]) {
+    f.channels.receive(message(id!,text!));
+    await f.app.poll();
+  }
+  assert.equal(reviews,draftForFollowOn ? 3 : 2);
+  assert.deepEqual(f.sent.map(({replyTo,text})=>[replyTo,text]),[["outcome",acknowledgment],["question","Tomorrow."]]);
+  assert.equal(f.channels.store.pendingCount(),0);
+  assert.equal(f.ledger.tasks().length,0);
+});
+
+test("Router and its reply reviewer see relevant participants in the source conversation, not another room", async t => {
+  const earlier = "The release was paused pending finance approval.";
+  const decision = "Finance approved the release this morning.";
+  const note = "The checklist is in the release ticket.";
+  const elsewhere = "Unrelated private conversation detail.";
+  const question = "So can we release now?";
+  let reviewed = false;
+  const assertContext = (history: string[] | undefined) => {
+    const all = (history ?? []).join("\n");
+    assert.ok(all.includes(earlier) && all.includes(decision) && all.includes(note));
+    assert.ok(all.indexOf(earlier) < all.indexOf(decision));
+    assert.ok(all.includes('"speaker":"Finance"') && all.includes('"sameSender":false'));
+    assert.ok(!all.includes(elsewhere));
+  };
+  const f = await fixture(t, async (options,turn) => {
+    assert.equal(options.role,"router");
+    if (turn.message !== question) return result("router","",{action:"ignore"});
+    assertContext(turn.history);
+    assert.match(options.guidance??"", /older missing part of the conversation/);
+    return result("router","",{action:"reply",text:"Yes, finance approved."});
+  },undefined,undefined,undefined,async (_options,turn) => {
+    assertContext(turn.history);
+    reviewed = true;
+    return result("reply-review","",{accepted:true,text:turn.message,reason:"Consistent with the conversation"});
+  });
+  for(const entry of [message("paused",earlier),{...message("private",elsewhere),conversationId:"other-room"},
+    {...message("approval",decision,"paused"),senderId:"finance",senderName:"Finance"},
+    {...message("note",note),senderId:"colleague"},message("ready",question)]) {
+    f.channels.receive(entry);
+    await f.app.poll();
+  }
+  assert.equal(reviewed,true);
+  assert.deepEqual(f.sent.map(({replyTo,text})=>[replyTo,text]),[["ready","Yes, finance approved."]]);
 });
 
 for (const informational of [true,false]) test("reply review separates an environment probe from execution and an unfinished action from delivery: "+informational, async t => {
