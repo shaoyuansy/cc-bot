@@ -1441,7 +1441,7 @@ export class CCApplication {
     const directOperation = operatorOperation ?? operationReply;
     const registeredStart = operatorOperation && requestsDeviceStart(this.#deviceClient, operatorOperation.id, entry.message.text);
     if (operatorOperation && registeredStart) {
-      const issued = operatorOperation.work?.operation?.authorization;
+      const issued = operatorOperation.phase === "completed" ? operatorOperation.work?.operation?.authorization : undefined;
       if (issued && Date.parse(issued.expiresAt) > Date.now() || this.#inFlight.has(operatorOperation.id)) {
         await this.#reply(sourceOf(entry), issued
           ? "这次登录确认仍有效，请在原任务里核对。"
@@ -2397,7 +2397,7 @@ export class CCApplication {
         const client = this.#deviceClient;
         if (client && selected && current.sessions.work && current.operationGoal &&
           requestsDeviceStart(client, current.id, message)) {
-          const prior = current.work?.operation?.authorization;
+          const prior = current.phase === "completed" ? current.work?.operation?.authorization : undefined;
           const active = prior && Date.parse(prior.expiresAt) > Date.now();
           const start = active || !this.#accountHolderRoute(current) ? undefined :
             await startDeviceClient(client, this.#options.abortController?.signal);
@@ -2414,7 +2414,8 @@ export class CCApplication {
           workResult = {sessionId:current.sessions.work, output:undefined, usage:{inputTokens:0,outputTokens:0},durationMs:0,
             text:explanation + "\n<operation-checkpoint>" + JSON.stringify(operation) + "</operation-checkpoint>",
             toolReceipts:challenge ? [{id:challenge.id,tool:"RegisteredDeviceClient",outcome:"tool-returned",
-              userHandoffFingerprint:handoffFingerprint(challenge.authorization)}] :
+              userHandoffFingerprint:handoffFingerprint(challenge.authorization),deviceChallenge:{origin:client.origin,
+                observedAt:challenge.observedAt,expiresAt:challenge.authorization.expiresAt,source:"official-client-output"}}] :
               [{id:randomUUID(),tool:"RegisteredDeviceClient",outcome:"tool-error"}]};
         } else workResult = await this.#role("work", {
           objective: current.operationGoal
@@ -2465,6 +2466,21 @@ export class CCApplication {
         if (finishStandalone) finishStandalone(wait?.kind === "person" ? wait.checkAt : undefined);
       }
     });
+  }
+
+  #deviceChallengeEvidence(work: Task["work"]): string[] {
+    const challenge = work?.operation?.authorization;
+    const receipt = challenge && work?.toolReceipts?.find(item =>
+      item.id === work.operation?.receiptId && item.tool === "RegisteredDeviceClient" &&
+      item.outcome === "tool-returned" && item.userHandoffFingerprint === handoffFingerprint(challenge));
+    const observation = receipt?.deviceChallenge;
+    if (!challenge || !observation || observation.expiresAt !== challenge.expiresAt ||
+      new URL(challenge.verificationUrl).origin !== observation.origin) return [];
+    return ["Direct host observation of the registered official client (not a model report or a capability probe): " +
+      JSON.stringify({...observation,returnedOfficialVerificationUrl:true,preservedFullQuery:true,
+        returnedUserFacingCode:true,sameProcessOutput:true,authenticatedOriginatingTaskSurface:true,
+        privateAccountHolderRouteVerifiedAtStart:true,authenticatedSessionVerified:false}) +
+      ". The host matched both exact output fields to this attempt and supplies them at delivery; raw values are deliberately omitted from result review. Review whether the observed pending confirmation is the right next step. This is not a claim of logged-in state."];
   }
 
   async #finishWork(task: Task, traceId?: string, dueReview?: Extract<DueNotice, {kind:"interruption"}>) {
@@ -2557,7 +2573,8 @@ export class CCApplication {
             ...(current.operationGoal || work.operation?.authorization ? [
               "Required operation outcome: " + (current.operationGoal ?? "verified"),
               "Recorded operation checkpoint (host matched any positive stage to a native tool result; check its semantics independently): " + JSON.stringify(operationSummary(work.operation)),
-              "Observed native tool receipts for that candidate: " + JSON.stringify(work.toolReceipts ?? [])
+              "Observed native tool receipts for that candidate: " + JSON.stringify(work.toolReceipts ?? []),
+              ...this.#deviceChallengeEvidence(work)
             ] : []),
             "Work result to verify: " + work.result
           ]
@@ -2871,6 +2888,7 @@ export class CCApplication {
             ? "Preserve the exact client-displayed user code and the instruction to compare it with the originating task page before approving."
             : "Preserve its user-facing confirmation code; do not include client credentials or ask for a code in reply.")] : []),
         ...(deadline ? ["Preserve the stated deadline: " + deadline] : []),
+        ...(accountHolderAuthorization ? this.#deviceChallengeEvidence(task?.work) : []),
         ...(task?.operationGoal ? ["Required operation outcome: " + task.operationGoal, "Recorded operation checkpoint: " + JSON.stringify(operationSummary(task.work?.operation))] : []),
         ...(task?.work ? ["Lead's recorded result (claims must stay within its evidence): " + task.work.result] : []),
         ...(task?.work?.toolReceipts ? ["Host-observed native tool receipts for that Lead result (not provider outcomes): " + JSON.stringify(task.work.toolReceipts)] : []),

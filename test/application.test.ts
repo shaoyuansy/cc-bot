@@ -78,6 +78,7 @@ test("a registered device client starts from the original task without another L
     if (options.role==="review") {
       ++review;
       assert.ok(turn.evidence?.some(x=>x.includes("RegisteredDeviceClient")));
+      assert.ok(turn.evidence?.some(x=>x.includes('"sameProcessOutput":true') && x.includes('"authenticatedSessionVerified":false')));
       assert.ok(!turn.evidence?.some(x=>x.includes(code)));
       return result("review","",{accepted:true,reason:"Official client issued a real fixture challenge, not a completed login.",finalApproved:false});
     }
