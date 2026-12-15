@@ -799,6 +799,7 @@ export class TaskLedger {
         task.review = { eventId: event.id, requirements: event.requirements, requirementEventId: task.requirementEventId, sessionId: event.sessionId, accepted: event.accepted, reason: event.reason,
           ...(event.accepted && event.artifact && { artifact: event.artifact }),
           ...(event.accepted && finalApproved !== undefined && { finalApproved }),
+          ...(event.accepted && event.authorizationHandoffApproved !== undefined && { authorizationHandoffApproved: event.authorizationHandoffApproved }),
           ...(event.accepted && finalApproved && event.requesterReply && { requesterReply: event.requesterReply }), at };
         if (task.interruption?.reason === "unreviewed-result") task.interruption = undefined;
         return;

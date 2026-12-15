@@ -241,6 +241,7 @@ type LeadMessage = {kind:typeof leadMessageKinds[number]; action:"observe"|"repl
 const reviewSchema = {
   type: "object", required: ["accepted", "reason", "finalApproved"],
   properties: { accepted: { type: "boolean" }, reason: { type: "string" }, artifact: artifactSchema,
+    authorizationHandoffApproved: { type: "boolean", description: "Approve the exact host-rendered authorization-only message for its verified private recipient, based on the observed official challenge. This is independent outward review, not evidence of sign-in. Set true only when the supplied draft template and scope are appropriate." },
     finalApproved: { type: "boolean", description: "True only if the whole task is done and the Lead result, or the supplied requesterReply, is ready to send. Never true for interim evidence, assistance or a blocked task." },
     requesterReply: { type: "string", description: "When the finished result is correct but the Lead included private verification notes, provide just the approved requester-facing result here. Do not include internal paths, file line numbers, connector message IDs, tool output or review traces. Omit for an already clean result or for interim work." } },
   additionalProperties: false
@@ -1146,6 +1147,8 @@ export class CCApplication {
     const followUpId = task.followUp?.eventId;
     const receipt = this.ledger.receipt(notice.plan.receiptId);
     const request = receipt?.assistance;
+    const authorizationRequester = request?.authorizationRequester ?? (receipt && this.ledger.events(task.id).some(event =>
+      event.kind === "work-complete" && event.id + ":assistance" === receipt.id && event.operation?.authorization) ? receipt.source : undefined);
     const sent = receipt && this.channels.store.receipt(receipt.id);
     const recipientName = request?.recipientName ?? (request && receipt?.recipientId
       ? this.channels.store.conversationMessages(request.channel, request.conversationId, 0, 100).items
@@ -1181,6 +1184,13 @@ export class CCApplication {
     const observed = [...candidates.values()]
       .sort((a,b) => Number(localReplyTo(b) === receipt?.messageId) - Number(localReplyTo(a) === receipt?.messageId) || b.occurredAt - a.occurredAt)
       .slice(0, 24);
+    const directConfirmation = !!authorizationRequester && observed.some(row => localReplyTo(row) === receipt?.messageId);
+    if (authorizationRequester && !directConfirmation) {
+      const source = request && inConversation(request, authorizationRequester) ? authorizationRequester : task.source;
+      await this.#reportAssistanceBlocker(task, "这轮授权已过期，没拿到登录成功的结果。要继续的话，重新发起一次就行。",
+        notice.id, notice.id, "Authorization expired without a verified sign-in.", undefined, notice, source, !!task.sessions.work);
+      return;
+    }
     const facts = observed.map(row => "Assistance response candidate: " + JSON.stringify({
       source: {channel:row.channel, conversationId:row.conversationId, messageId:row.messageId},
       occurredAt: new Date(row.occurredAt).toISOString(), directlyQuotesRequest: localReplyTo(row) === receipt?.messageId,
@@ -1206,6 +1216,12 @@ export class CCApplication {
       this.#startWork(current, decision.instruction, undefined, undefined, notice.id,
         undefined, undefined, [], notice, undefined, facts);
     } else {
+      if (authorizationRequester) {
+        await this.#reportAssistanceBlocker(current, "这轮授权已过期，没拿到登录成功的结果。要继续的话，重新发起一次就行。",
+          notice.id, notice.id, "Authorization expired without a verified sign-in.", undefined, notice,
+          request && inConversation(request, authorizationRequester) ? authorizationRequester : task.source, owner);
+        return;
+      }
       const shortTime = this.#acceptanceTimeLabel(notice.plan.checkAt, Date.now());
       const root = request?.blockingReason?.trim();
       const expected = request?.expectedReply?.trim();
@@ -2202,7 +2218,8 @@ export class CCApplication {
     const priorSend = this.channels.store.receipt(operation);
     const requestedFrom = task.work?.responseRequest?.source;
     const reviewSource = request.accountHolderAuthorization && requestedFrom && inConversation(target, requestedFrom) ? requestedFrom : renewedFrom ?? source;
-    const outgoing = deadline && !priorSend && (!existing || existing.outcome === "unknown")
+    const reviewedAuthorization = !!handoff && request.accountHolderAuthorization && task.review?.authorizationHandoffApproved === true;
+    const outgoing = deadline && !priorSend && !reviewedAuthorization && (!existing || existing.outcome === "unknown")
       ? await this.#reviewOutgoing(task, reviewSource, draft, "assistance", traceId, deadline,
         request.accountHolderAuthorization ? handoff?.presentation ?? "private-message" : undefined)
       : priorSend?.sentText ?? draft;
@@ -2236,6 +2253,7 @@ export class CCApplication {
       id: operation, taskId: task.id, source, outcome: deadline ? "unknown" : "failed", purpose: "assistance", recipientId,
       assistance: existing?.assistance ?? { channel, conversationId, nextStep: nextStep.trim(), checkAt: deadline,
         requestedAt: new Date().toISOString(), requestText: outgoing,
+        ...(request.accountHolderAuthorization && handoff && {authorizationRequester: reviewSource}),
         ...(request.expectedReply?.trim() && {expectedReply: request.expectedReply.trim()}),
         ...(request.blockingReason?.trim() && {blockingReason: request.blockingReason.trim()}),
         ...(request.recipientName?.trim() && {recipientName: request.recipientName.trim()}), ...(owner && {ownerRef}) }
@@ -2549,8 +2567,15 @@ export class CCApplication {
           event => event.kind === "work-complete" && !!event.operation?.authorization) : undefined;
         const previousChallenge = historicalAttempt?.kind === "work-complete" ? historicalAttempt.operation?.authorization : undefined;
         const priorAttempt = previousChallenge ? Date.parse(previousChallenge.expiresAt) > Date.now() ? "active" : "expired" : "none";
-        const operationInput = (inputs.length ? inputs.at(-1) : responseRequest && linkedRequest(responseRequest.source));
-        const continuation = !!operationInput && this.#routeContext(operationInput).assistanceTask?.id === current.id;
+        const latestRequirement = current.requirementSources?.at(-1);
+        const operationInput = inputs.at(-1) ?? (latestRequirement && linkedRequest(latestRequirement)) ?? (responseRequest && linkedRequest(responseRequest.source));
+        const explicitConfirmation = !!operationInput && this.#routeContext(operationInput).assistanceTask?.id === current.id;
+        const issuedForInput = !!previousChallenge && historicalAttempt?.kind === "work-complete" &&
+          (!operationInput || !!historicalAttempt.responseRequest && historicalAttempt.responseRequest.sequence === operationInput.sequence);
+        const dueConfirmation = due?.kind === "follow-up" && due.plan.kind === "person" &&
+          (!!this.ledger.receipt(due.plan.receiptId)?.assistance?.authorizationRequester ||
+            !!previousChallenge && historicalAttempt?.id + ":assistance" === due.plan.receiptId);
+        const continuation = explicitConfirmation || issuedForInput || dueConfirmation;
         const requestPhase = continuation ? "confirmation" : operationInput ? "new-input" : "internal";
         const freshAfterExpiry = !!current.operationGoal && requestPhase === "new-input" && priorAttempt === "expired";
         if (freshAfterExpiry && operationInput && operationInputSequence !== operationInput.sequence) {
@@ -2683,6 +2708,8 @@ export class CCApplication {
       ...[...(row.source ? [row.source] : []), ...(row.requirementSources ?? [])].map(ref =>
         JSON.stringify([ref, readSource(ref)?.message.revision ?? null]))]);
     const requirements = requirementsKey(current);
+    const challengeEvidence = this.#deviceChallengeEvidence(work);
+    const challengeCanBeApproved = challengeEvidence.length > 0 && !!this.#accountHolderRoute(current);
     const staleReview = () => {
       const row = this.ledger.task(task.id);
       if (row?.phase !== "running" || row.candidateEventId !== work.eventId || row.followUp) return;
@@ -2755,19 +2782,20 @@ export class CCApplication {
               "Required operation outcome: " + (current.operationGoal ?? "verified"),
               "This candidate’s operation checkpoint (not the state of an earlier attempt; validate it against this candidate’s native receipts): " + JSON.stringify(operationSummary(work.operation)),
               "Observed native tool receipts for that candidate: " + JSON.stringify(work.toolReceipts ?? []),
-              ...this.#deviceChallengeEvidence(work)
+              ...challengeEvidence,
+              ...(challengeCanBeApproved ? ["The host has bound the private account-holder route. The fixed message asks the user to open the official confirmation URL, compare the current user-facing code (with the initiating client when required), confirm personally, and reply without returning the code. The host inserts only the observed fields. This is an authorization notification, not a verified sign-in."] : [])
             ] : []),
             "Work result to verify: " + work.result
           ]
         };
-        const reviewOptions = { taskId: task.id, traceId, schema: reviewSchema, guidance: reviewGuide, resume, receivedSessionEventId,
+        const reviewOptions = { taskId: task.id, traceId, schema: challengeCanBeApproved ? { ...reviewSchema, required: [...reviewSchema.required, "authorizationHandoffApproved"] } : reviewSchema, guidance: challengeCanBeApproved ? "Evaluate only the pending official authorization handoff. The host matched the exact provider fields to one native tool result and bound the recipient to the verified private conversation. Independently judge whether this authorization is requested, current, and safe to send using the supplied template. Do not claim authentication completed; return accepted and authorizationHandoffApproved only for the appropriate pending handoff, with finalApproved false. There is no code, data investigation, or artifact to delegate; make this one evidence-based decision without another role or tool." : reviewGuide, resume, receivedSessionEventId,
           handoff: interruptedCandidate ? undefined : { taskId: task.id, sessionId: work.sessionId, from: "work" as const } };
         const review = await this.#role("review", reviewTurn, reviewOptions).catch((error: unknown) => {
           if (interruptedCandidate || !(error instanceof RoleRunError) || error.code !== "peer-not-received" ||
               this.ledger.event(receivedSessionEventId) || !currentResult()) throw error;
           return this.#role("review", reviewTurn, { ...reviewOptions, resume: undefined });
         });
-        const verdict = review.output as { accepted: boolean; reason: string; artifact?: WorkArtifact; finalApproved?: boolean; requesterReply?: string };
+        const verdict = review.output as { accepted: boolean; reason: string; artifact?: WorkArtifact; finalApproved?: boolean; authorizationHandoffApproved?: boolean; requesterReply?: string };
         // A rejection can only trigger rework, which reads the latest request. An approval
         // never applies to requirements that arrived after this review was started.
         if (!currentResult(!verdict.accepted) || dueReview && !this.ledger.currentDueTask(dueReview)) return;
@@ -2775,6 +2803,7 @@ export class CCApplication {
         const reviewed = { kind: "review" as const, sessionId: review.sessionId, accepted: verdict.accepted,
           reason: verdict.reason, artifact: verdict.accepted ? verdict.artifact : undefined, workEventId: work.eventId,
           requirements,
+          authorizationHandoffApproved: challengeCanBeApproved ? verdict.authorizationHandoffApproved : undefined,
           finalApproved: verdict.accepted ? meetsOperationGoal(current.operationGoal,work.operation) ? verdict.finalApproved : false : undefined,
           requesterReply: verdict.accepted && verdict.finalApproved && typeof verdict.requesterReply === "string"
             ? requesterReadyText(verdict.requesterReply) || undefined : undefined };
@@ -2836,6 +2865,10 @@ export class CCApplication {
     }
     if (work.operation?.authorization && judged.source) {
       const challenge = work.operation.authorization;
+      if (judged.review?.authorizationHandoffApproved === false) {
+        this.ledger.record(task.id, {kind:"interrupted",reason:"reply-review-rejected",detail:judged.review.reason ?? "Authorization handoff not independently approved."});
+        return;
+      }
       const request = work.responseRequest;
       if (request && readSource(request.source)?.sequence !== request.sequence) {
         staleReview();

@@ -107,13 +107,13 @@ for (const scenario of ["private", "unreachable", "expired"] as const) {
 }
 
 for (const presentation of ["private-message", "originating-client"] as const) {
-test("official user challenge survives the Lead/Review handoff: " + presentation, { timeout: 5000 }, async t => {
+for (const onTime of [true, false]) test("official user challenge survives the Lead/Review handoff: " + presentation + ", confirmed=" + onTime, { timeout: 5000 }, async t => {
   const start = "Start and verify official login using my account.";
   const authorization = {
     verificationUrl:"https://example.test/confirm/?client=cli#approve",userCode:"FIXTURE-A9",
     expiresAt:new Date(Date.now()+600000).toISOString(),presentation
   };
-  let dispositionTurns=0, verifyCalls=0, taskId="";
+  let dispositionTurns=0, verifyCalls=0, taskId="", authorizationReplyReviews=0;
   const confirmation="I approved on the provider page";
   const receiptId="toolu_official_user_info";
   const staleApproach="Do not relay any user code; ask them to use the server terminal.";
@@ -127,7 +127,7 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
       assert.ok(turn.evidence?.some(e=>e.includes('"accountHolderHandoff":true')));
       assert.ok(!turn.evidence?.some(e=>e.includes(authorization.userCode)));
       assert.ok(turn.evidence?.some(e=>e.includes('"source":"native-tool-output"') && e.includes('"sameProcessOutput":true')));
-      return result("review","",{accepted:true,reason:"Issued a user challenge; login not yet verified.",finalApproved:false});
+      return result("review","",{accepted:true,reason:"Issued a user challenge; login not yet verified.",finalApproved:false,authorizationHandoffApproved:true});
     }
     if(turn.objective.includes("interim verdict")) { dispositionTurns++; return result("wrong"); }
     if(turn.message===confirmation) {
@@ -150,7 +150,7 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
       stage:"started",nextOwner:"requester",nextStep:"Confirm on the official page.",receiptId,authorization
     })+"</operation-checkpoint>");
   },undefined,undefined,undefined,async(_options,turn)=>{
-    if(turn.message.includes(authorization.userCode)) assert.ok(turn.message.includes(authorization.verificationUrl));
+    if(turn.message.includes(authorization.userCode)) authorizationReplyReviews++;
     return result("reply-review","",{accepted:true,text:turn.message,reason:"Approved exact handoff"});
   },actor=>actor==="operator"?{channel:"fixture",conversationId:"operator-dm",recipientId:actor}:undefined);
   f.channels.receive(message("explicit-login",start));
@@ -162,6 +162,7 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
   assert.ok(drafts[0]!.text.includes(authorization.userCode));
   if(presentation==="originating-client") assert.match(drafts[0]!.text,/核对同一个码/u);
   assert.equal(dispositionTurns,0);
+  assert.equal(authorizationReplyReviews,0,"the independent native result review already approved the exact private authorization handoff");
   assert.equal(task.followUp?.plan.kind,"person");
   assert.equal(task.followUp?.plan.checkAt,authorization.expiresAt);
   const {api}=createWebAPI({app:f.app,channels:f.channels,ledger:f.ledger,history:{leadExecutionMilliseconds:()=>null},dataDir:".",workspace:".",knowledge:{skillsDir:"."},adapters:[],options:{}} as unknown as Parameters<typeof createWebAPI>[0]);
