@@ -25,7 +25,7 @@ export function requestsDeviceStart(client: Client | undefined, taskId: string, 
   return client?.taskId === taskId && client.commands.some(command => key(command) === key(text));
 }
 
-type Started = { id: string; authorization: AuthorizationHandoff; stop(): void };
+type Started = { id: string; observedAt: string; authorization: AuthorizationHandoff; stop(): void };
 type StartResult = Started | { reason: "client-not-found" | "client-exited" | "invalid-challenge" | "no-challenge" };
 
 export async function startDeviceClient(client: Client, signal?: AbortSignal): Promise<StartResult> {
@@ -63,8 +63,9 @@ export async function startDeviceClient(client: Client, signal?: AbortSignal): P
       settled = true;
       buffer = "";
       clearTimeout(readyBy);
-      resolve({id:randomUUID(),authorization:{verificationUrl:url,userCode:code,
-        expiresAt:new Date(Date.now() + client.validitySeconds * 1000).toISOString(),presentation:"originating-client"},stop});
+      const observedAt=Date.now();
+      resolve({id:randomUUID(),observedAt:new Date(observedAt).toISOString(),authorization:{verificationUrl:url,userCode:code,
+        expiresAt:new Date(observedAt + client.validitySeconds * 1000).toISOString(),presentation:"originating-client"},stop});
     }
     for (const stream of [child.stdout, child.stderr]) stream.setEncoding("utf8").on("data", receive);
     child.once("error", error => fail((error as NodeJS.ErrnoException).code === "ENOENT" ? "client-not-found" : "client-exited"));
