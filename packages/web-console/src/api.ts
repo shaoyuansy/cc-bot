@@ -81,7 +81,7 @@ export interface Message {
   failure?: {reason: string; code?: string};
   timing?: MessageTiming;
   compaction?: {mode?: 'foreground' | 'background'; tokensBefore?: number; tokensAfter?: number; summaryHidden?: boolean};
-  kind?: string; nativeTool?: boolean; workRole?: WorkRole; toolName?: string; callId?: string; isError?: boolean; redacted?: boolean; truncated?: boolean; resourceContent?: boolean; skillName?: string; editDiff?: boolean;
+  kind?: string; nativeSessionId?: string; nativeTool?: boolean; workRole?: WorkRole; toolName?: string; callId?: string; isError?: boolean; redacted?: boolean; truncated?: boolean; resourceContent?: boolean; skillName?: string; editDiff?: boolean;
   detailState?: 'empty' | 'withheld' | 'not-recorded';
   source?: MessageSource; textTotal?: number; textNextOffset?: number | null;
 }

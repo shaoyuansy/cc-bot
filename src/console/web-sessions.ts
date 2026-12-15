@@ -10,13 +10,13 @@ const toolCallLookback = 64 * 1024;
 type Detail = {
   id: string; role: "user" | "assistant" | "tool"; text: string; createdAt?: string;
   kind?: string; toolName?: string; callId?: string; isError?: boolean;
-  requestId?: string; nativeTool?: true; originLabel?: string;
+  requestId?: string; nativeTool?: true; originLabel?: string; nativeSessionId?: string; status?: "stop";
   source?: { sessionId: string; entryId: string; callId: string };
   detailState?: "not-recorded" | "empty" | "withheld";
 };
 type NativeRow = {
   uuid?: string; type?: string; sessionId?: string; timestamp?: string; isSidechain?: boolean;
-  message?: { content?: string | {type: string; text?: string; id?: string; name?: string; tool_use_id?: string; is_error?: boolean; input?: unknown; content?: unknown}[] };
+  message?: { stop_reason?: string; content?: string | {type: string; text?: string; id?: string; name?: string; tool_use_id?: string; is_error?: boolean; input?: unknown; content?: unknown}[] };
 };
 const entity = (s: string) => s.replace(/&(amp|lt|gt);/g, (_, key: "amp"|"lt"|"gt") => ({ amp: "&", lt: "<", gt: ">" })[key]);
 const safeText = (s: string) => s
@@ -187,6 +187,7 @@ function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls:
     ? { originLabel: value ? resolveOrigin(value) : "来源未记录" } : {};
   if (!row.uuid || row.isSidechain || !row.message) return [];
   const content = row.message.content;
+  const nativeTurn = { nativeSessionId: row.sessionId };
   if (row.type === "user" && typeof content === "string") {
     const payload = /^<turn>\s*[\s\S]*?<message>([\s\S]*?)<\/message>/.exec(content)?.[1];
     const objective = /^<turn>\s*(?:<role>[^<]+<\/role>\s*)?<objective>([^<]*)<\/objective>/.exec(content)?.[1] ?? "";
@@ -197,7 +198,7 @@ function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls:
           if (entry?.position !== index + 1 || typeof entry.text !== "string" || typeof entry.source?.messageId !== "string") return [];
           const text = safeText(entry.text);
           const requestId = entry.source.channel === "web" && uuid.test(entry.source.messageId) ? entry.source.messageId : undefined;
-          return text ? [{ id: row.uuid + ":" + index, role: "user", text, createdAt, ...originLabel(channelOrigin(entry.source)), ...(requestId && { requestId }) }] : [];
+          return text ? [{ id: row.uuid + ":" + index, role: "user", text, createdAt, ...nativeTurn, ...originLabel(channelOrigin(entry.source)), ...(requestId && { requestId }) }] : [];
         });
       } catch {}
       return [];
@@ -220,14 +221,15 @@ function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls:
     const id = role === "router" && origin && origin.kind !== "channel"
       ? "notice:" + createHash("sha256").update(row.sessionId + ":" + origin.kind + ":" + origin.noticeId).digest("hex")
       : row.uuid;
-    return text ? [{ id, role: "user", text, createdAt, ...originLabel(origin), ...(requestId && { requestId }) }] : [];
+    return text ? [{ id, role: "user", text, createdAt, ...nativeTurn, ...originLabel(origin), ...(requestId && { requestId }) }] : [];
   }
   if (!Array.isArray(content)) return [];
   return content.flatMap((block, number): Detail[] => {
     const id = row.uuid + ":" + number;
     if (row.type === "assistant" && block.type === "text" && typeof block.text === "string") {
       const text = safeText(block.text);
-      return text ? [{ id, role: "assistant", text, createdAt }] : [];
+      return text ? [{ id, role: "assistant", text, createdAt, ...nativeTurn,
+        ...(row.message?.stop_reason === "end_turn" && { status: "stop" as const }) }] : [];
     }
     if (row.type === "assistant" && block.type === "tool_use" && block.name && block.id) {
       const name = names(block.name);
