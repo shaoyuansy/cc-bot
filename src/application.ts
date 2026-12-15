@@ -3160,7 +3160,9 @@ export class CCApplication {
     const scope = { taskId: task.id, traceId, reviewDisposition: true };
     const actionable = (decision: Decision | undefined): boolean => {
       if (!decision) return false;
-      if (decision.action === "reply") return canDeliverOperation && verdict.finalApproved !== false && !!source && (!!decision.text?.trim() || judged.resultDelivery?.kind === "artifact" || !!decision.artifact);
+      if (decision.action === "reply") return !!source && (canDeliverOperation && verdict.finalApproved !== false
+        ? !!decision.text?.trim() || judged.resultDelivery?.kind === "artifact" || !!decision.artifact
+        : verdict.finalApproved === false && !!decision.text?.trim());
       if (decision.action === "work") return !!decision.instruction?.trim();
       if (decision.action === "follow_up") return !!decision.followUp;
       if (decision.action === "assist") return !!source && !!decision.assistance;
@@ -3176,7 +3178,7 @@ export class CCApplication {
         return this.#askRouter<Decision>(input, peer, scope);
       const output = await this.#role("work", {
         ...input, task: task.id,
-        objective: "As the original task Lead, act on the independent Review's interim verdict. Do not deliver this as final or redo the review. Fix internal evidence transfer yourself; never ask the requester to provide logs or grant access merely because Review could not see evidence from a query the Lead already ran. Ask only for a specific missing external input that is actually needed and cannot be obtained through existing authorized access. Continue the task, request named assistance, wait for a real dependency, or record a truthful blocked closure. For an external blocked closure, supply the exact requester-facing reply in text, based on the current findings, and do not reuse a previous attempt’s outcome. Use follow_up with optional text for requested interim status. " + diagnosisGuide + " " + input.objective
+        objective: "As the original task Lead, act on the independent Review's interim verdict. Do not deliver this as final or redo the review. Fix internal evidence transfer yourself; never ask the requester to provide logs or grant access merely because Review could not see evidence from a query the Lead already ran. Ask only for a specific missing external input that is actually needed and cannot be obtained through existing authorized access. Continue the task, request named assistance, wait for a real dependency, or record a truthful blocked closure. If the requester asked to stop and report the gap, choose close and put the exact requester-facing text in text. Use reply for factual interim findings that do not close the task. Base the wording on this round, not an earlier attempt. Use follow_up with optional text for requested interim status. " + diagnosisGuide + " " + input.objective
       }, { ...scope, resume: work.sessionId, handoff: peer, readOnlyProgress: true, schema: reviewDispositionSchema });
       return singleRouterDecision(output.output);
     };
@@ -3234,6 +3236,14 @@ export class CCApplication {
     if (!approvedDelivery && !recordedDecision) this.ledger.record(task.id, {kind:"review-disposition", workEventId:work.eventId, reviewId, requirements, decision:delivery});
     const mode = latest.resultDelivery?.kind;
     const wantsFile = mode === "artifact" || (!mode && delivery.artifact !== undefined);
+    if (delivery.action === "reply" && source && verdict.finalApproved === false) {
+      const text = requesterReadyText(delivery.text ?? "");
+      if (text) {
+        await this.#reply(source,text,work.eventId + ":round-outcome",latest,false,undefined,traceId,undefined,undefined,false,false,
+          ["Current independently reviewed round: " + verdict.reason, "The Lead is reporting the current findings, not delivering a completed operation."],false,latest,true);
+      }
+      return;
+    }
     if (delivery.action === "reply" && source && (delivery.text || wantsFile)) {
       const reviewed = latest.review.artifact;
       const currentWorkFile = reviewed && work.artifact?.name === reviewed.name && work.artifact.kind === reviewed.kind;
