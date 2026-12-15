@@ -169,7 +169,7 @@ const controlTargetSchema = {
   additionalProperties: false
 };
 
-type RouteContext = { candidates: Task[]; exact: Task[]; quote: Task[]; assistanceTask?: Task; accountContinuation?: Task; turn: Turn };
+type RouteContext = { candidates: Task[]; exact: Task[]; quote: Task[]; assistanceTask?: Task; operatorOperation?: Task; accountContinuation?: Task; turn: Turn };
 
 type QueuedBatchWork = { task: Task; requests: { entry: InboxEntry; instruction: string }[] };
 
@@ -1398,7 +1398,7 @@ export class CCApplication {
         ...(accountRequest && !accountContinuation ? ["The current message requests a login with the requester’s own account. Use earlier same-sender messages to identify the service or ask which service they mean; do not reject the account generically."] : []),
       ...(candidates.some(task => task.work?.permissionDenials?.length) ? [workPermissionEvidence] : []),
         requestReference(entry), this.#replyFacts(entry), ...recipients, ...this.#outboundEvidence(source, localReplyTo(entry.message))] };
-    return { candidates, exact, quote, assistanceTask, accountContinuation, turn };
+    return { candidates, exact, quote, assistanceTask, operatorOperation: explicit?.operationGoal ? explicit : undefined, accountContinuation, turn };
   }
 
   async #planBatch(batch: readonly InboxEntry[], context: readonly RouteContext[]): Promise<Map<number, Decision>> {
@@ -1430,8 +1430,19 @@ export class CCApplication {
 
   async #routeEntry(entry: InboxEntry, planned?: Decision, started?: ReadonlySet<string>,
     context = this.#routeContext(entry), workBatch?: Map<string, QueuedBatchWork>) {
-    const { candidates, exact, quote, assistanceTask, accountContinuation, turn } = context;
+    const { candidates, exact, quote, assistanceTask, operatorOperation, accountContinuation, turn } = context;
     const traceId = traceOf(entry);
+    // Selecting the task in its authenticated Work page already establishes its owner.
+    // The Lead interprets the new input; Router does not re-decide or refuse for it.
+    const operationReply = assistanceTask?.work?.operation?.authorization ? assistanceTask : undefined;
+    const directOperation = operatorOperation ?? operationReply;
+    if (directOperation) return this.#applyDecision(entry, candidates, {
+      action: "work", taskId: directOperation.id,
+      ...(operationReply && {operationGoal:"verified"}),
+      instruction: operationReply
+        ? "The person replied to the exact issued confirmation. Verify the existing operation if they confirmed; a reply is not proof of completion. Do not initiate a new operation without a new request."
+        : "Handle the latest operator message directly on this selected task. If it asks for action, act within the existing authorized scope. If it asks for information, answer without starting or repeating the operation."
+    }, workBatch);
     if (accountContinuation) return this.#applyDecision(entry, candidates, {
       action: "work", taskId: accountContinuation.id, operationGoal: "verified",
       instruction: "Continue the identified authorization task. Check and prepare the service's official sign-in for this requester within the original task scope. Do not sign in for the user or treat written consent as a completed login. If the user must confirm, tell them the exact next step; verify the resulting session and access before claiming success. Do not send sign-in challenges or credentials to a group or to a different task origin. " + userAuthorizationGuide
@@ -2354,7 +2365,7 @@ export class CCApplication {
         const previous = current.work;
         const artifact = previous?.artifact && await this.#artifact(task.id, previous.artifact);
         const carriedRequirements = [
-          ...(original && inputs.length > 0 && !activeSequences.has(original.sequence)
+          ...(original && (inputs.length > 0 || priorUpdates.length > 0) && !activeSequences.has(original.sequence)
             ? ["Original task request: " + original.message.text] : []),
           ...priorUpdates.map(entry => "Recorded requirement update: " + entry.message.text)
         ];
@@ -2367,7 +2378,7 @@ export class CCApplication {
         ] : [];
         const message = inputs.length > 1
           ? JSON.stringify(inputs.map(({ message }, i) => ({ position: i + 1, text: message.text })))
-          : inputs[0]?.message.text ?? original?.message.text ?? task.title;
+          : inputs[0]?.message.text ?? [...priorUpdates].sort((a,b)=>b.sequence-a.sequence)[0]?.message.text ?? original?.message.text ?? task.title;
         workResult = await this.#role("work", {
           objective: current.operationGoal
             ? "Carry out the latest authorized requester goal in this task using the actual provider-supported steps. Required operation outcome: " +
@@ -2550,6 +2561,32 @@ export class CCApplication {
     const reviewId = verdict.eventId ?? work.eventId + ":legacy-review:" + verdict.at;
     const handoff = { taskId: task.id, sessionId: verdict.sessionId };
     if (!verdict.accepted) {
+      if (judged.operationGoal && work.operation?.stage === "not-started") {
+        const events = this.ledger.events(task.id);
+        const stalledRuns = new Set(events.flatMap(e => e.kind === "work-complete" && e.operation?.stage === "not-started" &&
+          e.operation.nextOwner === work.operation?.nextOwner ? [e.id] : []));
+        // Successful diagnostics are not action progress. A new requirement, actual
+        // start, or change of who can advance the operation breaks this sequence.
+        const repeated = events.filter(e => e.kind === "review" && !e.accepted && e.requirements === requirements &&
+          e.workEventId && stalledRuns.has(e.workEventId)).length;
+        if (repeated >= 2) {
+          const latest = currentResult(true);
+          if (latest) {
+            const nextStep = work.operation.nextStep;
+            const lastInput = latest.requirementSources?.at(-1);
+            const boundOperatorInput = lastInput && readSource(lastInput)?.message.operatorTaskInput?.taskId === latest.id;
+            try {
+              await this.#reportAssistanceBlocker(latest,
+                "这一步还没启动。要继续，先解决这个卡点：" + nextStep,
+                work.eventId + ":no-operation-progress", traceId, nextStep, undefined, undefined,
+                boundOperatorInput ? lastInput : undefined);
+            } catch {
+              if (currentResult(true)) this.ledger.record(task.id, {kind:"close", reason:nextStep});
+            }
+          }
+          return;
+        }
+      }
       this.#startWork(judged, "Address this review in the original task Lead. Apply the latest requirements. Fix only the missing condition that still applies and verify it. Keep previously verified work. For missing query evidence, recover the prior tool response or reviewed artifact and hand it over privately. If unavailable, report the supported findings and the gap; do not run the same query without a new reason or ask the requester for access already used. Review finding: " + verdict.reason, handoff, undefined, traceId,
         undefined, undefined, [], undefined, work.progressRequest);
       return;
