@@ -234,7 +234,7 @@ const reviewSchema = {
 
 const approvalEvidenceGuide = "Separate verified tool permission denials, pending approval requests, and blockers mentioned only in a Work report. A denial is not a pending request. Review acceptance of a partial report is not proof of its unverified claims. If no actual actionable approval link or request ID exists, never ask the requester to look for an approval screen or record. Report the specific blocked scope and any verified findings separately. Continue safe independent read-only checks within the task's authorization; do not repeat a denied action or use another tool to perform that same action. If someone reports that access changed and asks you to check again, compare the current Bot runtime facts with what they changed. A past denial cannot prove present access; verify a distinct, harmless operation relevant to the task with an already authorized native read when available. Continue the same task with independent unblocked steps. If the requested scope still cannot be tested, state exactly which scope is unverified; do not claim it is either fixed or permanently blocked.";
 
-const focusedReplyGuide = "Use first person for your own actions in outward replies: say I or 我, not the Bot, Bot, or the assistant. Answer the current question, not the whole thread. If someone asks what is missing, lead with the concrete blocker: distinguish a missing link, a missing identity, a missing permission, and missing data. Say what is already available only when it rules out a misunderstanding. For a confirmation question, answer yes, no, or the exact correction first. When someone can unblock it, name one actionable ask. Usually one or two short sentences are enough for a narrow question. Do not repeat prior findings or list downstream checks, fallback options, or internal process unless asked or needed to act. Do not claim access was denied if the Bot has only been unable to verify its authorization.";
+const focusedReplyGuide = "Answer the current question, not the whole thread. If someone asks what is missing, lead with the concrete blocker: distinguish a missing link, a missing identity, a missing permission, and missing data. Say what is already available only when it rules out a misunderstanding. For a confirmation question, answer yes, no, or the exact correction first. When someone can unblock it, name one actionable ask. Usually one or two short sentences are enough for a narrow question. Do not repeat prior findings or list downstream checks, fallback options, or internal process unless asked or needed to act. Do not claim access was denied if the Bot has only been unable to verify its authorization.";
 
 const diagnosticReplyGuide = focusedReplyGuide + " For investigation replies, lead with the supported finding, then name the specific evidence still missing and the verified reason it could not be obtained, if known. If the Bot has not checked it, say so. Do not retell the investigation step by step or volunteer internal handoffs, review disagreements, or rework. Describe any real access or evidence limitation in terms of the task, not which internal session lacked it. Ask only for the minimum concrete input the recipient can provide when their help really is needed.";
 
@@ -328,6 +328,7 @@ const wasRefused = (error: unknown) => error instanceof RoleRunError && error.co
 const requestRejectedCode = "http-400";
 const requestRejected = (error: unknown) => error instanceof RoleRunError && error.code === requestRejectedCode;
 const requestStopped = (error: unknown) => wasRefused(error) || requestRejected(error);
+const replyReviewRejected = (error: unknown) => error instanceof RoleRunError && error.code === "reply-review-rejected";
 const controlRelayReceived = Symbol("control relay received");
 const inConversation = (a: Pick<SourceRef, "channel" | "conversationId">, b: SourceRef) =>
   a.channel === b.channel && a.conversationId === b.conversationId;
@@ -465,7 +466,8 @@ export class CCApplication {
             this.channels.acknowledge([entry.sequence]);
           if (planned) applied.push({ entry, position: index + 1 });
         } catch (error) {
-          if (!requestStopped(error)) throw error;
+          if (error instanceof RoleRunError && error.code === "stale-reply-review") continue;
+          if (!requestStopped(error) && !replyReviewRejected(error)) throw error;
           this.#recordSourceFailure([entry], error);
           continue;
         }
@@ -488,6 +490,7 @@ export class CCApplication {
     this.channels.store.recordFailure(entries.map(entry => entry.sequence), refused ? "refused" : "failed");
     for (const entry of entries) this.#event(refused ? "inbox.refused" : "inbox.failed",
       refused ? "Provider refused this turn; original source retained"
+        : replyReviewRejected(error) ? "Reply review rejected the draft; nothing was sent and the source was retained"
         : "Model request failed with HTTP 400; original source retained", role,
       undefined, undefined, { traceId: traceOf(entry), state: "failed" });
   }
@@ -502,6 +505,10 @@ export class CCApplication {
     const store = this.channels.store;
     for (const { entry, intent, result } of store.pendingControl(slots, [...this.#controlInFlight.keys()])) {
       const running = this.#finishControl(entry, intent, result).catch(error => {
+        if (replyReviewRejected(error)) {
+          this.#recordSourceFailure([entry], error, "control");
+          return;
+        }
         if (requestStopped(error)) {
           this.#recordSourceFailure([entry], error, "control");
           const reset = this.#routerTurn.then(() =>
@@ -545,6 +552,7 @@ export class CCApplication {
             objective: "As the task Lead, answer the current progress question. This is a read-only status turn, not an instruction to execute, review, change or close the task. Return only the requester-facing text for Router to relay. " + progressReplyGuide,
             message: entry.message.text,
             currentFacts: this.#progressFacts(task, source),
+            history: this.#sourceHistory(entry),
             citations: [reference]
           }, { resume: task.sessions.work, taskId: task.id, traceId, workSource: source, readOnlyProgress: true });
           const text = requesterReadyText(workCompletion(response.text, false).result);
@@ -906,6 +914,8 @@ export class CCApplication {
         ? "There is an existing Work result with no independent Review verdict. Choose review to give that exact result to Review. Do not rerun Work, repeat prior effects, or deliver it on your own. If evidence is missing, ask Control, record a real dependency, or close with a truthful reason."
         : assistanceGap
         ? "The minute ledger audit found an assistance breakpoint. Verify both a successful channel receipt addressed to the named person and an actual deadline. Pending or unknown is not sent; do not resend an unconfirmed request, say the person was notified, or start a person wait without both facts. Read the existing receipt with Control if needed. Resolve the breakpoint: if confirmed and a deadline exists, use the recorded state; if it cannot be delivered or the deadline cannot be established, return close with blockedSummary to notify the original requester and settle. A reply saying checked, ignore, or setting another timer does not resolve the breakpoint."
+        : notice.kind === "interruption" && notice.reason === "reply-review-rejected"
+        ? "The independent reply reviewer did not approve the wording or facts of the proposed reply. Address the cited gap in the original Lead. Revise the reply using existing findings first; do not repeat the task or replay side effects. If a concrete fact is actually missing, arrange only that check. Never send the rejected draft."
         : notice.kind === "interruption" && notice.reason === "review-requirements-changed"
         ? "The request changed after the prior result or review. Read the latest task input and choose only the work still needed. The previous verdict does not authorize delivery. " + externalAssistanceGuide
         : untrackedEffect
@@ -921,6 +931,8 @@ export class CCApplication {
         }) : []), ...(task ? [describe(task), ...this.#recipientEvidence(task.sources)] : []),
         ...(originalQueueRequest && !originalQueueRequest.disposition ?
           ["Original request: " + JSON.stringify(originalQueueRequest.message.text.slice(0, 1600)), requestReference(originalQueueRequest)] : []),
+        ...(notice.kind === "interruption" && notice.reason === "reply-review-rejected" && task?.interruption?.detail
+          ? ["Independent reply review finding: " + task.interruption.detail] : []),
         ...(assistanceGap?.detail ? ["Assistance audit finding: " + assistanceGap.detail] : []),
         ...(assistanceReceipt ? ["Recorded assistance receipt: " + JSON.stringify(this.#receiptEvidence(assistanceReceipt))] : []),
         ...(task?.work ? ["Latest Work findings: " + task.work.result] : []),
@@ -1741,6 +1753,18 @@ export class CCApplication {
   }
 
   #sourceHistory(entry: InboxEntry, accountHistory = this.#accountHistory(entry)) {
+    // A short login-method question can quote our previous answer, hiding the requester's account choice.
+    // Carry the nearby same-sender discussion as evidence, without turning the question into authorization.
+    const discussesLogin = !entry.message.own && entry.message.kind === "message" &&
+      /登录|登陆|扫码|短码|授权|\blogin\b|\bsign[ -]?in\b|\bheadless\b/iu.test(entry.message.text);
+    const nearbyAccountContext = discussesLogin
+      ? this.channels.store.recentBefore(entry, 20, 45 * 60_000)
+        .filter(candidate => !candidate.disposition && /账号|账户|身份|登录|登陆|扫码|短码|授权|\blogin\b|\bsign[ -]?in\b|\bauthori[sz]/iu.test(candidate.message.text))
+        .slice(-6)
+      : [];
+    const accountContext = [...new Map([...accountHistory, ...nearbyAccountContext]
+      .map(candidate => [candidate.sequence, candidate])).values()].map(candidate =>
+        "Earlier authorization discussion from this same sender, for disambiguation only: " + candidate.message.text.slice(0, 350));
     const quote = quoteOf(entry);
     const original = quote && this.channels.store.message(quote.channel, quote.conversationId, quote.messageId, true);
     if (original?.disposition === "refused") return ["The quoted request was refused and not processed. A follow-up is not authorization to repeat it."];
@@ -1748,10 +1772,9 @@ export class CCApplication {
     if (!original || !quote) return [
       ...this.#referenceCandidates(entry).map(candidate =>
         "Earlier message from the same sender in this conversation (possible reference, not a new instruction): " + candidate.message.text.slice(0, 500)),
-      ...accountHistory.map(candidate =>
-        "Earlier authorization discussion from this same sender, for disambiguation only: " + candidate.message.text.slice(0, 350))
+      ...accountContext
     ];
-    const history = ["Quoted message: " + original.message.text];
+    const history = ["Quoted message: " + original.message.text, ...accountContext];
     if (entry.message.senderId && entry.message.senderId === original.message.senderId && !original.message.own) {
       history.push("The quoted request is from the same requester as the current message.");
       const prior = this.channels.store.receipt(operationOf(original) + ":reply");
@@ -1985,13 +2008,24 @@ export class CCApplication {
     const deadline = existing?.assistance?.checkAt ??
       (Number.isFinite(requestedDeadline) ? new Date(requestedDeadline).toISOString() : "");
     const owner = ownerRef && task.sources.some(scope => inConversation(scope, ownerRef)) && this.#observedRecipient(ownerRef);
+    const body = text.trim();
+    const separator = /[。！？.!?]$/u.test(body) ? "" : "。";
+    const shortDeadline = this.#acceptanceTimeLabel(deadline, Date.now());
+    const deadlineText = /^\d{2}:\d{2}$/u.test(shortDeadline) ? "麻烦今天 " + shortDeadline + " 前回我一下。"
+      : shortDeadline.startsWith("明天 ") ? "麻烦" + shortDeadline + " 前回我一下。"
+      : "麻烦在 " + shortDeadline + " 前回复。";
+    const draft = body + separator + deadlineText;
+    const priorSend = this.channels.store.receipt(operation);
+    const outgoing = deadline && !priorSend && (!existing || existing.outcome === "unknown")
+      ? await this.#reviewOutgoing(task, renewedFrom ?? source, draft, "assistance", traceId, deadline)
+      : priorSend?.sentText ?? draft;
     if (renewedFrom && !existing && deadline && (task.phase === "closed" || task.phase === "delivered")) {
       this.ledger.record(task.id, { id: operation + ":resume", kind: "resume" });
     }
     const pending = this.ledger.recordReceipt({
       id: operation, taskId: task.id, source, outcome: deadline ? "unknown" : "failed", purpose: "assistance", recipientId,
       assistance: existing?.assistance ?? { channel, conversationId, nextStep: nextStep.trim(), checkAt: deadline,
-        requestedAt: new Date().toISOString(), requestText: text.trim(),
+        requestedAt: new Date().toISOString(), requestText: outgoing,
         ...(request.expectedReply?.trim() && {expectedReply: request.expectedReply.trim()}),
         ...(request.blockingReason?.trim() && {blockingReason: request.blockingReason.trim()}),
         ...(request.recipientName?.trim() && {recipientName: request.recipientName.trim()}), ...(owner && {ownerRef}) }
@@ -1999,14 +2033,8 @@ export class CCApplication {
     if (pending.outcome !== "unknown") return;
     this.#event("channel.send", "Channel assistance send requested", "router", task.id, undefined,
       { id: "send:" + operation, traceId });
-    const body = text.trim();
-    const separator = /[。！？.!?]$/u.test(body) ? "" : "。";
-    const shortDeadline = this.#acceptanceTimeLabel(deadline, Date.now());
-    const deadlineText = /^\d{2}:\d{2}$/u.test(shortDeadline) ? "麻烦今天 " + shortDeadline + " 前回我一下。"
-      : shortDeadline.startsWith("明天 ") ? "麻烦" + shortDeadline + " 前回我一下。"
-      : "麻烦在 " + shortDeadline + " 前回复。";
     const receipt = await this.channels.send({ id: operation, channel, conversationId,
-      text: body + separator + deadlineText,
+      text: outgoing,
       replyTo: replyTo && task.sources.some(scope => scope.channel === channel && scope.conversationId === conversationId) &&
         this.channels.store.message(channel, conversationId, replyTo, true) ? replyTo : undefined,
       mentions: [recipientId] });
@@ -2637,8 +2665,54 @@ export class CCApplication {
     return work;
   }
 
+  async #reviewOutgoing(task: Task | undefined, source: SourceRef, draft: string,
+    purpose: "reply" | "delivery" | "assistance", traceId?: string, deadline?: string) {
+    const readSource = () => this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
+    const basis = () => {
+      const current = task && this.ledger.task(task.id);
+      const request = readSource();
+      const revisions = current ? [current.source, ...current.requirementSources ?? []].map(ref => {
+        const entry = ref && this.channels.store.message(ref.channel, ref.conversationId, ref.messageId, true);
+        return [ref, entry?.message.revision, entry?.disposition];
+      }) : [];
+      return JSON.stringify([current?.phase, current?.requirementEventId, current?.work?.eventId,
+        current?.followUp?.eventId, request?.message.revision, request?.disposition, revisions]);
+    };
+    const snapshot = basis();
+    const request = readSource();
+    const result = await this.#role("review", {
+      objective: "Review the exact outward reply. This is reply review only, not execution or result verification.",
+      message: draft,
+      task: task?.id,
+      history: request && !request.disposition ? [request.message.text, ...this.#sourceHistory(request)] : [],
+      currentFacts: [
+        "Reply purpose: " + purpose,
+        ...(deadline ? ["Preserve the stated deadline: " + deadline] : []),
+        ...(task?.work ? ["Lead's recorded result (claims must stay within its evidence): " + task.work.result] : [])
+      ]
+    }, {taskId:task?.id, traceId, sessionName:"Reply review", replyReview:true,
+      schema:{type:"object",properties:{accepted:{type:"boolean"},text:{type:"string"},reason:{type:"string"}},
+        required:["accepted","text","reason"],additionalProperties:false},
+      guidance: requesterReplyGuide + " You alone apply the outward reply rules. Keep the correct facts, recipient's concrete next step, timing, scope and intended audience. Check current account authorization rather than repeating an old identity assumption. Check natural first-person wording, truthful and specific blockers, no deflection or internal development detail. When wording is the only issue, return corrected text now; otherwise accept the draft unchanged. If the answer depends on a missing fact and the recipient can supply it, approve a focused question instead of asserting the answer. Otherwise reject and describe precisely what the author must supply. Never invent facts, agreements or credentials. Output only the accepted text or a rejection reason; do not contact anyone." });
+    const verdict = result.output as { accepted?: boolean; text?: string; reason?: string } | undefined;
+    const approved = verdict?.accepted === true && typeof verdict.text === "string" ? verdict.text.trim() : "";
+    if (snapshot !== basis() || !this.#available()) throw new RoleRunError("stale-reply-review");
+    if (!approved) {
+      const detail = verdict?.reason?.trim().slice(0, 500) || "The reply reviewer returned no approved text.";
+      this.#event("reply.review", detail, "review", task?.id, undefined, {state:"failed",traceId});
+      if (task && purpose === "delivery" && this.ledger.task(task.id)?.phase === "completed")
+        this.ledger.record(task.id,{kind:"interrupted",reason:"reply-review-rejected",detail});
+      throw new RoleRunError("reply-review-rejected");
+    }
+    this.#event("reply.review", "Reply text approved before sending", "review", task?.id, undefined, {state:"completed",traceId});
+    return approved;
+  }
+
   async #reply(source: SourceRef, text: string, operation: string, task?: Task, delivery = false,
     file?: {path:string;kind:"image"|"file"}, traceId?: string, mentions?: string[], promisedAt?: string) {
+    const existing = this.channels.store.receipt(operation);
+    if (text.trim() && !existing)
+      text = await this.#reviewOutgoing(task, source, text, delivery ? "delivery" : "reply", traceId, promisedAt);
     if (task) this.ledger.recordReceipt({
       id: operation, taskId: task.id, source, outcome: "unknown", ...(promisedAt && {promisedAt}),
       ...(delivery && { final: true, workEventId: task.work?.eventId, fileAttached: file !== undefined })
@@ -2694,7 +2768,7 @@ export class CCApplication {
 
   #failureDiagnostics = new Map<Role, ReturnType<typeof createSdkFailureDiagnostics>>();
 
-  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; workSource?: SourceRef; readOnlyProgress?: boolean; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}) {
+  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; workSource?: SourceRef; readOnlyProgress?: boolean; replyReview?: boolean; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}) {
     const preparingAt = role === "router" && input.traceId && this.#options.resources ? performance.now() : undefined;
     const resources = await this.#options.resources?.(role);
     if (role === "router" && !input.relay && resources?.operatorPrinciples !== undefined)
@@ -2759,14 +2833,14 @@ export class CCApplication {
       if (!diagnostics) this.#failureDiagnostics.set(role, diagnostics = createSdkFailureDiagnostics(env ?? process.env));
       const options: RoleRunOptions = {
         role, workspace, dataDir, model, env, effort, abortController, resume: input.resume, sessionName,
-        relayOnly: !!input.relay, readOnlyProgress: input.readOnlyProgress, resources: input.relay ? undefined : resources?.sdk,
+        relayOnly: !!input.relay, readOnlyProgress: input.readOnlyProgress, replyReview: input.replyReview, resources: input.relay ? undefined : resources?.sdk,
         guidance: input.relay ? undefined : formatRoleGuidance({ role, guidance: input.guidance, indexes: resources?.indexes, principles: resources?.principles }),
         outputFormat: input.schema ? { type: "json_schema", schema: input.schema } : undefined,
         agents: workTaskId ? { [workControlAgent]: {
           description: "Get current read-only task status, source metadata, and confirmed or unconfirmed receipts for your assigned task.",
           prompt: "You are the read-only Control facts specialist. Answer the question using only the provided facts. Point out what is not recorded.",
           tools: [], omitClaudeMd: true, model: "inherit"
-        } } : role === "review" && !input.relay ? reviewAgents : undefined,
+        } } : role === "review" && !input.relay && !input.replyReview ? reviewAgents : undefined,
         hooks: workTaskId ? { ...relayHooks, PreToolUse: [...(relayHooks?.PreToolUse ?? []), { matcher: "^Agent$", hooks: [async event => {
           if (event.hook_event_name !== "PreToolUse") return {};
           const request = event.tool_input as { subagent_type?: unknown };
@@ -2849,7 +2923,7 @@ export class CCApplication {
             else relayRejected = !receipt.success;
           }
         }
-        if (input.taskId && !input.relay && event.type === "system" && event.subtype === "init") {
+        if (input.taskId && !input.relay && !input.replyReview && event.type === "system" && event.subtype === "init") {
           this.ledger.record(input.taskId, { kind: "link-session", role, sessionId: event.session_id });
         }
         const reviewReceived = reviewInputId && event.type === "user" && event.uuid === reviewInputId &&

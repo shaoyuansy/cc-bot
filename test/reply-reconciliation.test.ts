@@ -1,3 +1,4 @@
+import { withReplyReview } from "./fixtures/reply-review.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -42,7 +43,7 @@ test("pending Control progress replies reconcile after restart without re-sendin
   };
   const options: ServiceOptions = {
     dataDir, workspace: dataDir, adapters: [adapter], console: {},
-    async run(options, turn) {
+    run: withReplyReview(async (options, turn) => {
       if (options.role === "control") {
         controlRuns++;
         return { sessionId: "lookup", text: "Progress was checked", durationMs: 1 };
@@ -53,7 +54,7 @@ test("pending Control progress replies reconcile after restart without re-sendin
         : turn.objective.includes("completed Control lookup") ? { action: "reply", text: turn.message, taskId }
           : { action: "control", taskId };
       return { sessionId: "router", text: "", output, durationMs: 1 };
-    }
+    })
   };
   let service = await startService(options);
   try {

@@ -1,3 +1,4 @@
+import { withReplyReview } from "./fixtures/reply-review.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -50,7 +51,7 @@ test("Bot backfills the contact behind 20 past messages and learns live senders 
     const start = () => startService({
       dataDir, workspace: join(dataDir,"work"),
       adapters:[{ id:"dingtalk", async send(intent) { sends++; return {...intent,state:"sent",messageId:"fixture"}; } }],
-      run: async () => { turns++; return { sessionId:"fixture",text:"",structured:{action:"ignore"},events:[] }; }
+      run: withReplyReview(async () => { turns++; return { sessionId:"fixture",text:"",structured:{action:"ignore"},events:[] }; })
     });
     service = await start();
     await waitFor(async () => {

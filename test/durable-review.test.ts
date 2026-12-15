@@ -1,3 +1,4 @@
+import { withReplyReview } from "./fixtures/reply-review.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -25,13 +26,13 @@ test("Lead result is durable before stalled teardown and cleanup failure cannot 
   const closing = new Promise<void>(resolve => { entered = resolve; });
   const held = new Promise<void>(resolve => { release = resolve; });
   let reviewed = 0, sends = 0;
-  const app = new CCApplication({workspace:dir,dataDir:dir,ledger,channels,run:async (options,turn,_observe,_progress,onResult) => {
+  const app = new CCApplication({workspace:dir,dataDir:dir,ledger,channels,run:withReplyReview(async (options,turn,_observe,_progress,onResult) => {
     if (options.role === "router") return role("router","",{action:"work",title:"Task",instruction:turn.message});
     if (options.role === "work") return finishRoleRun(async () => role("lead","Observed finding"),
       async () => { entered(); await held; throw Error("late close failure"); },onResult,50);
     reviewed++;
     return role("review","",{accepted:true,finalApproved:true,reason:"checked"});
-  }});
+  })});
   t.after(async () => { release(); await app.close(); ledger.close(); store.close(); await rm(dir,{recursive:true,force:true}); });
   channels.receive({...source,kind:"message", revision:"original", senderId:"user", text:"Check a finding",occurredAt:Date.now()});
   await app.poll();
@@ -59,14 +60,14 @@ for (const changed of [false,true]) test("restart replays only the saved disposi
   const channels = new ChannelGateway({store,adapters:[]});
   const plan = {kind:"time",assignee:"lead",nextStep:"Wait for the scheduled snapshot",checkAt:"2090-01-01T00:00:00Z"};
   let calls = 0;
-  const makeApp = () => new CCApplication({workspace:dir,dataDir:dir,channels,ledger,run:async (options,turn) => {
+  const makeApp = () => new CCApplication({workspace:dir,dataDir:dir,channels,ledger,run:withReplyReview(async (options,turn) => {
     calls++;
     assert.equal(options.role,"work");
     assert.equal(options.resume,"original-lead");
     assert.equal(options.readOnlyProgress,true);
     assert.match(turn.objective,/interim verdict/);
     return role("original-lead","",{action:"follow_up",followUp:plan});
-  }});
+  })});
   let app = makeApp();
   t.after(async () => {await app.close();ledger.close();store.close();await rm(dir,{recursive:true,force:true});});
   ledger.createTask({id:"task",title:"Existing task",at:old});
@@ -109,11 +110,11 @@ test("an approval that arrives after a requirement update cannot send the former
   const ledger = new TaskLedger(":memory:");
   const store = new ChannelStore(":memory:");
   const channels = new ChannelGateway({store,adapters:[]});
-  const app = new CCApplication({workspace:dir,dataDir:dir,channels,ledger,run:async options => {
+  const app = new CCApplication({workspace:dir,dataDir:dir,channels,ledger,run:withReplyReview(async options => {
     assert.equal(options.role,"review");
     ledger.record("task",{kind:"add-source",source:{...source,messageId:"changed"},requirement:true});
     return role("review","",{accepted:true,finalApproved:true,reason:"old result only"});
-  }});
+  })});
   t.after(async () => {await app.close();ledger.close();store.close();await rm(dir,{recursive:true,force:true});});
   ledger.createTask({id:"task",title:"Existing task",at:old});
   ledger.record("task",{kind:"start",at:old});

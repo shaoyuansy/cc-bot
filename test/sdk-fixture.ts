@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -24,7 +25,11 @@ export async function fixture(t: import("node:test").TestContext, response: (bod
         return;
       }
       const n = requests.push(body);
-      const { inputTokens, hold, wait, ...content } = response(body, n);
+      const current = JSON.stringify(body.messages.at(-1));
+      const isReplyReview = current.includes("<objective>Review the exact outward reply.") ||
+        current.includes('"tool_use_id":"toolu_reply_review"');
+      const output = isReplyReview ? fixtureReplyReview(body) : response(body, n);
+      const { inputTokens, hold, wait, ...content } = output;
       if (wait) await wait;
       const textBlock = content.type === "text";
       const block = textBlock ? { type: "text", text: "" } : { ...content, input: {} };
@@ -53,7 +58,8 @@ export async function fixture(t: import("node:test").TestContext, response: (bod
         res.write("event: " + type + "\ndata: " + JSON.stringify({ type, ...event as object }) + "\n\n");
       }
       res.end();
-    } catch {
+    } catch (error) {
+      console.error("SDK fixture request failed:", error);
       if (!res.headersSent) res.writeHead(500);
       res.end();
     }
@@ -76,4 +82,17 @@ export async function fixture(t: import("node:test").TestContext, response: (bod
     NO_PROXY: "127.0.0.1"
   });
   return { workspace, dataDir, env, requests, model: "claude-sonnet-4-6" };
+}
+
+function fixtureReplyReview(body: any): Record<string, any> {
+  const names = (body.tools ?? []).map((tool: {name:string}) => tool.name);
+  assert.ok(!names.some((name: string) => ["Bash","Write","SendMessage"].includes(name)), "Unexpected reply-review tools: " + names.join(", "));
+  const current = JSON.stringify(body.messages.at(-1));
+  if (current.includes("Structured output provided successfully")) return { type:"text", text:"Reply checked." };
+  const candidate = current.match(/<message>(.*?)<\/message>/u)?.[1];
+  assert.ok(candidate);
+  const text = (JSON.parse('"' + candidate + '"') as string)
+    .replaceAll("&lt;","<").replaceAll("&gt;",">").replaceAll("&amp;","&");
+  return {type:"tool_use",id:"toolu_reply_review",name:"StructuredOutput",
+    input:{accepted:true,text,reason:"Reply reviewed by its dedicated SDK session"}};
 }

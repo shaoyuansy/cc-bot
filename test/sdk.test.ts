@@ -618,7 +618,8 @@ test("Router continues an open task through native foreground compaction and ser
 
     const summarizing = f.requests.filter(isSummary);
     assert.equal(summarizing.length, 1);
-    const after = f.requests.slice(f.requests.indexOf(summarizing[0]) + 1);
+    const after = f.requests.slice(f.requests.indexOf(summarizing[0]) + 1)
+      .filter(request => !JSON.stringify(request.system).includes("You are the independent outward reply reviewer"));
     for (const request of [summarizing[0], ...after]) {
       const instructions = JSON.stringify(request.system).replaceAll("\\\\", "\\");
       assert.ok(instructions.includes("Ask Control for facts") && instructions.includes("give business work to Work"));
@@ -820,7 +821,10 @@ test("native resident Router grounds who-is-this in a contact added after the se
     await ask("ask-contact",question,2);
     assert.deepEqual({text:delivered[1]!.text,replyTo:delivered[1]!.replyTo},{text:expected,replyTo:"ask-contact"});
     assert.equal((await readFile(join(f.dataDir,"router-session"),"utf8")).trim(),first);
-    assert.equal(f.requests.length,2,"no extra model turn or outreach is needed");
+    const review = f.requests.filter(request => JSON.stringify(request.system).includes("You are the independent outward reply reviewer"));
+    const router = f.requests.filter(request => !review.includes(request));
+    assert.equal(router.length,2,"the two Router turns are sufficient; no lookup or outreach turn");
+    assert.equal(review.length,2,"each direct draft receives one independent review");
   } finally { await service.close(); }
 });
 
@@ -868,4 +872,34 @@ test("native Lead result points to the same transcript entry used by the task UI
   const page=await nativeSessionPage({dataDir:f.dataDir,sessionId:result.sessionId,active:false,role:"work",query:new URLSearchParams()});
   assert.ok(result.transcriptEntryId);
   assert.equal(page?.items.find(row=>row.id===result.transcriptEntryId)?.text,"Verified result");
+});
+
+test("direct Router reply is reviewed by a separate native SDK session", {timeout:30000}, async t => {
+  const f=await fixture(t,request=>JSON.stringify(request.messages.at(-1)).includes("Structured output provided successfully")
+    ? {type:"text",text:"Router draft returned."}
+    : {type:"tool_use",id:"toolu_direct",name:"StructuredOutput",input:{action:"reply",text:"Confirmed answer"}});
+  const { CCApplication }=await import("../src/application.ts");
+  const { ChannelGateway,ChannelStore }=await import("../src/channels/index.ts");
+  const { TaskLedger }=await import("../src/ledger/index.ts");
+  const store=new ChannelStore(":memory:"),ledger=new TaskLedger(":memory:");
+  const replies:string[]=[];
+  const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(intent) {
+    replies.push(intent.text);
+    return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"reviewed-direct"};
+  }}]});
+  const app=new CCApplication({...f,channels,ledger});
+  try {
+    channels.receive({channel:"fixture",conversationId:"direct-room",messageId:"direct-question",kind:"message",
+      revision:"1",senderId:"requester",occurredAt:Date.now(),text:"What is the confirmed answer?"});
+    await app.poll();
+    assert.deepEqual(replies,["Confirmed answer"]);
+    assert.equal(ledger.tasks().length,0);
+    const reviewer=f.requests.find(req=>JSON.stringify(req.system).includes("You are the independent outward reply reviewer"));
+    assert.ok(reviewer);
+    assert.match(JSON.stringify(reviewer.messages),/<message>Confirmed answer<\/message>/);
+  } finally {
+    await app.close();
+    store.close();
+    ledger.close();
+  }
 });

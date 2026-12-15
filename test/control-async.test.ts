@@ -1,3 +1,4 @@
+import { withReplyReview } from "./fixtures/reply-review.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -34,7 +35,7 @@ async function fixture(t: import("node:test").TestContext) {
       }
     }] });
     const stop = new AbortController();
-    const app = new CCApplication({ channels, ledger, dataDir: dir, workspace: dir, run, abortController: stop });
+    const app = new CCApplication({ channels, ledger, dataDir: dir, workspace: dir, run: withReplyReview(run), abortController: stop });
     let closed = false;
     const close = async () => {
       if (closed) return;
