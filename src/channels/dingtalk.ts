@@ -308,6 +308,12 @@ export class DingTalkChannel implements ChannelAdapter {
     if (subscription.kind === "direct") this.#peers.set(subscription.conversationId, subscription.peerId);
   }
 
+  privateRecipient(recipientId: string, preferredConversationId: string) {
+    const rooms = [...this.#outboundDirectPeers].filter(room => this.#peers.get(room) === recipientId && !this.#receiveOnly.has(room));
+    const conversationId = rooms.includes(preferredConversationId) ? preferredConversationId : rooms.length === 1 ? rooms[0] : undefined;
+    return conversationId ? { channel: this.id, conversationId, recipientId } : undefined;
+  }
+
   async resolveDirectAssistanceRecipient(name: string, signal?: AbortSignal) {
     if (!this.#outboundDirectPeers.size) return;
     const { subscription } = await this.resolveSubscription("chat", "name", name, signal);

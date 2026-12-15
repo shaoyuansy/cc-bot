@@ -134,6 +134,7 @@ export interface ChannelAdapter {
   recall?(receipt: DeliveryReceipt): Promise<DeliveryReceipt>;
   readMessage?(source: Omit<ReceiveResource, "attachment">): Promise<InboundMessage | undefined>;
   resolveDirectAssistanceRecipient?(name: string, signal?: AbortSignal): Promise<AssistanceRecipient | undefined>;
+  privateRecipient?(recipientId: string, preferredConversationId: string): AssistanceRecipient | undefined;
   history?(conversationId: string, from: number, to: number, signal?: AbortSignal): Promise<InboundMessage[]>;
   verifyOwnMessage?(message: InboundMessage, signal?: AbortSignal): Promise<boolean>;
   discoverResources?(source: Omit<ReceiveResource, "attachment">): Promise<Attachment[]>;

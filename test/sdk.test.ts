@@ -33,6 +33,78 @@ test("official SDK executes the Work Bash call with no interactive approvals", {
   assert.match(JSON.stringify(f.requests[1].messages), /cc-bot-work-bash-ok/);
 });
 
+test("a completed SDK turn persists its result without joining a background Bash command", { timeout: 25000 }, async (t) => {
+  let signalFile: string;
+  let markerFile: string;
+  const f = await fixture(t, (_, n) => n === 1
+    ? { type: "tool_use", id: "toolu_background_bash", name: "Bash", input: {
+        command: `cd ../.. && node -e "const fs=require('node:fs'), s=Buffer.from('${Buffer.from(signalFile).toString("hex")}','hex').toString(), m=Buffer.from('${Buffer.from(markerFile).toString("hex")}','hex').toString();const t=setInterval(()=>{if(fs.existsSync(s)){fs.writeFileSync(m,'done');clearInterval(t)}},100);setTimeout(()=>clearInterval(t),12000)"`,
+        run_in_background: true,
+        description: "Run a harmless background fixture"
+      } }
+    : { type: "text", text: "Background operation started; confirmation is pending." });
+  signalFile = join(f.dataDir, "fixture-confirmed");
+  markerFile = join(f.dataDir, "fixture-finished");
+  const { runRole } = await import("../src/role-runner.ts");
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  let shellId: string | undefined;
+  let shellFinished = false;
+  let persisted: string | undefined;
+  const result = await runRole({ ...f, role: "work", abortController: controller }, {
+    objective: "Start the operation and report its handoff", message: "Do not wait for the command to finish"
+  }, event => {
+    if (event.type !== "system") return;
+    if (event.subtype === "task_started" && event.task_type === "local_bash" && event.is_backgrounded)
+      shellId = event.task_id;
+    if (event.subtype === "task_notification" && event.task_id === shellId) shellFinished = true;
+  }, undefined, result => {
+    assert.ok(shellId, "the real SDK did start a background shell");
+    assert.equal(shellFinished, false, "report the model turn before shell completion");
+    persisted = result.text;
+  });
+  assert.equal(result.text, "Background operation started; confirmation is pending.");
+  assert.equal(persisted, result.text);
+  await writeFile(signalFile, "approved");
+  const { setTimeout: delay } = await import("node:timers/promises");
+  const until = Date.now() + 2500;
+  while (Date.now() < until) {
+    if (await readFile(markerFile, "utf8").catch(() => "") === "done") return;
+    await delay(50);
+  }
+  assert.fail("A standalone operation with an actionable handoff must still be able to finish after the model result.");
+});
+
+test("Lead can stop its own non-actionable background attempt and report the missing handoff", { timeout: 25000 }, async (t) => {
+  let shellId: string | undefined;
+  const f = await fixture(t, (request, n) => {
+    assert.ok(request.tools.some((tool: {name: string}) => tool.name === "TaskStop"));
+    if (n === 1) return { type: "tool_use", id: "toolu_wait_attempt", name: "Bash", input: {
+      command: 'cd ../.. && node -e "setTimeout(() => {}, 12000)"',
+      run_in_background: true,
+      description: "Run a harmless pending fixture"
+    } };
+    assert.ok(shellId);
+    if (n === 2) return { type: "tool_use", id: "toolu_stop_own_attempt", name: "TaskStop", input: { task_id: shellId } };
+    return { type: "text", text: "Stopped the attempt; the person has no usable confirmation surface." };
+  });
+  const { runRole } = await import("../src/role-runner.ts");
+  const { OperationEvidence } = await import("../src/operation-evidence.ts");
+  const evidence = new OperationEvidence();
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const result = await runRole({ ...f, role: "work", abortController: controller }, {
+    objective: "Stop the attempt if the handoff cannot be made", message: "There is no confirmation surface"
+  }, event => {
+    evidence.observe(event);
+    if (event.type === "system" && event.subtype === "task_started" && event.task_type === "local_bash") shellId = event.task_id;
+  });
+  assert.equal(result.text,"Stopped the attempt; the person has no usable confirmation surface.");
+  assert.deepEqual(evidence.snapshot().find(receipt => receipt.tool === "TaskStop"),
+    {id:"toolu_stop_own_attempt",tool:"TaskStop",outcome:"tool-returned"});
+  assert.equal(f.requests.length,3);
+});
+
 describe("Native SDK scenarios", { concurrency: 2 }, () => {
 describe("Native protocol, resident session and Control resumption", () => {
 test("natural chat guidance reaches Router but not Work", { timeout: 60000 }, async (t) => {

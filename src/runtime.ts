@@ -29,7 +29,7 @@ const roles = {
     instructions: "You are Control. Find the facts and carry out the stated task administration. Return evidence or a real receipt; do not decide for Router or communicate externally. " + coordinate
   },
   work: {
-    tools: [...read, ...peer, ...parallel, "Write", "Edit", "Bash"],
+    tools: [...read, ...peer, ...parallel, "Write", "Edit", "Bash", "TaskStop"],
     instructions: "You are Work. Execute the assigned work, verify the outcome, and return evidence. " + coordinate + " " + interruption
   },
   review: {

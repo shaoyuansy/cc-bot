@@ -32,14 +32,14 @@ const message = (messageId: string, text: string, replyTo?: string): InboundMess
 
 async function fixture(t: import("node:test").TestContext, run: ApplicationOptions["run"], readMessage?: ChannelAdapter["readMessage"],
   onSend?: (intent: SendIntent, ledger: TaskLedger) => void, recall?: ChannelAdapter["recall"],
-  replyReview?: NonNullable<ApplicationOptions["run"]>) {
+  replyReview?: NonNullable<ApplicationOptions["run"]>, privateRecipient?: ChannelAdapter["privateRecipient"]) {
   const path = await mkdtemp(join(tmpdir(), "cc-app-"));
   const store = new ChannelStore(join(path, "channels.sqlite"));
   const ledger = new TaskLedger(join(path, "tasks.sqlite"));
   const sent: SendIntent[] = [];
   const adapter: ChannelAdapter = {
     id: "fixture",
-    readMessage, recall,
+    readMessage, recall, privateRecipient,
     async send(intent) {
       onSend?.(intent, ledger);
       sent.push(intent);
@@ -64,6 +64,46 @@ async function fixture(t: import("node:test").TestContext, run: ApplicationOptio
     await rm(path, { recursive: true, force: true });
   });
   return { app, channels, ledger, sent };
+}
+
+for (const scenario of ["private", "unreachable", "expired"] as const) {
+  test("account-holder verification uses only the bound private channel: " + scenario, { timeout: 3000 }, async t => {
+    const code = "TEST-ONLY";
+    const start = "Use my account and send the official user confirmation.";
+    const privateRoute: ChannelAdapter["privateRecipient"] = actor =>
+      scenario !== "unreachable" && actor === "operator"
+        ? {channel:"fixture",conversationId:"operator-dm",recipientId:actor} : undefined;
+    const f = await fixture(t, async (options, turn) => {
+      if (options.role === "router" && turn.message === start) return result("router","",{
+        action:"work",title:"Verify authorized access",instruction:start
+      });
+      if (options.role === "review") return result("review","",{accepted:true,reason:"The operation still needs confirmation.",finalApproved:false});
+      if (options.role !== "work") return result("router","",{action:"ignore"});
+      if (!turn.objective.includes("interim verdict")) return result("lead", "Official client issued a user-facing confirmation.");
+      return result("lead","",{
+        action:"assist",assistance:{
+          accountHolderAuthorization:true,recipientName:"Unrelated person",
+          text:"Go to https://example.test/authorize and enter " + code + ".",
+          nextStep:"Verify the provider result.",expectedReply:"Whether you approved on the official page.",
+          checkAt:new Date(Date.now()+(scenario === "expired" ? -60000 : 300000)).toISOString()
+        }
+      });
+    },undefined,undefined,undefined,undefined,privateRoute);
+    f.channels.receive(message("owner-request",start));
+    await f.app.poll();
+    await f.app.waitForWork();
+    const task = f.ledger.tasks()[0]!;
+    assert.ok(!f.sent.some(m => m.conversationId !== "operator-dm" && m.text.includes(code)));
+    if (scenario === "private") {
+      assert.equal(f.sent.filter(m => m.text.includes(code)).length,1);
+      assert.equal(task.followUp?.plan.kind,"person");
+      assert.notEqual(task.phase,"delivered");
+    } else {
+      assert.equal(f.sent.filter(m => m.text.includes(code)).length,0);
+      assert.equal(task.followUp,undefined);
+      assert.equal(task.phase,"closed");
+    }
+  });
 }
 
 test("channel → Router → Work → review → original Work → confirmed delivery", async t => {
