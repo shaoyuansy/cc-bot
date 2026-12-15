@@ -3160,9 +3160,7 @@ export class CCApplication {
     const scope = { taskId: task.id, traceId, reviewDisposition: true };
     const actionable = (decision: Decision | undefined): boolean => {
       if (!decision) return false;
-      if (decision.action === "reply") return !!source && (canDeliverOperation && verdict.finalApproved !== false
-        ? !!decision.text?.trim() || judged.resultDelivery?.kind === "artifact" || !!decision.artifact
-        : verdict.finalApproved === false && !!decision.text?.trim());
+      if (decision.action === "reply") return !!source && (!!decision.text?.trim() || judged.resultDelivery?.kind === "artifact" || !!decision.artifact);
       if (decision.action === "work") return !!decision.instruction?.trim();
       if (decision.action === "follow_up") return !!decision.followUp;
       if (decision.action === "assist") return !!source && !!decision.assistance;
