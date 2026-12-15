@@ -1545,6 +1545,9 @@ export class CCApplication {
 
   async #applyDecision(entry: InboxEntry, candidates: Task[], decision: Decision, workBatch?: Map<string, QueuedBatchWork>) {
     const source = sourceOf(entry), text = entry.message.text;
+    // A recall can arrive while Router is processing a previously admitted message.
+    if (entry.message.kind === "message" && this.channels.store.message(source.channel, source.conversationId, source.messageId, true)?.sequence !== entry.sequence)
+      return true;
     if (decision.action === "ignore" && !decision.resultDelivery) return true;
     const explicit = source.channel === "web" && entry.message.senderId === "console-operator" && entry.message.operatorTaskInput;
     let task = candidates.find(candidate => candidate.id === (explicit ? explicit.taskId : decision.taskId));
@@ -2454,6 +2457,16 @@ export class CCApplication {
         if (latest?.work?.eventId !== basedOn.workEventId || latest.requirementEventId !== basedOn.requirementEventId ||
             latest.phase !== "running" || latest.candidateEventId !== basedOn.workEventId || latest.followUp) return;
       }
+      const inputs = currentRequests.filter(({ sequence, message }) => {
+        const active = this.channels.store.message(message.channel, message.conversationId, message.messageId, true);
+        return active?.sequence === sequence && !active.disposition;
+      });
+      // Do not recover an older operation or use its requester when the new batch was withdrawn.
+      if (currentRequests.length && !inputs.length) {
+        const saved = this.ledger.task(task.id);
+        if (!hasLaterWork() && saved?.candidateEventId && !saved.followUp) await this.#finishWork(saved, traceId);
+        return;
+      }
       const current = due ? due.kind === "schedule" ? this.ledger.startScheduledWork(due, task) : this.ledger.startDueWork(due)
         : this.ledger.task(task.id) ?? ("phase" in task ? task : undefined);
       if (!current) return;
@@ -2505,10 +2518,6 @@ export class CCApplication {
         this.#event("work.recorded", "Work result persisted", "work", task.id, undefined, {id:"work:" + workEventId, traceId});
       };
       try {
-        const inputs = currentRequests.filter(({ sequence, message }) => {
-          const active = this.channels.store.message(message.channel, message.conversationId, message.messageId, true);
-          return active?.sequence === sequence && !active.disposition;
-        });
         inputs.forEach(noteProgressRequest);
         const linkedImages = await this.#linkedWorkImages(current, inputs);
         const workAttachments = linkedImages.length ? [...new Set([...attachments ?? [], ...linkedImages])] : attachments;
@@ -2819,6 +2828,11 @@ export class CCApplication {
     }
     if (work.operation?.authorization && judged.source) {
       const challenge = work.operation.authorization;
+      const request = work.responseRequest;
+      if (request && readSource(request.source)?.sequence !== request.sequence) {
+        staleReview();
+        return;
+      }
       const latest = currentResult();
       if (!latest) return;
       await this.#assist(latest, judged.source, {

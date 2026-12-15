@@ -2231,3 +2231,25 @@ test("stale review recovery cannot reopen the Lead after a newer operation resul
   assert.equal(f.ledger.task(id)?.followUp?.plan.kind,"person");
   assert.equal(f.ledger.task(id)?.work?.operation?.stage,"started");
 });
+
+test("a recall while Router is deciding does not launch the withdrawn request", async t => {
+  const entered = Promise.withResolvers<void>(), proceed = Promise.withResolvers<void>();
+  let works = 0;
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "router" && turn.message === "Start the withdrawn operation") {
+      entered.resolve(); await proceed.promise;
+      return result("router", "", {action:"work", title:"Should not exist", operationGoal:"started"});
+    }
+    if (options.role === "work") works++;
+    return result("router","",{action:"ignore"});
+  });
+  const original = message("withdrawn", "Start the withdrawn operation");
+  f.channels.receive(original);
+  const active = f.app.poll();
+  await entered.promise;
+  f.channels.receive({...original, kind:"recall", text:"", revision:"recall"});
+  proceed.resolve();
+  await active; await f.app.waitForWork();
+  assert.equal(works, 0);
+  assert.equal(f.ledger.tasks().length, 0);
+});
