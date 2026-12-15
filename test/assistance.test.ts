@@ -144,8 +144,11 @@ test("a reviewed blocker without a named contact reports to the original request
   const store = new ChannelStore(join(dir,"channels.sqlite"));
   const sends: SendIntent[] = [];
   const channels = new ChannelGateway({store,adapters:[{id:"fixture",async send(intent){
-    const task = ledger.tasks()[0];
-    assert.equal(task?.phase,"completed","the report is sent before recording closure");
+    // An independent acceptance may finish before or after the short Work turn.
+    if (!intent.id.endsWith(":ack")) {
+      const task = ledger.tasks()[0];
+      assert.equal(task?.phase,"completed","the blocker report is sent before recording closure");
+    }
     sends.push(intent);
     return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"blocked-receipt"};
   }}]});
@@ -164,13 +167,14 @@ test("a reviewed blocker without a named contact reports to the original request
   channels.receive(incoming("original-blocked","Check the issue"));
   await app.poll();
   await app.waitForWork();
-  assert.deepEqual(sends.map(x=>[x.conversationId,x.replyTo,x.text]),[[source.conversationId,"original-blocked",report]]);
+  const reports=sends.filter(intent=>!intent.id.endsWith(":ack"));
+  assert.deepEqual(reports.map(x=>[x.conversationId,x.replyTo,x.text]),[[source.conversationId,"original-blocked",report]]);
   const task = ledger.tasks()[0];
   assert.equal(task?.phase,"closed");
   assert.equal(task?.closure?.reason,"No confirmed external contact");
   assert.equal(task?.followUp,undefined);
   assert.equal(task?.delivery,undefined);
-  assert.equal(ledger.receipt(sends[0]!.id)?.outcome,"sent");
+  assert.equal(ledger.receipt(reports[0]!.id)?.outcome,"sent");
   assert.equal(await app.patrol(date(35)),undefined);
 });
 
