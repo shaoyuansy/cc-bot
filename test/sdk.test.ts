@@ -1367,15 +1367,21 @@ test("native outward review returns directly to the original Lead turn: " + kind
   const question=kind==="native-verification"?"核实的结果呢":"Did the fixture sign in?", draft="The fixture signed in.", approved="The previous attempt signed in; the current account was not checked.";
   const verdict={accepted:reviewAccepted,text:reviewAccepted?approved:"",reason:"Distinguish the historical attempt from the current account."};
   const verification=kind==="verification"||kind==="native-verification";
-  let sawDraft=false,sawVerdict=false,sawFreshEvidence=false,sawOriginalRouter=false;
+  let sawDraft=false,sawVerdict=false,sawFreshEvidence=false,sawOriginalRouter=false,sawIndependentProof=false;
   const f=await fixture(t,request=>{
     const sys=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1)),all=JSON.stringify(request.messages);
     if(last.includes("Structured output provided successfully"))return {type:"text",text:"Recorded."};
     if(sys.includes("independent outward reply reviewer")){
       if(all.includes("toolu_native_outward_verdict"))return {type:"tool_use",id:"toolu_native_outward_record",name:"StructuredOutput",input:verdict};
-      const ref=last.match(/reply-draft:([0-9a-f-]+)/)?.[1], lead=sys.match(/SendMessage to (cc-(?:progress-lead|inquiry)-[0-9a-f]+)/)?.[1];
-      assert.ok(ref&&lead&&last.includes(draft),"the reviewer receives the draft as a native peer message");
+      const ref=all.match(/reply-draft:([0-9a-f-]+)/)?.[1], lead=sys.match(/SendMessage to (cc-(?:progress-lead|inquiry)-[0-9a-f]+)/)?.[1];
+      assert.ok(ref&&lead&&all.includes(draft),"the reviewer receives the draft as a native peer message");
       sawDraft=true;
+      if(kind==="native-verification"){
+        assert.ok(request.tools?.some(tool=>tool.name==="Bash"),"verification reviewer can verify evidence independently");
+        if(!all.includes("toolu_fixture_review_proof"))return {type:"tool_use",id:"toolu_fixture_review_proof",name:"Bash",
+          input:{command:process.platform==="win32"?"echo independently-verified":"printf '%s' independently-verified",description:"Read the verification source independently"}};
+        sawIndependentProof=last.includes("independently-verified");
+      }
       return {type:"tool_use",id:"toolu_native_outward_verdict",name:"SendMessage",
         input:{to:lead,message:"reply-verdict:"+ref+"\n"+JSON.stringify(verdict),summary:"Independent outward review"}};
     }
@@ -1444,6 +1450,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
     if(reviewAccepted)assert.deepEqual({text:sent[0]?.text,replyTo:sent[0]?.replyTo},{text:approved,replyTo:"progress"});
     assert.equal(ledger.task("native-progress-original")?.phase,verification?"closed":"queued");
     if(verification)assert.ok(sawFreshEvidence,"a native read was actually completed before drafting");
+    if(kind==="native-verification")assert.ok(sawIndependentProof,"reviewer read the source, rather than just trusting the Lead");
     assert.ok(sawOriginalRouter,"the original Router turn sends the actual new question to the Lead via SDK");
     assert.ok(!f.requests.some(r=>JSON.stringify(r.messages).includes("Speak directly to your teammate from this original session.")));
   } finally {await app.close();store.close();ledger.close();}

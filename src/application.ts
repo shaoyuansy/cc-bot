@@ -2236,12 +2236,13 @@ export class CCApplication {
       " Distinguish historic results from facts checked now." : " Review this task reply at the chosen audience, not the business operation itself.") +
       " Never claim a new check, a user confirmation or a successful operation unless the record shows it. Report the precise remaining check without turning factual uncertainty into a stock disclaimer.";
     const review=this.#role("review", {objective:"Await the Lead's draft.",message:"No draft received yet."}, {
-      taskId:task.id,traceId,sessionName:team.receiver,publisher:abort,replyReview:true,nativeReplyPeer:true,
+      taskId:task.id,traceId,sessionName:team.receiver,publisher:abort,replyReview:true,nativeReplyPeer:true,liveVerification:config.purpose!=="task-reply",
       passivePeer:{reference:team.request,ready:ready.resolve,onReceived:body=>{team.received=body;}},
       schema:{type:"object",properties:{accepted:{type:"boolean"},text:{type:"string"},reason:{type:"string"},
         ...(config.purpose==="verification" && {memoryChanges:{...memoryChangeListSchema,maxItems:1}})},
         required:["accepted","text","reason"],additionalProperties:false},
       guidance:contract + " Review the exact candidate and its intended reply route received from the Lead. Edit out unsupported claims and approve the remaining useful message if it answers what is known and what is missing. A supported blocked result is an answer; reject only if the proposed communication cannot safely be repaired in this review. " +
+        (config.purpose!=="task-reply" ? "If the native Lead provides a specific read-only check and its reported response, independently verify the smallest necessary observation using the available read-only source. Do not request a Host relay, repeat the original action, inspect credentials, or infer identity from a successful read. Approve a narrowly accurate result after checking it and keep evidence out of the user-facing text. " : "") +
         "Requester question and authorized evidence: " + JSON.stringify({question:turn.message,history:turn.history,facts:turn.currentFacts}) +
         (config.purpose==="verification" ? "\nIf a confirmed new reusable procedure is absent from the remembered guidance, add one minimal memoryChanges entry in your structured verdict. Do not record the current login state, credentials, short codes, transient output or chat text." : "") +
         "\nSendMessage to " + team.lead + " with " + team.response + " on the first line, then JSON with accepted, text (exact approved reply; empty if rejected) and reason. Record the same verdict with StructuredOutput."
