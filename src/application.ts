@@ -2317,8 +2317,14 @@ export class CCApplication {
   #startWork(task: Task | Pick<Task, "id" | "title" | "closure">, instruction: string, handoff?: PeerHandoff,
     attachments?: string[], traceId?: string, onStarted?: () => void, startEventId?: string,
     currentRequests: readonly InboxEntry[] = [], due?: DueNotice,
-    inheritedProgressRequest?: WorkProgressRequest, assistanceFacts: readonly string[] = []): Promise<void> {
+    inheritedProgressRequest?: WorkProgressRequest, assistanceFacts: readonly string[] = [],
+    basedOn?: {workEventId:string; requirementEventId?:string}): Promise<void> {
     return this.#trackWork(task.id, async hasLaterWork => {
+      if (basedOn) {
+        const latest = this.ledger.task(task.id);
+        if (latest?.work?.eventId !== basedOn.workEventId || latest.requirementEventId !== basedOn.requirementEventId ||
+            latest.phase !== "completed" || latest.followUp) return;
+      }
       const current = due ? due.kind === "schedule" ? this.ledger.startScheduledWork(due, task) : this.ledger.startDueWork(due)
         : this.ledger.task(task.id) ?? ("phase" in task ? task : undefined);
       if (!current) return;
@@ -2429,7 +2435,7 @@ export class CCApplication {
             ...(privateNativeOutput ? ["Originating client output is available to this authenticated console requester: the ordinary execution history in this same task shows the original native tool result. Return only the officially displayed user-facing challenge there, never machine credentials. The holder can compare that original output with the private notification; the message alone is not the source to trust. No additional terminal is missing for viewing that output."] : []),
             "Prior effects: " + (current.interruption?.reason === "unknown-effect" ? "inspect the existing effect before initiating anything again"
               : priorAttempt === "expired" && requestPhase === "new-input" ? "the previous device attempt expired. Any one-at-a-time or wait-for-confirmation instruction for that attempt has ended. A fresh explicit request to start is not a repeat of the previous attempt; keep lasting scope and provider rules, and use the native client for the new action."
-              : priorAttempt === "active" || previous?.operation?.stage === "started" ? "check the existing effect before initiating anything again" : "no start recorded; old blocker text is not a tool attempt")
+              : priorAttempt === "active" || previous?.operation?.stage === "started" ? "Check the actual provider session and whether the previous process is still alive. An unexpired challenge is usable only while its originating attempt is still alive. If it stopped and login did not take effect, do not reuse the code: on an authorized start or rework, initiate one fresh attempt yourself. A confirmation reply only checks the attempt already issued." : "no start recorded; old blocker text is not a tool attempt")
           ] : [])],
           evidence: [
             ...(current.interruption ? ["Recorded work interruption: " + JSON.stringify(current.interruption)] : []),
@@ -2463,7 +2469,7 @@ export class CCApplication {
         const wait = this.ledger.task(task.id)?.followUp?.plan;
         if (finishStandalone) finishStandalone(wait?.kind === "person" ? wait.checkAt : undefined);
       }
-    });
+    }, !!basedOn);
   }
 
   #deviceChallengeEvidence(work: Task["work"]): string[] {
@@ -2641,7 +2647,7 @@ export class CCApplication {
         }
       }
       this.#startWork(judged, "Address this review in the original task Lead. Apply the latest requirements. Fix only the missing condition that still applies and verify it. Keep previously verified work. For missing query evidence, recover the prior tool response or reviewed artifact and hand it over privately. If unavailable, report the supported findings and the gap; do not run the same query without a new reason or ask the requester for access already used. Review finding: " + verdict.reason, handoff, undefined, traceId,
-        undefined, undefined, [], undefined, work.progressRequest);
+        undefined, undefined, [], undefined, work.progressRequest, [], {workEventId:work.eventId, requirementEventId: judged.review?.requirementEventId});
       return;
     }
     if (work.operation?.authorization && judged.source) {
@@ -2816,7 +2822,7 @@ export class CCApplication {
         this.ledger.record(task.id, { kind: "delivered", receiptId: receipt.id });
     } else if (delivery.action === "work" && delivery.instruction) {
       this.#startWork(judged, delivery.instruction, undefined, undefined, traceId,
-        undefined, undefined, [], undefined, work.progressRequest);
+        undefined, undefined, [], undefined, work.progressRequest, [], {workEventId:work.eventId, requirementEventId: judged.review?.requirementEventId});
     } else if (delivery.action === "close") {
       const blockedReport = formatBlockedReply(delivery);
       if (blockedReport) await this.#reportAssistanceBlocker(latest, blockedReport, work.eventId, traceId, delivery.instruction, delivery.blockedOwnerRef, undefined, bound?.source);
@@ -2834,7 +2840,7 @@ export class CCApplication {
 
   #trackWork(taskId: string, run: (hasLaterWork: () => boolean) => Promise<void>, progressOnly = false) {
     const previous = this.#inFlight.get(taskId);
-    const work: Promise<void> = (previous ?? Promise.resolve()).then(() => run(() => this.#latestExecution.get(taskId) !== work)).catch((error: unknown) => {
+    const work: Promise<void> = (previous ?? Promise.resolve()).then(() => run(() => {const latest = this.#latestExecution.get(taskId); return !!latest && latest !== work;})).catch((error: unknown) => {
       this.#event("work.error",error instanceof RoleRunError ? error.code : "Work ended before completion","work",taskId);
     }).finally(() => {
       if (this.#inFlight.get(taskId) === work) this.#inFlight.delete(taskId);
@@ -3022,8 +3028,11 @@ export class CCApplication {
         }] }] } : resources?.hooks;
       let diagnostics = this.#failureDiagnostics.get(role);
       if (!diagnostics) this.#failureDiagnostics.set(role, diagnostics = createSdkFailureDiagnostics(env ?? process.env));
+      const owner = role === "work" && input.readOnlyProgress && input.taskId ? this.ledger.task(input.taskId)?.work?.operation?.authorization : undefined;
+      const isolatedReadback = !!owner && Date.parse(owner.expiresAt) > Date.now();
       const options: RoleRunOptions = {
-        role, workspace, dataDir, model, env, effort, abortController, resume: input.resume, sessionName,
+        role, workspace, dataDir, model, env, effort, abortController,
+        resume: isolatedReadback ? undefined : input.resume, sessionName,
         relayOnly: !!input.relay, readOnlyProgress: input.readOnlyProgress, replyReview: input.replyReview, resources: input.relay ? undefined : resources?.sdk,
         guidance: input.relay ? undefined : formatRoleGuidance({ role, guidance: input.guidance, indexes: resources?.indexes, principles: resources?.principles }),
         outputFormat: input.schema ? { type: "json_schema", schema: input.schema } : undefined,
@@ -3115,7 +3124,7 @@ export class CCApplication {
             else relayRejected = !receipt.success;
           }
         }
-        if (input.taskId && !input.relay && !input.replyReview && event.type === "system" && event.subtype === "init") {
+        if (input.taskId && !input.relay && !input.replyReview && !isolatedReadback && event.type === "system" && event.subtype === "init") {
           this.ledger.record(input.taskId, { kind: "link-session", role, sessionId: event.session_id });
         }
         const reviewReceived = reviewInputId && event.type === "user" && event.uuid === reviewInputId &&

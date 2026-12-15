@@ -2038,3 +2038,36 @@ test("a declined or delayed acceptance reply cannot prevent the Lead from starti
   assert.ok(f.ledger.tasks()[0]?.sessions.work);
   assert.ok(!f.sent.some(intent=>intent.id.endsWith(":ack")));
 });
+
+test("stale review recovery cannot reopen the Lead after a newer operation result", {timeout:6000}, async t=>{
+  const first="Start operation", fresh="Start a new attempt", url="https://example.test/device?client=cli", code="NATIVE-NEW-TEST";
+  const pending=Promise.withResolvers<void>(), release=Promise.withResolvers<void>();
+  const calls:string[]=[];
+  let reviewed=0;
+  const privateRoute:ChannelAdapter["privateRecipient"]=actor=>actor==="operator"?{channel:"fixture",conversationId:"operator-dm",recipientId:actor}:undefined;
+  const f=await fixture(t,async(o,turn,observe)=>{
+    if(o.role==="router")return result("router","",{action:"work",title:"Authorized operation",instruction:turn.message,operationGoal:"verified"});
+    if(o.role==="review"){
+      if(++reviewed===1){pending.resolve();await release.promise;return result("review","",{accepted:false,reason:"Old result needs rework"});}
+      return result("review","",{accepted:true,reason:"The native client returned a user challenge.",finalApproved:false});
+    }
+    calls.push(turn.message);
+    if(turn.message===first) return result("original-lead","Old result.\n<operation-checkpoint>"+JSON.stringify({stage:"not-started",nextOwner:"lead",nextStep:"Old attempt only."})+"</operation-checkpoint>");
+    assert.equal(turn.message,fresh);
+    observe?.({type:"assistant",message:{content:[{type:"tool_use",id:"issued",name:"Bash"}]}} as SDKMessage);
+    observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:"issued",content:"Visit "+url+" and compare "+code}]}} as SDKMessage);
+    return result("original-lead","Awaiting the account holder.\n<operation-checkpoint>"+JSON.stringify({stage:"started",nextOwner:"requester",nextStep:"Confirm the current official challenge.",receiptId:"issued",authorization:{verificationUrl:url,userCode:code,expiresAt:new Date(Date.now()+120000).toISOString(),presentation:"originating-client"}})+"</operation-checkpoint>");
+  },undefined,undefined,undefined,undefined,privateRoute,true);
+  f.channels.receive(message("earlier-operation",first));
+  await f.app.poll();await pending.promise;
+  const id=f.ledger.tasks()[0]!.id;
+  try{
+    f.channels.receive({...message("new-request",fresh),channel:"web",senderId:"console-operator",operatorTaskInput:{taskId:id,sessionId:"original-lead"}});
+    await f.app.poll();
+  }finally{release.resolve();}
+  await f.app.waitForWork();
+  assert.deepEqual(calls,[first,fresh]);
+  assert.equal(f.sent.filter(m=>m.text.includes(code)).length,1);
+  assert.equal(f.ledger.task(id)?.followUp?.plan.kind,"person");
+  assert.equal(f.ledger.task(id)?.work?.operation?.stage,"started");
+});
