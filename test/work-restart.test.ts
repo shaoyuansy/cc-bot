@@ -25,6 +25,7 @@ const crashWorker = `
       await checkpoint();
     }
   }], run: async (options, turn, observe) => {
+    if (options.replyReview) return result("crash-reply-review", "", {accepted:true,text:turn.message,reason:"Fixture approved"});
     if (options.role === "router") {
       if (turn.objective.startsWith("The attached work")) {
         if (stage === "reviewed") await checkpoint();
