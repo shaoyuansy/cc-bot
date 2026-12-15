@@ -618,7 +618,8 @@ test("Router continues an open task through native foreground compaction and ser
 
     const summarizing = f.requests.filter(isSummary);
     assert.equal(summarizing.length, 1);
-    const after = f.requests.slice(f.requests.indexOf(summarizing[0]) + 1);
+    const after = f.requests.slice(f.requests.indexOf(summarizing[0]) + 1)
+      .filter(request => !JSON.stringify(request.system).includes("You are the independent outward reply reviewer"));
     for (const request of [summarizing[0], ...after]) {
       const instructions = JSON.stringify(request.system).replaceAll("\\\\", "\\");
       assert.ok(instructions.includes("Ask Control for facts") && instructions.includes("give business work to Work"));
@@ -820,7 +821,10 @@ test("native resident Router grounds who-is-this in a contact added after the se
     await ask("ask-contact",question,2);
     assert.deepEqual({text:delivered[1]!.text,replyTo:delivered[1]!.replyTo},{text:expected,replyTo:"ask-contact"});
     assert.equal((await readFile(join(f.dataDir,"router-session"),"utf8")).trim(),first);
-    assert.equal(f.requests.length,2,"no extra model turn or outreach is needed");
+    const review = f.requests.filter(request => JSON.stringify(request.system).includes("You are the independent outward reply reviewer"));
+    const router = f.requests.filter(request => !review.includes(request));
+    assert.equal(router.length,2,"the two Router turns are sufficient; no lookup or outreach turn");
+    assert.equal(review.length,2,"each direct draft receives one independent review");
   } finally { await service.close(); }
 });
 
