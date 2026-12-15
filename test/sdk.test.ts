@@ -1405,7 +1405,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
       const to=sys.match(/SendMessage to (cc-reply-review-[0-9a-f]+)/)?.[1],ref=sys.match(/Put (reply-draft:[0-9a-f-]+)/)?.[1];
       assert.ok(to&&ref&&all.includes(question));
       return {type:"tool_use",id:"toolu_native_outward_draft",name:"SendMessage",
-        input:{to,message:ref+"\n"+JSON.stringify({candidate:draft,route:"current"}),summary:"Draft for independent review"}};
+        input:{to,message:ref+"\n"+(kind==="task-message"?JSON.stringify({candidate:draft,route:"current"}):draft),summary:"Draft for independent review"}};
     }
     if(last.includes("lead-dispatch:")) return {type:"tool_use",id:"toolu_native_no_reply",name:"StructuredOutput",input:{action:"ignore"}};
     if(kind==="native-verification" || verification || kind==="progress" || kind==="task-message"){

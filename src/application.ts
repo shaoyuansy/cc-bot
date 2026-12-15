@@ -387,6 +387,15 @@ type WorkObservation = { sessionId: string; observedAt: string; excerpt: string 
 type PeerHandoff = { taskId?: string; sessionId: string; from?: "control" | "work" | "review" };
 type InTurnReview = { receiver:string; lead:string; request:string; response:string; candidate?:string; received?:string; returned?:boolean; peerVerdict?:string; replyOnly?:boolean };
 type PassiveThreadPeer = { reference:string; ready:()=>void; onReceived:(body:string)=>void; waitMs?:number };
+function outwardDraft(body: string, fixedCurrent = false): {candidate:string;route?:string} | undefined {
+  const text=body.trim();
+  if (!text) return;
+  if (fixedCurrent && !text.startsWith("{")) return {candidate:text,route:"current"};
+  try {
+    const value=JSON.parse(text);
+    if (typeof value?.candidate==="string" && value.candidate.trim()) return value;
+  } catch {}
+}
 type NativeInquiry = {reference:string; recipient:string; routerSessionId?:string; ready:()=>void; received:()=>void; signal:AbortController};
 type RouterIntake = {reference:string; accepting:(data:unknown,routerSessionId?:string)=>Promise<boolean>};
 
@@ -2219,7 +2228,7 @@ export class CCApplication {
     const ready=Promise.withResolvers<void>(), abort=new AbortController();
     const dispatch=this.#prepareDispatchIntent(task.id,ref,traceId);
     const contract=requesterReplyGuide + " " + (config.purpose==="verification" ? "The requester asked for a factual check. Ask which read-only source was checked and what it actually returned; an answer based only on the absence of a record is not a performed check. Separate historical from current evidence." : config.purpose==="progress" ? progressReplyGuide +
-      " This is a progress answer, not final delivery. Distinguish the historic operation outcome from current state." : " Review this task reply at the chosen audience, not the business operation itself.") +
+      " Distinguish historic results from facts checked now." : " Review this task reply at the chosen audience, not the business operation itself.") +
       " Never claim a new check, a user confirmation or a successful operation unless the record shows it. Report the precise remaining check without turning factual uncertainty into a stock disclaimer.";
     const review=this.#role("review", {objective:"Await the Lead's draft.",message:"No draft received yet."}, {
       taskId:task.id,traceId,sessionName:team.receiver,publisher:abort,replyReview:true,nativeReplyPeer:true,
@@ -2227,7 +2236,7 @@ export class CCApplication {
       schema:{type:"object",properties:{accepted:{type:"boolean"},text:{type:"string"},reason:{type:"string"},
         ...(config.purpose==="verification" && {memoryChanges:{...memoryChangeListSchema,maxItems:1}})},
         required:["accepted","text","reason"],additionalProperties:false},
-      guidance:contract + " Review the exact candidate and its intended reply route received from the Lead. Fix wording directly if a factual answer is possible. " +
+      guidance:contract + " Review the exact candidate and its intended reply route received from the Lead. Edit out unsupported claims and approve the remaining useful message if it answers what is known and what is missing. A supported blocked result is an answer; reject only if the proposed communication cannot safely be repaired in this review. " +
         "Requester question and authorized evidence: " + JSON.stringify({question:turn.message,history:turn.history,facts:turn.currentFacts}) +
         (config.purpose==="verification" ? "\nIf a confirmed new reusable procedure is absent from the remembered guidance, add one minimal memoryChanges entry in your structured verdict. Do not record the current login state, credentials, short codes, transient output or chat text." : "") +
         "\nSendMessage to " + team.lead + " with " + team.response + " on the first line, then JSON with accepted, text (exact approved reply; empty if rejected) and reason. Record the same verdict with StructuredOutput."
@@ -2235,13 +2244,14 @@ export class CCApplication {
     try {
       await ready.promise;
       const lead=await this.#role("work",turn,{taskId:task.id,traceId,resume:task.sessions.work,sessionName:team.lead,workSource:source,
-        readOnlyProgress:true,liveVerification:config.purpose==="verification",nativeReplyPeer:true,inTurnReview:team,schema:config.schema,ledgerReminder:config.ledgerReminder,dispatchIntent:dispatch.target,
+        readOnlyProgress:true,liveVerification:config.purpose!=="task-reply",nativeReplyPeer:true,inTurnReview:team,schema:config.schema,ledgerReminder:config.ledgerReminder,dispatchIntent:dispatch.target,
         ...(config.incoming && {publisher:config.incoming.signal,passivePeer:{reference:config.incoming.reference,ready:config.incoming.ready,onReceived:config.incoming.received,waitMs:nativePeerWaitMs}}),
         guidance:[config.guidance,contract, config.incoming && "Read the actual inbound question in the Router's native message. Use the recorded same-conversation context and facts if useful: " +
           JSON.stringify({facts:turn.currentFacts,history:turn.history}),
+          config.purpose!=="task-reply" && "If the question asks for a verification result and the record has no confirmed answer, use the available read-only tools to check the actual source now. A task_progress tag does not forbid that check. Do not repeat the original action. Include the minimal observed result in the draft for the reviewer; if the source is inaccessible, say what specifically you could not retrieve.",
           config.incoming && "The router-inquiry reference is inbound only, never a reply address. Do not answer the sending peer by quoting that reference or use its generic reply shortcut. Even a short recorded-status answer goes first to the independent reply reviewer.",
           "If you choose to reply, send the draft from this turn using native SendMessage to " + team.receiver +
-          ". Put " + team.request + " on the first line, then JSON with candidate (the exact requester-facing draft) and route (current, current-private, or original; use current for progress). Wait for " +
+          ". Put " + team.request + " on the first line, then " + (config.purpose==="task-reply" ? "JSON with candidate and route (current, current-private, or original)" : "the plain outward draft (this inquiry replies only to the current conversation)") + ". Wait for " +
           team.response + " in this same turn. If approved, call native SendMessage to " + dispatch.target.receiver + " with " + dispatch.target.reference +
           " on the first line, then JSON with taskId, full approved text and the approved route, without internal evidence or credentials. Then return the exact approved text and route. If rejected, do not present the unapproved draft as ready."].filter(Boolean).join(" ")});
       const proposed=config.extract(lead);
@@ -2249,15 +2259,19 @@ export class CCApplication {
       let verdict: {accepted?:boolean;text?:string;reason?:string}|undefined, received: {candidate?:string;route?:string}|undefined;
       try {
         if(team.peerVerdict)verdict=JSON.parse(team.peerVerdict.slice(team.response.length+1));
-        if(team.received)received=JSON.parse(team.received.slice(team.request.length+1));
+        if(team.received)received=outwardDraft(team.received.slice(team.request.length+1),config.purpose!=="task-reply");
       } catch {}
       if (!team.candidate || received?.candidate!==team.candidate || (received.route ?? "current")!==proposed.route ||
           !team.returned || !verdict?.accepted || !verdict.text?.trim())
         throw new ReplyDraftRejected(verdict?.reason?.trim() || "The original Lead did not receive an approved native reply verdict for this route.");
       const verified = (await review)?.output as (typeof verdict & RouterMemory) | undefined;
-      const text=requesterReadyText(proposed.text);
-      if (!text || text!==requesterReadyText(verdict.text) || !verified?.accepted || verified.text?.trim()!==verdict.text.trim())
-        throw new ReplyDraftRejected("Lead's final text did not match the independently approved native reply.");
+      const text=requesterReadyText(verdict.text);
+      const packet=dispatch.payload();
+      let handedOff: {taskId?:string;text?:string;route?:string} | undefined;
+      try {if(packet)handedOff=JSON.parse(packet.slice(dispatch.target.reference.length+1));} catch {}
+      if (!text || !verified?.accepted || verified.text?.trim()!==verdict.text.trim() ||
+          handedOff?.taskId!==task.id || handedOff.route!==proposed.route || requesterReadyText(handedOff.text??"")!==text)
+        throw new ReplyDraftRejected("The Lead's native delivery packet did not match the independently approved reply.");
       if (!lead.dispatchIntentSubmitted)
         throw new RoleRunError("native-lead-router-handoff-missing");
       let timer:ReturnType<typeof setTimeout>|undefined;
@@ -3781,7 +3795,7 @@ export class CCApplication {
           accepted.resolve();
         });
       }};
-    return {target,done:accepted.promise,close:()=>{if(packet)this.#routerPeers.delete(packet);accepted.resolve();}};
+    return {target,payload:()=>packet,done:accepted.promise,close:()=>{if(packet)this.#routerPeers.delete(packet);accepted.resolve();}};
 
   }
 
@@ -3889,7 +3903,7 @@ export class CCApplication {
           if (team && requested?.to===team.receiver && requested.message?.startsWith(team.request+"\n")) {
             const body=requested.message.slice(team.request.length+1);
             try {
-              const candidate=JSON.parse(body)?.candidate;
+              const candidate=team.replyOnly?outwardDraft(body,!!input.liveVerification)?.candidate:JSON.parse(body)?.candidate;
               if(typeof candidate==="string" && candidate.trim()) {
                 team.candidate=candidate;
                 (leadRunner ?? this.#liveWork.get(input.taskId!)?.runner)?.reserveSupplement(team.response,()=>{team.returned=true;})?.beginSend();
