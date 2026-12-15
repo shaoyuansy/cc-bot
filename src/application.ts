@@ -2766,7 +2766,7 @@ export class CCApplication {
             taskId: task.id, traceId, resume:current.sessions.review, sessionName:team.receiver, publisher:reviewAbort,
             schema:reviewSchema, passivePeer:{reference:team.request,ready:ready.resolve,onReceived:body=>{team.received=body;}},
             guidance: reviewGuide + " The Lead chooses when to ask. Review the exact candidate in the native request, not an earlier result. Task requirement: " + carriedRequirements.join("\n") +
-              " Verify the concrete tool output and the outward wording; a successful invocation alone proves neither. Return finalApproved only when the proposed result can be sent as written. Before ending your turn, call SendMessage to " + team.lead +
+              " Verify the concrete tool output and the outward wording; a successful invocation alone proves neither. Return finalApproved only when the proposed result can be sent as written. If the result reveals a verified workflow or reusable configuration location that is not already remembered, propose one minimal memoryChanges entry with the method and when it applies, not a credential value or a claim that a login stays active. Before ending your turn, call SendMessage to " + team.lead +
               " with " + team.response + " on the first line and your actual verdict, evidence gap, and useful next step below it. Then record the same verdict using StructuredOutput."
           }).catch(()=>undefined).finally(ready.resolve);
           await ready.promise;
@@ -2846,14 +2846,17 @@ export class CCApplication {
           if (peerReview?.candidate && peerReview.candidate === receivedCandidate && peerReview.returned && recorded.work?.result.trim() === peerReview.candidate.trim() &&
               recorded.requirementEventId === current.requirementEventId) {
             const result = await reviewResult;
-            const verdict = result?.output as {accepted?:boolean; reason?:string; finalApproved?:boolean; requesterReply?:string} | undefined;
+            const verdict = result?.output as (RouterMemory & {accepted?:boolean; reason?:string; finalApproved?:boolean; requesterReply?:string; verifiedOperation?:{receiptId:string;nextStep:string}}) | undefined;
             const latest = this.ledger.task(task.id);
             if (latest?.candidateEventId === workEventId && latest.requirementEventId === current.requirementEventId && result && verdict?.accepted === true && verdict.finalApproved === true) {
               const requirements=id([latest.requirementEventId ?? "", ...[...(latest.source ? [latest.source] : []), ...(latest.requirementSources ?? [])].map(ref=>JSON.stringify([ref,
                 this.channels.store.message(ref.channel,ref.conversationId,ref.messageId,true)?.message.revision ?? null]))]);
               this.ledger.record(task.id,{kind:"link-session",role:"review",sessionId:result.sessionId});
-              this.ledger.record(task.id,{kind:"review",sessionId:result.sessionId,workEventId,requirements,accepted:true,finalApproved:true,reason:verdict.reason,
+              const verification=latest.operationGoal && !latest.work?.operation && verdict.verifiedOperation
+                ? operationCheckpoint({...verdict.verifiedOperation,stage:"verified",nextOwner:"none"},latest.work?.toolReceipts ?? []) : undefined;
+              this.ledger.record(task.id,{kind:"review",sessionId:result.sessionId,workEventId,requirements,accepted:true,finalApproved:true,reason:verdict.reason,verification,
                 requesterReply:verdict.requesterReply && requesterReadyText(verdict.requesterReply)});
+              if(verdict.memoryChanges?.length)this.#stageLearnedMemory(verdict.memoryChanges,"review",task.id,traceId);
             }
           }
           await this.#finishWork(this.ledger.task(task.id) ?? recorded, traceId);
