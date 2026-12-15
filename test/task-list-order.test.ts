@@ -53,3 +53,28 @@ test("Router overview puts executing tasks first and sorts each group before the
     "running-new", "running-old", "waiting-with-running-phase", "interrupted-with-running-phase", "closed-11", "closed-10"
   ]);
 });
+
+test("legacy blocked closures show the current linked receipt, not the old send snapshot", async () => {
+  const at = "2026-12-15T02:02:00.000Z";
+  const reason = "The cause is still unknown.";
+  const task = {id:"old",title:"Old report",phase:"closed",createdAt:at,updatedAt:at,sessions:{},sources:[],
+    closure:{eventId:"work:blocked-close",at,reason:reason+"（原路汇报未确认送达，见回执）",cancelled:false}};
+  let outcome = "unknown";
+  const {api} = createWebAPI({
+    dataDir:".",workspace:".",knowledge:{skillsDir:"."},adapters:[],options:{},
+    ledger:{tasks:()=>[task],receipt:(id:string)=>{
+      assert.equal(id,"work:blocked-report");
+      return {taskId:task.id,outcome};
+    }}
+  } as unknown as Parameters<typeof createWebAPI>[0]);
+  const closeReason = async () => {
+    const out = await api({path:"/tasks",query:new URLSearchParams(),method:"GET",base:"http://127.0.0.1",sessionId:"test",body:async()=>({})});
+    return (out?.value as {items:{closeReason:string}[]}).items[0]!.closeReason;
+  };
+  assert.match(await closeReason(), /未确认送达/u);
+  outcome = "failed";
+  assert.match(await closeReason(), /发送失败/u);
+  outcome = "sent";
+  assert.equal(await closeReason(),reason);
+  assert.match(task.closure.reason,/未确认送达/u, "historical closure event is not mutated");
+});

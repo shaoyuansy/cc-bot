@@ -8,6 +8,7 @@ import { CCApplication } from "../src/application.ts";
 import { ChannelGateway, ChannelStore } from "../src/channels/index.ts";
 import type { ChannelAdapter, SendIntent, InboundMessage } from "../src/channels/index.ts";
 import { TaskLedger } from "../src/ledger/index.ts";
+import { createWebAPI } from "../src/console/web-api.ts";
 import { RoleRunError } from "../src/role-runner.ts";
 import type { ApplicationOptions } from "../src/application.ts";
 
@@ -40,7 +41,7 @@ async function fixture(t: import("node:test").TestContext, run: ApplicationOptio
     async send(intent) {
       onSend?.(intent, ledger);
       sent.push(intent);
-      if (intent.text === "Verified result") return {
+      if (intent.text === "Verified result" || intent.text.startsWith("Fixture blocked:")) return {
         id: intent.id, channel: intent.channel, conversationId: intent.conversationId,
         state: "pending", providerId: "provider-pending"
       };
@@ -1327,12 +1328,12 @@ test("a planned progress check asks the original Lead and can be replaced by a c
   assert.equal(f.ledger.task(task.id)?.checkInAt,undefined);
 });
 
-test("contact readback is available to independent Review but is not sent to the requester", async t => {
-  const privateEvidence = "Fixture readback matched verified identity and remit.";
+test("multi-line evidence is available to independent Review but is not sent to the requester", async t => {
+  const privateEvidence = "Source: fixture log query, 10:00–10:05 UTC\nResponse status: success\nRedacted response: one matching record.";
   const final = "Contact confirmed and updated.";
   const f = await fixture(t, async ({role}, turn) => {
     if (role === "router") return result("router","",{action:"work",title:"Update contact",instruction:"Update verified contact."});
-    if (role === "work") return result("lead",final + "\n<review-evidence>" + privateEvidence + "</review-evidence>");
+    if (role === "work") return result("lead",final + "\n<review-evidence>\n" + privateEvidence + "\n</review-evidence>");
     assert.equal(role,"review");
     assert.ok(turn.evidence?.some(x => x.includes(privateEvidence)));
     return result("review","",{accepted:true,finalApproved:true,reason:"Checked the actual readback."});
@@ -1345,4 +1346,48 @@ test("contact readback is available to independent Review but is not sent to the
   assert.equal(task.work?.result,final);
   assert.equal(f.sent.filter(x=>x.text===final).length,1);
   assert.ok(f.sent.every(x=>!x.text.includes(privateEvidence)));
+});
+
+test("a late blocked-report receipt updates the task detail without re-opening or re-sending", async t => {
+  let queries = 0;
+  const f = await fixture(t, async ({role,readOnlyProgress,guidance}, turn) => {
+    if (role === "router") return result("router","",{action:"work",title:"Synthetic read-only query",instruction:"Check the agreed interval"});
+    if (role === "work" && !readOnlyProgress) {
+      assert.match(guidance ?? "", /trace the producing and consuming steps/);
+      queries++;
+      return result("lead","Verified one observation; the current state is still unknown."
+        + "\n<review-evidence>\nSource: fixture\nScope: agreed interval\nResponse: success; one matching record\n</review-evidence>");
+    }
+    if (role === "review") {
+      assert.ok(turn.evidence?.some(x=>x.includes("Response: success; one matching record")));
+      return result("review","",{accepted:true,finalApproved:false,reason:"Verified the scoped observation, not the current state."});
+    }
+    assert.match(turn.objective, /specific missing record or upstream step/);
+    assert.match(turn.objective, /not attempted, returned no match, or was unavailable/);
+    assert.match(turn.objective, /lead with the supported finding/);
+    assert.match(turn.objective, /Do not retell the investigation step by step/);
+    assert.match(turn.objective, /do not retell the investigation step by step or volunteer internal handoffs/i);
+    return result("lead","",{action:"close",blockedSummary:{blocker:"Fixture blocked: the producer output wasn’t checked, so we cannot tell whether the value was generated."}});
+  });
+  f.channels.receive(message("fixture-readonly-source","Check the agreed interval"));
+  await f.app.poll();
+  await f.app.waitForWork();
+  const task = f.ledger.tasks()[0]!;
+  const receiptId = task.closure?.reportReceiptId;
+  assert.ok(receiptId);
+  const { api } = createWebAPI({
+    app: f.app, channels: f.channels, ledger: f.ledger, history: { leadExecutionMilliseconds: () => null },
+    dataDir: ".", workspace: ".", knowledge: { skillsDir: "." }, adapters: [], options: {}
+  } as unknown as Parameters<typeof createWebAPI>[0]);
+  const detail = async () => (await api({path:"/tasks/"+task.id, query:new URLSearchParams(),method:"GET",
+    base:"http://127.0.0.1",sessionId:"test",body:async()=>({})}))?.value as {state:string, closeReason:string};
+  assert.equal(f.ledger.receipt(receiptId)?.outcome,"unknown");
+  assert.match((await detail()).closeReason,/未确认送达/u);
+  await f.app.reconcileReplies();
+  assert.equal((await detail()).state,"closed");
+  assert.doesNotMatch((await detail()).closeReason,/未确认送达/u);
+  assert.equal(f.ledger.receipt(receiptId)?.outcome,"sent");
+  assert.equal(f.sent.filter(x=>x.id===receiptId).length,1);
+  assert.match(f.sent.find(x=>x.id===receiptId)!.text,/producer output wasn’t checked/u);
+  assert.equal(queries,1);
 });
