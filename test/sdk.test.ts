@@ -1357,3 +1357,53 @@ test("native outward review cannot approve a different draft than Lead selected"
     assert.ok(!sent.includes(final) && !sent.includes("Wrong draft delivered to the reviewer."));
   } finally {await app.close();store.close();ledger.close();}
 });
+
+for (const changedAfterReview of [false,true]) test("Lead chooses review in the original turn; changed candidate is not sent: " + changedAfterReview, {timeout:45000}, async t => {
+  const candidate="Status is green from the signed fixture.";
+  let requested=false,reviewed=false,verdictReceived=false;
+  const f=await fixture(t,request=>{
+    const sys=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1)),all=JSON.stringify(request.messages);
+    if(last.includes("Structured output provided successfully"))return {type:"text",text:"Verdict recorded."};
+    if(sys.includes("You are a temporary reviewer")){
+      if(last.includes("toolu_owned_verdict"))return {type:"tool_use",id:"toolu_owned_structured",name:"StructuredOutput",
+        input:{accepted:true,finalApproved:true,reason:"Checked the scope and evidence.",requesterReply:candidate}};
+      const reference=last.match(/review-request:([0-9a-f-]+)/)?.[1];
+      const lead=sys.match(/SendMessage to (cc-lead-[0-9a-f]+)/)?.[1];
+      assert.ok(reference && lead && last.includes(candidate),"Review receives the original Lead's candidate through the SDK");
+      reviewed=true;
+      return {type:"tool_use",id:"toolu_owned_verdict",name:"SendMessage",input:{to:lead,message:"review-verdict:"+reference+"\nAccepted: scope and evidence match.",summary:"Independent verdict"}};
+    }
+    if(sys.includes("You are Work")){
+      const route=all.match(/Your Thread Review is available at (cc-review-[0-9a-f]+)/)?.[1];
+      const reference=all.match(/Put (review-request:[0-9a-f-]+) on the first line/)?.[1];
+      assert.ok(route&&reference,"The original user assignment advertises a peer address, not a second assignment");
+      if(last.includes("Accepted: scope and evidence match.")){verdictReceived=true;return {type:"text",text:changedAfterReview ? "A new, unreviewed result." : candidate};}
+      if(all.includes("toolu_owned_request"))return {type:"text",text:candidate};
+      requested=true;
+      return {type:"tool_use",id:"toolu_owned_request",name:"SendMessage",input:{to:route,message:reference+"\n"+JSON.stringify({candidate,evidence:"Signed fixture status output."}),summary:"Review signed fixture status"}};
+    }
+    if(last.includes("lead-dispatch:"))return {type:"tool_use",id:"toolu_owned_ignore",name:"StructuredOutput",input:{action:"ignore"}};
+    return {type:"tool_use",id:"toolu_owned_assign",name:"StructuredOutput",input:{action:"work",title:"Verify signed status",instruction:"Check the signed result."}};
+  });
+  const {CCApplication}=await import("../src/application.ts");
+  const {ChannelGateway,ChannelStore}=await import("../src/channels/index.ts");
+  const {TaskLedger}=await import("../src/ledger/index.ts");
+  const store=new ChannelStore(join(f.dataDir,"channels.sqlite")),ledger=new TaskLedger(join(f.dataDir,"tasks.sqlite"));
+  const sent:string[]=[];
+  const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(i){
+    sent.push(i.text);return {id:i.id,state:"sent",channel:i.channel,conversationId:i.conversationId,messageId:"sent-"+i.id};
+  }}]});
+  const app=new CCApplication({...f,channels,ledger});
+  try{
+    channels.receive({channel:"fixture",conversationId:"room",messageId:"owned",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:"Verify the signed status."});
+    await app.poll();await app.waitForWork();
+    assert.ok(requested && reviewed && verdictReceived);
+    const task=ledger.tasks()[0]!;
+    assert.equal(task.work?.reviewOwner,"lead");
+    assert.equal(task.review?.finalApproved,changedAfterReview?undefined:true);
+    assert.equal(task.phase,changedAfterReview?"running":"delivered");
+    assert.equal(sent.includes(candidate),!changedAfterReview);
+    if(changedAfterReview)assert.equal(task.interruption?.reason,"unreviewed-result");
+    assert.ok(!f.requests.some(r=>JSON.stringify(r.messages).includes("Speak directly to your teammate from this original session.")));
+  }finally{await app.close();store.close();ledger.close();}
+});

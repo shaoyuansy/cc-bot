@@ -799,6 +799,7 @@ export class TaskLedger {
           ...(event.operationInputSequence !== undefined && { operationInputSequence: event.operationInputSequence }),
           ...(event.verificationReceiptId && { verificationReceiptId: event.verificationReceiptId }),
           ...(event.replySelection && { replySelection: event.replySelection }),
+          ...(event.reviewOwner && { reviewOwner:event.reviewOwner }),
           ...(event.transcriptEntryId && { transcriptEntryId: event.transcriptEntryId }), at };
         task.review = undefined;
         task.interruption = undefined;
