@@ -3041,6 +3041,31 @@ export class CCApplication {
           return;
         }
       }
+      const attempts = this.ledger.events(task.id).filter(event => event.kind === "review" && event.requirements === requirements);
+      const latestApproval = attempts.findLastIndex(event => event.kind === "review" && event.accepted);
+      const consecutiveRejections = new Set(attempts.slice(latestApproval + 1).flatMap(event => event.kind === "review" && !event.accepted && event.workEventId ? [event.workEventId] : []));
+      if (consecutiveRejections.size >= 2) {
+        const blocked = currentResult(true);
+        if (!blocked) return;
+        const decision = await this.#role("work", {
+          task:task.id, objective:"Review attempts keep rejecting this unchanged request. Choose the actual next decision, not another automatic retry. If no new evidence is available, give the exact facts known, the specific missing observation and the requester-facing blocker in text. Choose close, or use follow_up only for a real future change with a check time.",
+          message:original?.message.text ?? task.title, currentFacts:["Latest Lead finding: " + work.result, "Latest Review gap: " + (verdict.reason ?? "")]
+        }, {taskId:task.id,traceId,resume:work.sessionId,readOnlyProgress:true,schema:reviewDispositionSchema});
+        const selected = singleRouterDecision(decision.output), latest = currentResult(true);
+        if (!latest || requirementsKey(latest) !== requirements) return;
+        if (selected?.action === "close" && (selected.text?.trim() || formatBlockedReply(selected))) {
+          await this.#reportAssistanceBlocker(latest,selected.text?.trim() || formatBlockedReply(selected)!,work.eventId + ":stalled-review",traceId,selected.instruction,selected.blockedOwnerRef,undefined,work.resultRequest?.source,true,["Latest Review gap: " + (verdict.reason ?? "")]);
+          return;
+        }
+        if (selected?.action === "follow_up" && selected.followUp && selected.text?.trim() && (work.resultRequest?.source ?? latest.source)) {
+          const target=(work.resultRequest?.source ?? latest.source)!;
+          await this.#reply(target,selected.text,work.eventId+":stalled-review-status",latest,false,undefined,traceId,undefined,undefined,false,false,["Latest Review gap: " + (verdict.reason ?? "")],false,latest,true);
+          if (currentResult(true)) this.ledger.record(task.id,{kind:"follow-up",plan:this.ledger.resolveFollowUp(task.id,selected.followUp)});
+          return;
+        }
+        this.ledger.record(task.id,{kind:"interrupted",reason:"review-decision-missing",detail:"Multiple reviews returned the same unresolved requirement. The prior results are preserved; a concrete Lead decision is needed before another round."});
+        return;
+      }
       this.#startWork(judged, "Address this review in the original task Lead. Apply the latest requirements. Fix only the missing condition that still applies and verify it. Keep previously verified work. For missing query evidence, recover the prior tool response or reviewed artifact and hand it over privately. If unavailable, report the supported findings and the gap; do not run the same query without a new reason or ask the requester for access already used. Review finding: " + verdict.reason, handoff, undefined, traceId,
         undefined, undefined, [], undefined, work.progressRequest, [], {workEventId:work.eventId, requirementEventId: judged.review?.requirementEventId});
       return;
