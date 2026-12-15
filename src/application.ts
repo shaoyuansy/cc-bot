@@ -981,7 +981,8 @@ export class CCApplication {
       const pending = task;
       await this.#trackWork(pending.id, async () => {
         if (this.#available() && this.ledger.currentDueTask(notice)) {
-          await this.#finishWork(pending, notice.id);
+          try { await this.#finishWork(pending, notice.id); }
+          catch (error) { if (!replyReviewRejected(error) || !this.#stopUnchangedPatrol(notice, pending)) throw error; }
           this.#stopUnchangedPatrol(notice, pending);
         }
       });
@@ -3155,7 +3156,8 @@ export class CCApplication {
           if (currentResult(true)) this.ledger.record(task.id,{kind:"follow-up",plan:this.ledger.resolveFollowUp(task.id,selected.followUp)});
           return;
         }
-        this.ledger.record(task.id,{kind:"interrupted",reason:"review-decision-missing",detail:"Multiple reviews returned the same unresolved requirement. The prior results are preserved; a concrete Lead decision is needed before another round."});
+        // Rechecking the same candidate cannot create a fresh due notification.
+        this.ledger.record(task.id,{id:work.eventId + ":review-decision-missing",kind:"interrupted",reason:"review-decision-missing",detail:"Multiple reviews returned the same unresolved requirement. The prior results are preserved; a concrete Lead decision is needed before another round."});
         return;
       }
       this.#startWork(judged, "Address this review in the original task Lead. Apply the latest requirements. Fix only the missing condition that still applies and verify it. Keep previously verified work. For missing query evidence, recover the prior tool response or reviewed artifact and hand it over privately. If unavailable, report the supported findings and the gap; do not run the same query without a new reason or ask the requester for access already used. Review finding: " + verdict.reason, handoff, undefined, traceId,
