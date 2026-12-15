@@ -1545,6 +1545,8 @@ for (const supported of [true, false]) test("explicit authorization resumes the 
     assert.match(options.guidance??"",/prefer that identity/i);
     assert.match(options.guidance??"",/account holder personally complete login and verification/i);
     assert.match(options.guidance??"",/separate Bot account or delegated grant is not a prerequisite/i);
+    assert.match(options.guidance??"",/explicitly authorizes retaining that login, do not force sign-out/i);
+    assert.match(options.guidance??"",/retaining a login does not authorize additional operations/i);
     assert.match(options.guidance??"",/do not work around the provider's verification/i);
     assert.match(options.guidance??"",/no local connections or retained production connection configuration/i);
     assert.match(options.guidance??"",/do not invent a link, completed approval, or verified access/i);
