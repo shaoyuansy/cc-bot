@@ -1721,7 +1721,7 @@ export class CCApplication {
       } finally {clearTimeout(timer);}
     }});
     return { hint:"To assign work, a task_message, task_verify, or task_progress, use native SendMessage in this Router turn. Send to " + recipient +
-      ", first line " + reference + ", then JSON with action, taskId (omit for a new task), exact current question as question, and, for work, title and concrete instruction. For task_verify and task_progress include replyWorkflow describing the native path: draft to cc-reply-review-"+ref.replaceAll("-","")+" with first line reply-draft:"+ref+", wait for verdict, then use the approved Lead delivery route. The router-inquiry reference is inbound only. Include operationGoal only when the user actually asks to start or verify an operation. If the first SendMessage reports the cold peer unreachable, use ListAgents once to check whether the prepared recipient is now online and retry the exact send once only if listed. Once sent successfully, return ignore rather than assigning the same source again. There is no Host publisher." +
+      ", first line " + reference + ", then JSON with action, taskId (omit for a new task), exact current question as question, and, for work, title and concrete instruction. For task_verify and task_progress include replyWorkflow describing the native path: draft to cc-reply-review-"+ref.replaceAll("-","")+" with first line reply-draft:"+ref+", wait for the verdict, then send the approved text to "+this.#routerName()+" with first line lead-dispatch:"+ref+" and JSON {taskId,text,route:\"current\"}. Never use router-inquiry as a reply reference. For task_verify, also include an instruction stating the fact to check, the expected evidence and why the prior record does not answer it. Ask the Lead to perform an available read-only check before drafting rather than simply restating the gap. Include operationGoal only when the user actually asks to start or verify an operation. If the first SendMessage reports the cold peer unreachable, use ListAgents once to check whether the prepared recipient is now online and retry the exact send once only if listed. Once sent successfully, return ignore rather than assigning the same source again. There is no Host publisher." +
       (active&&live ? " For active task "+active.id+", use its live Lead "+live.name+" with the same first-line reference instead." : ""),
       close:()=>{this.#routerIntakes.delete(recipient+"\u0000"+reference);if(activeKey)this.#routerIntakes.delete(activeKey); if(!dispatched)signal.abort();}, claimed:()=>!!dispatched };
   }
@@ -2231,7 +2231,7 @@ export class CCApplication {
     const team:InTurnReview={receiver:"cc-reply-review-"+suffix,lead:config.incoming?.recipient ?? "cc-progress-lead-"+suffix,
       request:"reply-draft:"+ref,response:"reply-verdict:"+ref,replyOnly:true};
     const ready=Promise.withResolvers<void>(), abort=new AbortController();
-    const dispatch=this.#prepareDispatchIntent(task.id,ref,traceId);
+    const dispatch=this.#prepareDispatchIntent(task.id,ref,traceId,"lead-dispatch:"+ref);
     const contract=requesterReplyGuide + " " + (config.purpose==="verification" ? "The requester asked for a factual check. Ask which read-only source was checked and what it actually returned; an answer based only on the absence of a record is not a performed check. Separate historical from current evidence." : config.purpose==="progress" ? progressReplyGuide +
       " Distinguish historic results from facts checked now." : " Review this task reply at the chosen audience, not the business operation itself.") +
       " Never claim a new check, a user confirmation or a successful operation unless the record shows it. Report the precise remaining check without turning factual uncertainty into a stock disclaimer.";
@@ -3786,8 +3786,7 @@ export class CCApplication {
     return receipt;
   }
 
-  #prepareDispatchIntent(taskId: string, workEventId: string, traceId?: string) {
-    const reference = "lead-dispatch:" + randomUUID();
+  #prepareDispatchIntent(taskId: string, workEventId: string, traceId?: string, reference = "lead-dispatch:" + randomUUID()) {
     const accepted = Promise.withResolvers<void>();
     let packet:string|undefined;
     const target: LeadDispatchIntent = {reference,receiver:this.#routerName(),workEventId,taskId,
