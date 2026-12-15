@@ -1522,3 +1522,50 @@ test("a confirmed newer reply deadline cancels an estimate update already being 
   assert.equal(f.ledger.task("in-progress-estimate")?.followUp?.plan.checkAt,checkAt);
   assert.equal(f.ledger.nextEstimateDue(),undefined);
 });
+
+for (const supported of [true, false]) test("explicit authorization resumes the original task with the account holder's official sign-in: " + supported, async t => {
+  const question="自己的账号能不能给这次查询授权？";
+  const authorize="用我的账号继续这次只读查询，我自己确认登录。";
+  const response=supported
+    ? "用你的账号就行，你在平台上确认登录后，我接着查。"
+    : "你的账号可以用，但这个环境没有你能确认登录的终端。";
+  let workRuns=0;
+  const f=await fixture(t,async(options,turn)=>{
+    if(options.role==="router"){
+      assert.match(options.guidance??"",/a non-actionable hypothetical question alone does not start authorization/i);
+      assert.match(options.guidance??"",/continue the same task and check the provider-supported flow/i);
+      if(turn.message===question)return result("router","",{action:"reply",text:"先看平台能不能给这次查询单独授权。"});
+      assert.equal(turn.message,authorize);
+      return result("router","",{action:"work",taskId:"existing-authorization",instruction:"Prepare the official sign-in for the verified requester's account"});
+    }
+    assert.equal(options.role,"work");
+    assert.equal(options.resume,"original-lead");
+    assert.equal(turn.task,"existing-authorization");
+    assert.equal(turn.message,authorize);
+    assert.match(options.guidance??"",/prefer that identity/i);
+    assert.match(options.guidance??"",/account holder personally complete login and verification/i);
+    assert.match(options.guidance??"",/separate Bot account or delegated grant is not a prerequisite/i);
+    assert.match(options.guidance??"",/explicitly authorizes retaining that login, do not force sign-out/i);
+    assert.match(options.guidance??"",/retaining a login does not authorize additional operations/i);
+    assert.match(options.guidance??"",/do not work around the provider's verification/i);
+    assert.match(options.guidance??"",/no local connections or retained production connection configuration/i);
+    assert.match(options.guidance??"",/do not invent a link, completed approval, or verified access/i);
+    workRuns++;
+    return result("original-lead",response+"\n<lead-verified>Checked official authorization options in the synthetic fixture.</lead-verified>");
+  });
+  const original=message("auth-original","能查一下这个只读数据吗？");
+  const source={channel:original.channel,conversationId:original.conversationId,messageId:original.messageId};
+  f.ledger.createTask({id:"existing-authorization",title:"Existing read-only check",source});
+  f.ledger.record("existing-authorization",{kind:"link-session",role:"work",sessionId:"original-lead"});
+  f.ledger.record("existing-authorization",{kind:"close",reason:"Previous account request stopped"});
+  f.channels.receive(message("auth-question",question,"auth-original"));
+  await f.app.poll();await f.app.waitForWork();
+  assert.equal(workRuns,0);
+  assert.equal(f.ledger.task("existing-authorization")?.phase,"closed");
+  f.channels.receive(message("auth-consent",authorize,"auth-question"));
+  await f.app.poll();await f.app.waitForWork();
+  assert.equal(workRuns,1);
+  assert.equal(f.ledger.tasks().length,1);
+  assert.equal(f.ledger.task("existing-authorization")?.sessions.work,"original-lead");
+  assert.ok(f.sent.some(s=>s.text===response));
+});
