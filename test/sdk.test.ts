@@ -826,8 +826,11 @@ test("native resident Router grounds who-is-this in a contact added after the se
 
 function progressAcceptance(at: string | undefined) {
   assert.ok(at, "acceptance is tied to a recorded progress check");
-  const when = new Intl.DateTimeFormat("zh-CN", {timeZone:"Asia/Shanghai", year:"numeric", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hourCycle:"h23"}).format(new Date(at));
-  return "接到了，我来处理。\n我会在 " + when + "（北京时间） 前更新进展。";
+  const dt=new Date(at), opts={timeZone:"Asia/Shanghai"};
+  const day=new Intl.DateTimeFormat("en-CA",{...opts,year:"numeric",month:"2-digit",day:"2-digit"});
+  const time=new Intl.DateTimeFormat("zh-CN",{...opts,hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).format(dt);
+  const when=(day.format(dt)===day.format(Date.now())?"":"明天 ")+time;
+  return "好，我来看看，"+when+" 前跟你说下进展。";
 }
 
 test("native Review invokes the read-only result ownership specialist", {timeout:60000}, async t=>{

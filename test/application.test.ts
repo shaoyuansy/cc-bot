@@ -1086,6 +1086,7 @@ test("new task gives an explicit or rough estimate, or a distinct progress check
   const f = await fixture(t, async ({role}, turn) => {
     if (role === "router") return result("router", "", {
       action:"work", taskId:existingTask, title:"A fixture task", instruction:turn.message,
+      ...(turn.message === "With estimate" ? {text:"ok，我来看看到底哪里卡住了。"} : {}),
       ...(turn.message === "With estimate" ? {expectedAt} : turn.message === "Check log access" ? {estimateMinutes: 3} : {})
     });
     if (role === "work") return result("work", "fixture note");
@@ -1096,7 +1097,8 @@ test("new task gives an explicit or rough estimate, or a distinct progress check
   await f.app.waitForWork();
   const acks = () => f.sent.filter(send => send.id.endsWith(":ack"));
   assert.equal(acks().length, 1);
-  assert.match(acks()[0]!.text, /预计完成：/u);
+  assert.match(acks()[0]!.text, /^ok，我来看看到底哪里卡住了，应该 (?:明天 )?\d{2}:\d{2} 前能做完。$/u);
+  assert.doesNotMatch(acks()[0]!.text, /预计完成|北京时间|\n/u);
   assert.equal(acks()[0]!.replyTo, "with-time");
   const [task] = f.ledger.tasks();
   assert.equal(task!.expectedAt, expectedAt);
@@ -1110,8 +1112,8 @@ test("new task gives an explicit or rough estimate, or a distinct progress check
   await f.app.poll();
   await f.app.waitForWork();
   assert.equal(acks().length, 2);
-  assert.match(acks()[1]!.text, /更新进展/u);
-  assert.doesNotMatch(acks()[1]!.text, /预计完成/u);
+  assert.match(acks()[1]!.text, /前跟你说下进展/u);
+  assert.doesNotMatch(acks()[1]!.text, /能做完|预计完成|\n/u);
   const without = f.ledger.tasks().find(task => task.source?.messageId === "no-time")!;
   assert.equal(without.expectedAt, undefined);
   assert.ok(Date.parse(without.checkInAt!) > Date.now());
@@ -1120,7 +1122,7 @@ test("new task gives an explicit or rough estimate, or a distinct progress check
   f.channels.receive(message("rough", "Check log access"));
   await f.app.poll(); await f.app.waitForWork();
   const rough = f.ledger.tasks().find(task => task.source?.messageId === "rough")!;
-  assert.match(acks()[2]!.text, /预计完成/u);
+  assert.match(acks()[2]!.text, /^好，我来看看，应该 (?:明天 )?\d{2}:\d{2} 前能做完。$/u);
   assert.equal(f.ledger.receipt(acks()[2]!.id)?.promisedAt, rough.expectedAt);
   assert.ok(Date.parse(rough.expectedAt!) >= before + 180_000);
   assert.ok(Date.parse(rough.expectedAt!) <= Date.now() + 180_000);

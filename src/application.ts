@@ -275,7 +275,7 @@ const dispatchGuide = [
   "Use a prerequisite only for a different task with a real ledger ID. For an external Issue or a situation that lacks a separate ledger task, use a timed check with the owner and what to verify.",
   "When asked what someone said or posted, or to find or summarize messages from a time range, use existing conversation evidence if sufficient; otherwise choose control and set channelHistory to the requested time window in the current conversation. Tell Control who or what to look for in instruction. Use the contact index to resolve a known name or nickname, and anchor relative dates to the original request time (Beijing UTC+08:00 unless the user specifies otherwise). No task lookup is required for a plain message-history question. Do not ask for pasted history before trying the available channel history. An empty result, an unsupported channel, and a failed read are different facts.",
   "Use one Router Control for task discovery, generic message history, or unassigned receipt lookups. It receives the relevant ledger, conversation, and receipt evidence together. Select multiple controlChecks only for a genuinely complex request needing separate independent analysis. Those Controls exchange evidence directly; Router makes the decision from their combined result.",
-  "For a genuinely new task, write one brief acceptance in the requester's language in text. Give a rough estimate for completing the requested scope in estimateMinutes; ordinary uncertainty, such as whether an initial access check will succeed, is not a reason to omit a rough estimate for a bounded task. For a feasible explicit deadline use expectedAt as an ISO timestamp with timezone. If a concrete unresolved dependency makes completion impossible to estimate yet, name what you will check first; the Host will add a progress check time instead of promising completion. Do not write a time or a generic estimate disclaimer in text; the Host formats the time. Do not emit another acceptance for a routine task supplement or change.",
+  "For a genuinely new task, write a short, conversational acceptance in the requester's language in text. Respond to what they just said instead of restating the task or announcing a formal handoff. Use a name or salutation only when it helps make clear who you are addressing or fits the exchange; never add it mechanically. Give a rough estimate for completing the requested scope in estimateMinutes; ordinary uncertainty, such as whether an initial access check will succeed, is not a reason to omit a rough estimate for a bounded task. For a feasible explicit deadline use expectedAt as an ISO timestamp with timezone. If a concrete unresolved dependency makes completion impossible to estimate yet, name what you will check first; the Host will add a progress check time instead of promising completion. Do not write a time or a generic estimate disclaimer in text; the Host formats the time. Do not emit another acceptance for a routine task supplement or change.",
   "Set resultDelivery to artifact only when the original requester explicitly asks to return the requested file to this original conversation. Set text for an explicit change to text-only. Use their current direct message, not quoted text, reviewer approval, or an assumption about a file. Omit it when delivery is unchanged. For a delivery-only update that needs no reply or new Work, return action ignore with the selected taskId and resultDelivery.",
   "For an existing task, apply supplements or changes to the same Work. Set text only if acknowledgment, a useful change in plan, or a focused question is warranted. Related consecutive supplements need not each get a reply; choose ignore for chatter or updates that need no action. Ask about a concrete blocking question when it first matters rather than waiting.",
   "When you discover that you sent a wrong message in this conversation, correct it promptly without waiting for someone to ask. Use correct with the observed Bot receiptId to retract alone, or include replacement when the conversation still needs a corrected reply. Use control with outboundQuery (a phrase or the empty string for recent sends) when the target was not quoted. Only the channel can confirm recall; never claim success from an unsupported or unconfirmed result.",
@@ -1133,6 +1133,16 @@ export class CCApplication {
       day:"2-digit", hour:"2-digit", minute:"2-digit", hourCycle:"h23"}).format(new Date(checkAt)) + "（北京时间）";
   }
 
+  #acceptanceTimeLabel(at: string, now: number) {
+    const zone = {timeZone:"Asia/Shanghai"};
+    const day = new Intl.DateTimeFormat("en-CA", {...zone, year:"numeric", month:"2-digit", day:"2-digit"});
+    const date = new Date(at);
+    const time = new Intl.DateTimeFormat("zh-CN", {...zone, hour:"2-digit", minute:"2-digit", hourCycle:"h23"}).format(date);
+    if (day.format(date) === day.format(now)) return time;
+    if (day.format(date) === day.format(now + 86_400_000)) return "明天 " + time;
+    return this.#assistanceDeadlineLabel(at);
+  }
+
   async waitForWork() {
     while (this.#inFlight.size) await Promise.all(this.#inFlight.values());
   }
@@ -1521,8 +1531,16 @@ export class CCApplication {
     const checkInAt = newAcceptance && !expectedAt ? task.checkInAt ?? new Date(now + 5 * 60_000).toISOString() : undefined;
     let reply = decision.text?.trim();
     if (newAcceptance) {
-      reply ||= "接到了，我来处理。";
-      if (expectedAt) {
+      if (!reply || /\p{Script=Han}/u.test(reply)) {
+        const body = (reply || "好，我来看看").replace(/[。.!]+$/u, "");
+        const join = /[？?！!]$/u.test(body) ? "" : "，";
+        if (expectedAt) {
+          const time = this.#acceptanceTimeLabel(expectedAt, now);
+          reply = reply?.includes(time) ? reply : body + join + "应该 " + time + " 前能做完。";
+        } else if (checkInAt) {
+          reply = body + join + this.#acceptanceTimeLabel(checkInAt, now) + " 前跟你说下进展。";
+        }
+      } else if (expectedAt) {
         const time = this.#assistanceDeadlineLabel(expectedAt);
         if (!reply.includes(time)) reply += "\n预计完成：" + time + "。";
       } else if (checkInAt) {
