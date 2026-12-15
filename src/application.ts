@@ -382,6 +382,7 @@ type LiveExecutionState = { phase: LiveExecutionPhase; phaseStartedAt: string };
 export class CCApplication {
   readonly #options: ApplicationOptions;
   readonly #inFlight = new Map<string, Promise<void>>();
+  readonly #acksInFlight = new Set<Promise<unknown>>();
   readonly #latestExecution = new Map<string, Promise<void>>();
   readonly #controlInFlight = new Map<number, Promise<void>>();
   readonly #lastEvents: ConsoleEvent[] = [];
@@ -765,6 +766,19 @@ export class CCApplication {
   }
 
   auditUntrackedTasks(at?: string): number {
+    // A durably accepted new operation has no possible prior effect until a Lead
+    // has started it. Recover that exact original request, not the outgoing ETA.
+    if (!this.#busy && this.#available()) for (const task of this.ledger.tasks()) {
+      const source = task.source;
+      if (!source || !task.operationGoal || task.phase !== "queued" || task.sessions.work ||
+          task.work || task.followUp || this.#patrolTaskActive(task.id) ||
+          (task.interruption && task.interruption.detail !== untrackedQueuedDetail)) continue;
+      const entry = this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
+      if (!entry?.handedOffAt || entry.disposition || entry.message.own || entry.message.kind !== "message" ||
+          operationOf(entry) !== task.id || this.channels.store.currentControlSource(entry.sequence)) continue;
+      this.#startWork(task, entry.message.text, undefined, undefined, traceOf(entry),
+        undefined, undefined, [entry]);
+    }
     return this.ledger.auditUntrackedTasks(task => this.#patrolTaskActive(task.id) || task.sources.some(source => {
       const row = this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
       return !!row && this.channels.store.currentControlSource(row.sequence);
@@ -1202,7 +1216,7 @@ export class CCApplication {
   }
 
   async waitForWork() {
-    while (this.#inFlight.size) await Promise.all(this.#inFlight.values());
+    while (this.#inFlight.size || this.#acksInFlight.size) await Promise.all([...this.#inFlight.values(), ...this.#acksInFlight]);
   }
 
   readonly #legacyDeliveryChecks = new Set<string>();
@@ -1525,7 +1539,7 @@ export class CCApplication {
       if ((decision.operationGoal === "started" || decision.operationGoal === "verified") && task.operationGoal !== decision.operationGoal)
         task = this.ledger.record(task.id, {id:operation + ":operation-goal",kind:"operation-goal",goal:decision.operationGoal});
       const newAcceptance = task.id === operation && entry.message.kind === "message" && !entry.message.own;
-      task = await this.#acknowledgeWork(task, source, operation, decision, traceId, newAcceptance);
+      task = this.#acknowledgeWork(task, source, operation, decision, traceId, newAcceptance);
       const instruction = decision.instruction ?? text;
       if (workBatch && !this.#inFlight.has(task.id)) {
         const pending = workBatch.get(task.id) ?? { task, requests: [] };
@@ -1553,7 +1567,7 @@ export class CCApplication {
       }
       task ??= this.ledger.createTask({ id: operation, title: decision.title ?? text.slice(0, 120), source });
       if (!task.source) task = this.ledger.record(task.id, {kind:"add-source",source});
-      task = await this.#acknowledgeWork(task, source, operation, decision, traceId);
+      task = this.#acknowledgeWork(task, source, operation, decision, traceId);
       await this.#assist(task, task.source ?? source, decision.assistance, operation + ":assistance", traceId);
     } else if (decision.action === "close") {
       const blockedReport = formatBlockedReply(decision);
@@ -1613,7 +1627,7 @@ export class CCApplication {
     return { kind, source, revision: message.revision };
   }
 
-  async #acknowledgeWork(task: Task, source: SourceRef, operation: string, decision: Decision, traceId?: string, newAcceptance = false) {
+  #acknowledgeWork(task: Task, source: SourceRef, operation: string, decision: Decision, traceId?: string, newAcceptance = false) {
     const rawEstimate = decision.expectedAt?.trim();
     const instant = rawEstimate && /(?:Z|[+-]\d{2}:\d{2})$/i.test(rawEstimate) ? Date.parse(rawEstimate) : NaN;
     const now = Date.now();
@@ -1650,7 +1664,16 @@ export class CCApplication {
     }
     if (expectedAt && task.expectedAt !== expectedAt) task = this.ledger.record(task.id, { kind: "estimate", expectedAt });
     if (checkInAt && task.checkInAt !== checkInAt) task = this.ledger.record(task.id, { kind: "estimate", expectedAt: checkInAt, progressOnly: true });
-    if (reply) await this.#reply(source, reply, receiptId, task, false, undefined, traceId, undefined, newAcceptance ? expectedAt ?? checkInAt : undefined);
+    if (reply) {
+      // Acceptance is a separate channel response, not a prerequisite for an authorized task.
+      const taskId = task.id;
+      const pending = this.#reply(source, reply, receiptId, task, false, undefined, traceId, undefined,
+        newAcceptance ? expectedAt ?? checkInAt : undefined, true)
+        .catch(error => this.#event("task.ack-not-sent", "The acknowledgment did not send; task execution is independent.",
+          "router", taskId, undefined, {state:"failed",traceId,code:error instanceof RoleRunError ? error.code : "ack-failed"}))
+        .finally(() => this.#acksInFlight.delete(pending));
+      this.#acksInFlight.add(pending);
+    }
     return task;
   }
 
@@ -2370,6 +2393,9 @@ export class CCApplication {
         const priorAttempt = previousChallenge ? Date.parse(previousChallenge.expiresAt) > Date.now() ? "active" : "expired" : "none";
         const continuation = inputs.some(entry => this.#routeContext(entry).assistanceTask?.id === current.id) && !!previous?.operation?.authorization;
         const requestPhase = continuation ? "confirmation" : inputs.length ? "new-input" : "internal";
+        const privateNativeOutput = (original?.message.channel === "web" && original.message.senderId === "console-operator") ||
+          inputs.some(entry => entry.message.channel === "web" && entry.message.senderId === "console-operator" &&
+          entry.message.operatorTaskInput?.taskId === current.id);
         const carriedRequirements = [
           ...(original && (inputs.length > 0 || priorUpdates.length > 0) && !activeSequences.has(original.sequence)
             ? ["Original task request: " + original.message.text] : []),
@@ -2400,6 +2426,7 @@ export class CCApplication {
           currentFacts: [...assistanceFacts, ...(current.operationGoal ? [
             "Required final outcome: " + current.operationGoal,
             "Verified private handoff route: " + (this.#accountHolderRoute(current) ? "available" : "unavailable"),
+            ...(privateNativeOutput ? ["Originating client output is available to this authenticated console requester: the ordinary execution history in this same task shows the original native tool result. Return only the officially displayed user-facing challenge there, never machine credentials. The holder can compare that original output with the private notification; the message alone is not the source to trust. No additional terminal is missing for viewing that output."] : []),
             "Prior effects: " + (current.interruption?.reason === "unknown-effect" ? "inspect the existing effect before initiating anything again"
               : priorAttempt === "expired" && requestPhase === "new-input" ? "the previous device attempt expired. Any one-at-a-time or wait-for-confirmation instruction for that attempt has ended. A fresh explicit request to start is not a repeat of the previous attempt; keep lasting scope and provider rules, and use the native client for the new action."
               : priorAttempt === "active" || previous?.operation?.stage === "started" ? "check the existing effect before initiating anything again" : "no start recorded; old blocker text is not a tool attempt")
@@ -2624,7 +2651,7 @@ export class CCApplication {
       await this.#assist(latest, judged.source, {
           accountHolderAuthorization: true,
           text: challenge.presentation === "originating-client"
-            ? "本次登录授权链接：" + challenge.verificationUrl + "。本次客户端给出的短码是 " + challenge.userCode + "。请按官方页面提示，与发起登录的客户端核对同一个码；如果无法核对，先别确认。确认完回这条消息，不用发回短码。"
+            ? "本次登录授权链接：" + challenge.verificationUrl + "。本次客户端给出的短码是 " + challenge.userCode + "。请先和发起登录的客户端核对同一个码；如果是在任务页发起的，核对该次工具的原始输出，不能只凭这条消息确认。确认完回这条消息，不用发回短码。"
             : "请打开 " + challenge.verificationUrl + "，用本人账号核对短码 " + challenge.userCode + " 并确认。确认后回这条消息告诉我一声，不用把短码发回来。",
           checkAt: challenge.expiresAt,
           nextStep: "Verify the already initiated operation with the official provider or client. Do not initiate a new attempt.",
@@ -2696,6 +2723,7 @@ export class CCApplication {
       ? { action: "reply", text: verdict.requesterReply ?? work.result.trim(), artifact: verdict.artifact }
       : { action: "close", instruction: "Lead result independently verified." } : undefined;
     const askDisposition = async (input: Turn, first = false): Promise<Decision | undefined> => {
+      if (!currentResult()) return;
       // An already persisted old-format review can still recover through its original protocol.
       if (verdict.finalApproved === undefined)
         return this.#askRouter<Decision>(input, first ? { ...handoff, from: "review" } : undefined, scope);
@@ -2710,6 +2738,9 @@ export class CCApplication {
     if (sameDisposition && saved.requirements !== requirements) { staleReview(); return; }
     const recordedDecision = sameDisposition ? saved.decision : undefined;
     const delivery = approvedDelivery ?? recordedDecision ?? await askDisposition(deliveryTurn, true).then(async decision => {
+      // A fresh requirement may arrive while the old disposition model is running.
+      // Do not let the superseded result queue another Control or Lead turn ahead of it.
+      if (!currentResult()) return;
       if (actionable(decision)) return decision;
       if (decision?.action !== "control") return askDisposition({ ...deliveryTurn,
         objective: deliveryTurn.objective + " The previous decision did not record a next action. Decide the disposition now, without another handoff or fact lookup."
@@ -2721,6 +2752,7 @@ export class CCApplication {
         evidence: [deliveryTurn.message, ...deliveryTurn.evidence ?? [],
           ...(source ? this.#outboundEvidence(source, undefined, decision.outboundQuery) : [])]
       }, { ...scope, resume: verdict.finalApproved === false ? this.ledger.task(task.id)?.sessions.control : undefined });
+      if (!currentResult()) return;
       return askDisposition({
         ...deliveryTurn,
         objective: deliveryTurn.objective + " With Control's lookup complete, decide the final disposition using the recorded delivery state.",
@@ -2814,7 +2846,7 @@ export class CCApplication {
   }
 
   async #reviewOutgoing(task: Task | undefined, source: SourceRef, draft: string,
-    purpose: "reply" | "delivery" | "assistance", traceId?: string, deadline?: string, accountHolderAuthorization?: AuthorizationHandoff["presentation"]) {
+    purpose: "reply" | "delivery" | "assistance" | "acceptance", traceId?: string, deadline?: string, accountHolderAuthorization?: AuthorizationHandoff["presentation"]) {
     const readSource = () => this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
     const basis = () => {
       const current = task && this.ledger.task(task.id);
@@ -2823,8 +2855,10 @@ export class CCApplication {
         const entry = ref && this.channels.store.message(ref.channel, ref.conversationId, ref.messageId, true);
         return [ref, entry?.message.revision, entry?.disposition];
       }) : [];
-      return JSON.stringify([current?.phase, current?.requirementEventId, current?.work?.eventId,
-        current?.followUp?.eventId, request?.message.revision, request?.disposition, revisions]);
+      const accepting = purpose === "acceptance";
+      const phase = accepting && current && current.phase !== "closed" && current.phase !== "delivered" ? "active" : current?.phase;
+      return JSON.stringify([phase, current?.requirementEventId, accepting ? undefined : current?.work?.eventId,
+        accepting ? undefined : current?.followUp?.eventId, request?.message.revision, request?.disposition, revisions]);
     };
     const snapshot = basis();
     const request = readSource();
@@ -2837,7 +2871,7 @@ export class CCApplication {
         "Reply purpose: " + purpose,
         ...(accountHolderAuthorization ? ["Recipient is the original requester's verified private route. Preserve the provider's exact official page. " +
           (accountHolderAuthorization === "originating-client"
-            ? "Preserve the exact client-displayed user code and the instruction to compare it with the originating client before approving. Do not direct them to the task detail or suggest approving based only on this message."
+            ? "Preserve the exact client-displayed user code and the instruction to compare it with the originating client output before approving. Ordinary native tool output can be checked in the authenticated console when the request was initiated there; there is no extra authorization panel. Never suggest approving based only on the notification."
             : "Preserve its user-facing confirmation code; do not include client credentials or ask for a code in reply.")] : []),
         ...(deadline ? ["Preserve the stated deadline: " + deadline] : []),
         ...(accountHolderAuthorization ? this.#deviceChallengeEvidence(task?.work) : []),
@@ -2865,10 +2899,10 @@ export class CCApplication {
   }
 
   async #reply(source: SourceRef, text: string, operation: string, task?: Task, delivery = false,
-    file?: {path:string;kind:"image"|"file"}, traceId?: string, mentions?: string[], promisedAt?: string) {
+    file?: {path:string;kind:"image"|"file"}, traceId?: string, mentions?: string[], promisedAt?: string, acceptance = false) {
     const existing = this.channels.store.receipt(operation);
     if (text.trim() && !existing)
-      text = await this.#reviewOutgoing(task, source, text, delivery ? "delivery" : "reply", traceId, promisedAt);
+      text = await this.#reviewOutgoing(task, source, text, delivery ? "delivery" : acceptance ? "acceptance" : "reply", traceId, promisedAt);
     if (task) this.ledger.recordReceipt({
       id: operation, taskId: task.id, source, outcome: "unknown", ...(promisedAt && {promisedAt}),
       ...(delivery && { final: true, workEventId: task.work?.eventId, fileAttached: file !== undefined })
