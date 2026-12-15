@@ -825,14 +825,14 @@ export class CCApplication {
     }), at);
   }
 
-  async #askTaskLead(task: Task, turn: Turn, traceId: string, savedResultNeedsReview = false, handoff?: PeerHandoff): Promise<Decision | undefined> {
+  async #askTaskLead(task: Task, turn: Turn, traceId: string, savedResultNeedsReview = false, handoff?: PeerHandoff, initializeLead = false): Promise<Decision | undefined> {
     let decision: Decision | undefined;
     let failure: unknown;
     await this.#trackWork(task.id, async () => {
       try {
         if (!this.#available()) return;
         const current = this.ledger.task(task.id);
-        if (!current?.sessions.work) return;
+        if (!current || (!current.sessions.work && !initializeLead)) return;
         const result = await this.#role("work", { ...turn, task: task.id }, {
           taskId: task.id, traceId, resume: current.sessions.work, handoff, readOnlyProgress: true,
           schema: { ...reviewDispositionSchema, properties: { ...reviewDispositionSchema.properties,
@@ -840,6 +840,7 @@ export class CCApplication {
               : ["work", "control", "close", "follow_up", "assist"] } } },
           guidance: "Use the original request, subsequent task messages, and the verified results. Choose the actionable continuation or real dependency; if neither exists, return close with blockedSummary once. The host applies your decision. " + blockedReplyGuide
         });
+        if (!this.ledger.task(task.id)?.sessions.work) this.ledger.record(task.id,{kind:"link-session",role:"work",sessionId:result.sessionId});
         const output = result.output;
         decision = savedResultNeedsReview && output && typeof output === "object" && "action" in output && output.action === "review"
           ? {action:"review"} : singleRouterDecision(output);
@@ -932,7 +933,7 @@ export class CCApplication {
     const task = notice.taskId ? this.ledger.task(notice.taskId) : undefined;
     if (task && notice.kind === "follow-up" && notice.plan.kind === "person") {
       try {
-        await this.#settleAssistanceDeadline(task, notice);
+        await this.#notifyLeadOfAssistanceDeadline(task, notice);
       } catch (error) {
         if (!this.#recordPatrolRejection(notice, error)) throw error;
       }
@@ -978,13 +979,7 @@ export class CCApplication {
     const originalQueueSource = notice.kind === "interruption" && task?.interruption?.detail === untrackedQueuedDetail && task.source;
     const originalQueueRequest = originalQueueSource && this.channels.store.message(
       originalQueueSource.channel, originalQueueSource.conversationId, originalQueueSource.messageId, true);
-    const linkedInputs = task ? [task.source, ...task.sources.slice(-6), ...task.requirementSources?.slice(-6) ?? []].flatMap(ref => {
-      const entry = ref && this.channels.store.message(ref.channel, ref.conversationId, ref.messageId, true);
-      return entry && !entry.disposition && !entry.message.own ? [entry] : [];
-    }) : [];
-    const taskHistory = [...new Map(linkedInputs.map(entry => [entry.sequence, entry])).values()]
-      .sort((a,b) => a.sequence - b.sequence)
-      .map(entry => JSON.stringify({ source: sourceOf(entry), text: entry.message.text.slice(0, 1600) }));
+    const taskHistory = task ? this.#linkedTaskHistory(task) : [];
     const turn: Turn = {
       objective: savedResultNeedsReview
         ? "There is an existing Work result with no independent Review verdict. Choose review to give that exact result to Review. Do not rerun Work, repeat prior effects, or deliver it on your own. If evidence is missing, ask Control, record a real dependency, or close with a truthful reason."
@@ -1216,106 +1211,99 @@ export class CCApplication {
     return true;
   }
 
-  async #settleAssistanceDeadline(task: Task, notice: Extract<DueNotice, {kind: "follow-up"}>) {
+  #linkedTaskHistory(task: Task) {
+    const active = [task.source, ...task.sources.slice(-6), ...task.requirementSources?.slice(-6) ?? []].flatMap(ref => {
+      const entry = ref && this.channels.store.message(ref.channel,ref.conversationId,ref.messageId,true);
+      return entry && !entry.disposition && !entry.message.own ? [entry] : [];
+    });
+    return [...new Map(active.map(entry=>[entry.sequence,entry])).values()]
+      .sort((a,b)=>a.sequence-b.sequence)
+      .map(entry=>JSON.stringify({source:sourceOf(entry),text:entry.message.text.slice(0,1600)}));
+  }
+
+  async #readAssistanceResponses(receipt: Receipt | undefined, deadline: string) {
+    const request = receipt?.assistance;
+    if (!request || receipt.outcome !== "sent" || !receipt.messageId || !receipt.recipientId)
+      return ["No confirmed assistance receipt identifies a conversation to check."];
+    const until = Date.parse(deadline);
+    const from = Math.min(Date.parse(request.requestedAt ?? receipt.at ?? deadline), until);
+    const rows = new Map(this.channels.store.assistanceCandidates(request.channel, request.conversationId,
+      receipt.recipientId, from, until, receipt.messageId).map(row => [row.messageId,row]));
+    const history = await this.channels.readHistory(request, from, until + 1).catch(() => undefined);
+    for (const row of history ?? []) {
+      if (row.channel !== request.channel || row.conversationId !== request.conversationId || row.kind !== "message" ||
+          row.own || row.senderId !== receipt.recipientId || row.occurredAt < from || row.occurredAt > until) continue;
+      const stored = this.channels.store.message(row.channel,row.conversationId,row.messageId,true);
+      if (!stored?.disposition) rows.set(row.messageId,stored?.message ?? row);
+    }
+    return [
+      history ? "Checked the recorded assistance conversation through the deadline."
+        : "Provider history was unavailable; these are only locally observed replies.",
+      ...[...rows.values()].sort((a,b) =>
+        Number(localReplyTo(b) === receipt.messageId) - Number(localReplyTo(a) === receipt.messageId) || b.occurredAt - a.occurredAt)
+        .slice(0,24).map(row => "Assistance response candidate: " + JSON.stringify({
+          source:{channel:row.channel,conversationId:row.conversationId,messageId:row.messageId}, occurredAt:new Date(row.occurredAt).toISOString(),
+          directlyQuotesRequest:localReplyTo(row) === receipt.messageId, text:row.text.slice(0,1600),attachments:row.attachments?.length ?? 0
+        }))
+    ];
+  }
+
+  async #notifyLeadOfAssistanceDeadline(task: Task, notice: Extract<DueNotice, {kind:"follow-up"}>) {
     if (notice.plan.kind !== "person") return;
-    const followUpId = task.followUp?.eventId;
     const receipt = this.ledger.receipt(notice.plan.receiptId);
     const request = receipt?.assistance;
-    const authorizationRequester = request?.authorizationRequester ?? (receipt && this.ledger.events(task.id).some(event =>
+    const holder = request?.authorizationRequester ?? (receipt && this.ledger.events(task.id).some(event =>
       event.kind === "work-complete" && event.id + ":assistance" === receipt.id && event.operation?.authorization) ? receipt.source : undefined);
-    const sent = receipt && this.channels.store.receipt(receipt.id);
-    const recipientName = request?.recipientName ?? (request && receipt?.recipientId
-      ? this.channels.store.conversationMessages(request.channel, request.conversationId, 0, 100).items
-        .find(({message}) => !message.own && message.senderId === receipt.recipientId && message.senderName?.trim())?.message.senderName
-      : undefined);
-    const requestText = request?.requestText ?? sent?.sentText;
-    const deadlineEvidence = requestText && receipt?.outcome === "sent"
-      ? "Confirmed request (internal reference; summarize only what the requester needs): " + JSON.stringify({
-        recipient: recipientName, sentQuestion: requestText.slice(0, 1600), expectedReply: request?.expectedReply, blockingReason: request?.blockingReason, replyBy: notice.plan.checkAt
-      }) : undefined;
-    const until = Date.parse(notice.plan.checkAt);
-    const from = Math.min(Date.parse(request?.requestedAt ?? receipt?.at ?? notice.plan.checkAt), until);
-    const candidates = new Map<string, InboundMessage>();
-    let coverage = "The assistance target or channel history was unavailable; only received records can be verified.";
-    if (request && receipt?.messageId && receipt.recipientId) {
-      for (const row of this.channels.store.assistanceCandidates(
-        request.channel, request.conversationId, receipt.recipientId, from, until, receipt.messageId)) candidates.set(row.messageId, row);
-      const history = await this.channels.readHistory(request, from, until + 1).catch(() => undefined);
-      if (history) {
-        coverage = "Checked the recorded assistance conversation through the deadline.";
-        for (const row of history) {
-          if (row.channel === request.channel && row.conversationId === request.conversationId && row.kind === "message" && !row.own && row.senderId === receipt.recipientId
-              && row.occurredAt >= from && row.occurredAt <= until) {
-            const current = this.channels.store.message(row.channel, row.conversationId, row.messageId, true);
-            if (current?.disposition) continue;
-            if (current) candidates.set(row.messageId, current.message);
-            else if (!candidates.has(row.messageId)) candidates.set(row.messageId, row);
-          }
-        }
-      }
-    }
-    if (!this.#available()) return;
-    const observed = [...candidates.values()]
-      .sort((a,b) => Number(localReplyTo(b) === receipt?.messageId) - Number(localReplyTo(a) === receipt?.messageId) || b.occurredAt - a.occurredAt)
-      .slice(0, 24);
-    const alreadyChecked = !!receipt && task.work?.verificationReceiptId === receipt.id;
-    const directConfirmation = !!authorizationRequester && !alreadyChecked && observed.some(row => localReplyTo(row) === receipt?.messageId);
-    const finishAuthorizationWait = (pending: Task) => {
-      // A local follow-up deadline is evidence that this wait ended, not a
-      // report about the remote provider's token or process state.
-      const source = request && inConversation(request, authorizationRequester!) ? authorizationRequester
-        : request && receipt?.messageId ? {channel:request.channel,conversationId:request.conversationId,messageId:receipt.messageId}
-        : pending.source;
-      return this.#reportAssistanceBlocker(pending, "这轮确认的等待时间到了，我还没验到登录成功。",
-        notice.id, notice.id, "The authorization follow-up deadline passed without a verified client session.",
-        undefined, notice, source, !!pending.sessions.work, [
-          "The ledger's follow-up deadline has arrived: " + notice.plan.checkAt + ". The current task has no verified client session.",
-          "This is a blocker update, not a claim the provider expired the authorization or that the operation was delivered. Do not ask for another login or verification code."
-        ]);
-    };
-    if (authorizationRequester && !directConfirmation) {
-      await finishAuthorizationWait(task);
-      return;
-    }
-    const facts = observed.map(row => "Assistance response candidate: " + JSON.stringify({
-      source: {channel:row.channel, conversationId:row.conversationId, messageId:row.messageId},
-      occurredAt: new Date(row.occurredAt).toISOString(), directlyQuotesRequest: localReplyTo(row) === receipt?.messageId,
-      text: row.text.slice(0, 1600), attachments: row.attachments?.length ?? 0
-    }));
-    const owner = !!task.sessions.work;
-    if (observed.length || deadlineEvidence) this.#event("patrol.handoff", owner ? "Assistance evidence handed to the original task Lead" : "Unassigned assistance evidence handed to Router",
-      owner ? "work" : "router", task.id, undefined, { traceId: notice.id });
     const turn: Turn = {
-      task: task.id,
-      objective: "The one assistance deadline has arrived. The host checked the named recipient's recorded conversation. Assess whether any candidate actually supplies the requested assistance; unrelated replies, acknowledgments, and promises are not the information. If a useful response was provided by the deadline, return work with a concrete continuation of the original task. Otherwise return close with blockedSummary. In everyday words name the person from the confirmed send (never their internal ID), say the time was when the Bot asked them to reply, not something they agreed to, and list exactly which facts or records are still missing. Lead with the verified root blocker when known. Distinguish not obtaining production data because sign-in or read-only access failed from the fields a colleague was asked to look up as a workaround. Do not equate the wording of a broad historical request or the Bot’s planned next step with a real missing input. If the record or failed sample was never identified, say what identifier or source is needed to identify it rather than presenting hypothetical checks as results being awaited. Put that in blocker; omit a generic ask if the requester is not the person supplying the data. State what you can do after receiving it only when useful. " + blockedReplyGuide + " Do not extend the wait or send another reminder. If history was unavailable, say no usable response was verified, not that the person definitely never replied.",
-      message: JSON.stringify(notice),
-      currentFacts: [coverage, ...(deadlineEvidence ? [deadlineEvidence] : []), ...facts],
-      evidence: [describe(task)]
+      task:task.id,
+      objective: "The one assistance deadline has arrived. The ledger is only notifying you; it did not check whether the blocker changed. You are the owner of the decision. Choose control if you need to check the original assistance conversation and recent replies. Judge actual assistance, not acknowledgments or promises. Then choose work for a concrete step, close with blockedSummary if you cannot continue, or follow_up only for a new actionable condition. When you need help, first check the current task and linked messages for a named person responsible for that subject. Use the contact index to verify identity and reachability, or to find a person by responsibility when the task did not name one. Prefer the current applicable assignment over older general roles; do not guess when they conflict. Return assist for the verified person and specify exactly what to ask and by when. If nobody suitable can be found, tell the task owner what kind of person and specific information are needed. Describe the real blocker and any remaining evidence gap, not a generic status. " +
+        (holder ? "For this existing authorization, check only the original client or the bound reply; never start a new login from this reminder. Do not treat sending the earlier message as proof of success." : ""),
+      message:JSON.stringify(notice),
+      history:this.#linkedTaskHistory(task),
+      currentFacts:[
+        "Recorded request and deadline: " + JSON.stringify({ receipt:receipt?.outcome, recipient:request?.recipientName,
+          sentQuestion:holder ? undefined : request?.requestText?.slice(0,1600), expectedReply:request?.expectedReply,
+          blockingReason:request?.blockingReason, replyBy:notice.plan.checkAt }),
+        ...(task.work?.result ? ["Latest task finding: " + task.work.result] : [])
+      ]
     };
-    const hasEvidence = observed.length > 0 || !!deadlineEvidence;
-    const decision = hasEvidence ? await (owner ? this.#askTaskLead(task, turn, notice.id)
-      : this.#askRouter<Decision>(turn, undefined, { taskId: task.id, traceId: notice.id })) : undefined;
-    if (!this.#available() || (hasEvidence && !decision)) return;
-    const current = this.ledger.task(task.id);
-    if (!current || current.followUp?.eventId !== followUpId || this.#inFlight.has(task.id)) return;
-    if (observed.length && decision?.action === "work" && decision.instruction?.trim()) {
-      this.#startWork(current, decision.instruction, undefined, undefined, notice.id,
+    this.#event("patrol.handoff", "Assistance deadline reminder handed to the task Lead",
+      "work",task.id,undefined,{traceId:notice.id});
+    let selected = await this.#askTaskLead(task,turn,notice.id,false,undefined,true);
+    let facts: string[] = [];
+    if (selected?.action === "control" && this.ledger.currentDueTask(notice)) {
+      // Evidence is fetched only on behalf of the Lead's explicit lookup,
+      // never by the patrol's deadline scan.
+      facts = await this.#readAssistanceResponses(receipt,notice.plan.checkAt);
+      const current = this.ledger.currentDueTask(notice);
+      if (!current) return;
+      selected = await this.#askTaskLead(current,{
+        ...turn, objective: "Use the requested assistance lookup to choose the next action. " + turn.objective,
+        currentFacts:[...turn.currentFacts ?? [],...facts]
+      },notice.id);
+    }
+    const current = this.ledger.currentDueTask(notice);
+    if (!current || !selected || !this.#available()) return;
+    if (selected.action === "work" && selected.instruction?.trim()) {
+      this.#startWork(current, selected.instruction, undefined, undefined, notice.id,
         undefined, undefined, [], notice, undefined, facts);
-    } else {
-      if (authorizationRequester) {
-        await finishAuthorizationWait(current);
-        return;
-      }
-      const shortTime = this.#acceptanceTimeLabel(notice.plan.checkAt, Date.now());
-      const root = request?.blockingReason?.trim();
-      const expected = request?.expectedReply?.trim();
-      const baseline = request && receipt?.outcome === "sent"
-        ? (root ? root.replace(/[。！？]+$/u, "") + "。" : "") + "我请" + (recipientName ?? "对方") +
-          "在 " + shortTime + " 前回复。" + (expected ? "到点还没拿到：" + expected.replace(/[。！？]+$/u, "") + "。"
-            : "到点没收到回复，原消息也没有列明要回哪份记录。")
-        : "我没找到这次请谁核对、要核对什么的记录，先不继续等了。";
-      await this.#reportAssistanceBlocker(current, (decision?.action === "close" && formatBlockedReply(decision)) || baseline,
-        notice.id, notice.id, request?.blockingReason ?? "等回复到期，未收到可继续处理的结果。", request?.ownerRef, notice, undefined, true);
+    } else if (selected.action === "close") {
+      const summary = formatBlockedReply(selected);
+      if (!summary) return;
+      const privateSource = holder && (request && inConversation(request,holder) ? holder :
+        request && receipt?.messageId ? {channel:request.channel,conversationId:request.conversationId,messageId:receipt.messageId} : holder);
+      await this.#reportAssistanceBlocker(current,summary,notice.id,notice.id,selected.instruction ?? request?.blockingReason,
+        selected.blockedOwnerRef ?? request?.ownerRef,notice,privateSource,true,
+        ["This is the task Lead's response to the recorded follow-up deadline, not a successful operation delivery.", ...facts]);
+    } else if (selected.action === "assist" && current.source && selected.assistance) {
+      // The Lead has acted on the old wait. Only a successful new send may
+      // establish the replacement person wait.
+      if (!this.ledger.applyDueTaskDecision(notice,{kind:"follow-up",plan:null})) return;
+      const advanced = this.ledger.task(current.id);
+      if (advanced?.source) await this.#assist(advanced,advanced.source,selected.assistance,notice.id+":assistance",notice.id,undefined,undefined,true);
+    } else if (selected.action === "follow_up" && selected.followUp &&
+        (selected.followUp.kind !== "person" || selected.followUp.receiptId !== notice.plan.receiptId)) {
+      this.ledger.applyDueTaskDecision(notice,{kind:"follow-up",plan:selected.followUp});
     }
   }
 

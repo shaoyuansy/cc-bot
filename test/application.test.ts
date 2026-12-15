@@ -122,6 +122,11 @@ for (const confirmationResult of ["verified", "not-verified", "verification-reje
     if(options.role==="router") return result("router","",turn.message===start ? {
       action:"work",title:"Verify official login",instruction:staleApproach,operationGoal:"verified"
     } : {action:"work",taskId,instruction:"Check the existing authenticated client; do not initiate login.",operationGoal:"verified"});
+    if(options.readOnlyProgress && turn.objective.includes("one assistance deadline has arrived")) {
+      assert.match(turn.objective,/ledger is only notifying you/);
+      assert.equal(verifyCalls,0);
+      return result("lead","",{action:"close",blockedSummary:{blocker:"这轮确认的等待时间到了，我还没验到登录成功。",ask:""}});
+    }
     if(options.role==="review") {
       if(verifyCalls) return result("review","",{accepted:true,reason:"Authenticated provider check passed.",finalApproved:true,requesterReply:"Login verified."});
       assert.equal(options.reviewScope,"outward");
@@ -162,7 +167,7 @@ for (const confirmationResult of ["verified", "not-verified", "verification-reje
         return result("reply-review","",{accepted:false,text:"",reason:"Revise the recorded outcome."});
     }
     if (confirmationResult.startsWith("deadline") && turn.message.includes("等待时间到了")) {
-      assert.ok(turn.currentFacts?.some(f=>f.includes("follow-up deadline has arrived")&&f.includes(authorization.expiresAt)));
+      assert.ok(turn.currentFacts?.some(f=>f.includes("response to the recorded follow-up deadline")));
       if (confirmationResult==="deadline-rejected") return result("reply-review","",{accepted:false,text:"",reason:"The draft needs correction."});
     }
     return result("reply-review","",{accepted:true,text:turn.message,reason:"Approved exact handoff"});

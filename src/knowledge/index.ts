@@ -37,7 +37,7 @@ const memoryReadGuidance = "When prior conventions or known facts affect the dec
 const memoryWriteGuidance = "Maintain confirmed lasting team facts during the ordinary turn with native Read, Write or Edit. Search the index first: edit the matching entry when the fact changes and add an entry only for a genuinely new durable topic. Leave unchanged facts alone; keep temporary work and compaction handoffs in the conversation or task ledger. Start with a single > lookup description and no separate title: one or two concise sentences that name the topic, when to open the record and what it helps decide; never copy or truncate Summary for the index. In the body write Summary:, **Why:**, **How to apply:**, and optional **Clues:** for useful source pointers. If the reason is not documented, say so rather than guessing. Update the record, not the generated index.";
 const routerLearningGuidance = "Learn from conversations in this turn: when the user corrects a lasting rule, clarifies an ongoing preference or confirms a reusable team fact, update the matching memory now. Do not wait for a task to finish or a later compaction. Do not turn a one-off instruction into a lasting rule.";
 const leadLearningGuidance = "Learn as you execute: when a native check verifies a reusable method, an actual failure cause or a confirmed correction, proactively save the minimum durable lesson in this turn, even while the task is still in progress, blocked or waiting. Cite the scope and condition that make the lesson apply. Do not save incident-specific output, private information, credentials, guesses or routine progress. Do not delay work or its reply to look for a lesson. If the turn already established a reusable lesson but did not write it through native tools, optionally append a private <round-memory>{\"receiptId\":\"native evidence tool ID\",\"entry\":\"matching memory path\",\"replace\":\"exact old text, if correcting\",\"text\":\"new durable Markdown\"}</round-memory> after the result. The host saves it separately. Omit replace for a genuinely new entry; omit the marker if nothing new was verified. Exclude links or codes used to approve an operation, and all credentials.";
-const contactGuidance = "When a sender, form of address or responsible person matters, use the private contacts index supplied in context without reopening it; open the matching profile only if you need details beyond the index. Distinguish namesakes using verified actor IDs and evidence, not the same display name. Put only verified identity, responsibilities and lasting preferences in one Markdown file per person; link names or identities only when verified. Correct the same file with native Edit when the person corrects a fact. Temporary assignments belong in the task ledger; do not quote or attach the private profile in a channel.";
+const contactGuidance = "When a sender, form of address or responsible person matters, use the private contacts index supplied in context without reopening it; open the matching profile only if you need details beyond the index. Distinguish namesakes using verified actor IDs and evidence, not the same display name. Put only verified identity, responsibilities and lasting preferences in one Markdown file per person; link names or identities only when verified. Update the same profile with native Edit when a named person's lasting responsibility is explicitly assigned or corrected in task context. Update the profile lookup description too if that responsibility helps find them. Do not create a profile from a name alone, infer a responsibility from one answer, or treat a one-off assignment as lasting. Temporary assignments belong in the task ledger; do not quote or attach the private profile in a channel.";
 
 export function contactFactsForTurn(index: string, message: string): string[] {
   const query = message.normalize("NFKC").toLowerCase();
@@ -367,11 +367,12 @@ export async function openKnowledge(dataDir: string, usage?: MemoryUsageStore): 
     operatorPrinciples: openOperatorPrinciples(dataDir),
     session(role) {
       const router = role === "router";
+      const contactOwner = router || role === "work";
       return {
-        additionalDirectories: router ? [memoryDir, contactsDir] : [memoryDir],
+        additionalDirectories: contactOwner ? [memoryDir, contactsDir] : [memoryDir],
         indexPaths: router ? [memoryIndexPath, contactsIndexPath] : [memoryIndexPath],
         guidance: [memoryReadGuidance, ...(router ? [memoryWriteGuidance, routerLearningGuidance, contactGuidance]
-          : role === "work" ? [memoryWriteGuidance, leadLearningGuidance] : [])].join("\n"),
+          : role === "work" ? [memoryWriteGuidance, leadLearningGuidance, contactGuidance] : [])].join("\n"),
         hooks: {
           ...(usage && { PostToolUse: [{ matcher: "^(Read|Grep)$", hooks: [async event => {
             if (event.hook_event_name === "PostToolUse") await usage.observe(memoryDir, event);
@@ -401,7 +402,7 @@ export async function openKnowledge(dataDir: string, usage?: MemoryUsageStore): 
               if (typeof input?.file_path !== "string") continue;
               const file = resolve(event.cwd, input.file_path);
               if (isEntry(memoryEntriesDir, file) || categoryEntry.test(memoryRelative(file))) memoryChanged.add(file);
-              else if (router && isEntry(contactsEntriesDir, file)) contactsChanged = true;
+              else if (contactOwner && isEntry(contactsEntriesDir, file)) contactsChanged = true;
             }
             const updates = await Promise.allSettled([
               ...(memoryChanged.size ? [refreshChangedMemory(memoryChanged)] : []),

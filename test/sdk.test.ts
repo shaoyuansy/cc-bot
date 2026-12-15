@@ -171,6 +171,34 @@ test("official SDK streams a native Read result and keeps the SDK session ID on 
   assert.match(JSON.stringify(f.requests[2].messages), /Read finished/);
 });
 
+test("Lead corrects an existing contact's lasting responsibility and the index refreshes", { timeout: 30000 }, async (t) => {
+  let file:string;
+  const old="Owns the fixture release schedule.";
+  const updated="Owns verified database requests for the team.";
+  const f=await fixture(t, request=>{
+    const all=JSON.stringify(request.messages);
+    assert.match(JSON.stringify(request.system),/lasting responsibility is explicitly assigned/);
+    if(!all.includes("toolu_contact_read")) return {type:"tool_use",id:"toolu_contact_read",name:"Read",input:{file_path:file}};
+    if(!all.includes("toolu_contact_edit")) {
+      assert.ok(all.includes(old));
+      return {type:"tool_use",id:"toolu_contact_edit",name:"Edit",input:{file_path:file,old_string:old,new_string:updated}};
+    }
+    return {type:"text",text:"Updated the existing contact."};
+  });
+  const {openKnowledge}=await import("../src/knowledge/index.ts");
+  const {runRole}=await import("../src/role-runner.ts");
+  const knowledge=await openKnowledge(f.dataDir);
+  file=join(knowledge.contactsEntriesDir,"alice-fixture.md");
+  await writeFile(file,"# Alice Fixture\n\n> "+old+"\n");
+  await knowledge.refreshIndexes();
+  const {guidance,hooks,additionalDirectories}=knowledge.session("work");
+  const result=await runRole({...f,role:"work",guidance,hooks,resources:{additionalDirectories}},
+    {objective:"Use the existing verified contact",message:"Alice Fixture now owns database requests for the team, not just this task."});
+  assert.equal(result.text,"Updated the existing contact.");
+  assert.ok((await knowledge.readContactsIndex()).includes(updated));
+  assert.ok(!(await knowledge.readContactsIndex()).includes(old));
+});
+
 test("verification forks the original native client context without starting the operation again", { timeout: 30000 }, async (t) => {
   const originalScheme = "fixture-primary-config";
   let clientPath:string, statePath:string;

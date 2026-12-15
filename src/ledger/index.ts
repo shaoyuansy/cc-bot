@@ -413,7 +413,7 @@ export class TaskLedger {
     return this.#transaction(() => {
       const task = this.currentDueTask(notice);
       if (!task) return false;
-      if (event.kind === "follow-up" && (!event.plan || !(Date.parse(event.plan.checkAt) > Date.parse(timestamp(at))) ||
+      if (event.kind === "follow-up" && event.plan && (!(Date.parse(event.plan.checkAt) > Date.parse(timestamp(at))) ||
           event.plan.kind === "prerequisite" && (event.plan.taskId === task.id || !this.task(event.plan.taskId) ||
             isTerminal(this.#requireTask(event.plan.taskId))))) return false;
       this.#record(task, event);
