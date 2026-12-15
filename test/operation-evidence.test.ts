@@ -52,3 +52,22 @@ test("after restart a task keeps the operation's next owner and cannot close as 
     assert.throws(()=>restored.record("external",{kind:"delivered",receiptId:"unknown"}),/Operation outcome is not verified/);
   } finally {restored.close();}
 });
+
+test("authorization requires exact URL and user code in the same observed receipt", () => {
+  const e=new OperationEvidence();
+  const push=(event:object)=>e.observe(event as SDKMessage);
+  const url="https://example.test/verify/?client=cli#confirm", verificationCode="FIXTURE-USER-CODE";
+  const raw={stage:"started",nextOwner:"requester",nextStep:"Confirm",receiptId:"official",
+    authorization:{verificationUrl:url,userCode:verificationCode,expiresAt:"2027-04-05T09:10:00+08:00"}};
+  push({type:"assistant",message:{content:[{type:"tool_use",id:"official",name:"Bash"}]}});
+  push({type:"user",message:{content:[{type:"tool_result",tool_use_id:"official",content:`Visit ${url} and confirm ${verificationCode}. DO_NOT_PERSIST`}]}});
+  const evidence=e.snapshot(raw);
+  assert.ok(!JSON.stringify(evidence).includes("DO_NOT_PERSIST"));
+  const checkpoint=operationCheckpoint(raw,evidence);
+  assert.equal(checkpoint?.authorization?.verificationUrl,url);
+  assert.equal(checkpoint?.authorization?.userCode,verificationCode);
+  assert.equal(meetsOperationGoal("started",checkpoint),false);
+  const changed={...raw,authorization:{...raw.authorization,verificationUrl:"https://example.test/verify/"}};
+  assert.equal(operationCheckpoint(changed,e.snapshot(changed)),undefined);
+  assert.equal(operationCheckpoint({...raw,authorization:{...raw.authorization,userCode:"invented"}},evidence),undefined);
+});

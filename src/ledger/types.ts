@@ -18,7 +18,8 @@ export type InterruptionReason = "disconnected" | "model-unavailable" | "model-q
 
 export type WorkProgressRequest = { source: SourceRef; sequence: number };
 export type OperationStage = "not-started" | "started" | "verified";
-export type OperationCheckpoint = { stage: OperationStage; nextOwner: "lead" | "requester" | "provider" | "none"; nextStep: string; receiptId?: string };
+export type AuthorizationHandoff = { verificationUrl: string; userCode: string; expiresAt: string };
+export type OperationCheckpoint = { stage: OperationStage; nextOwner: "lead" | "requester" | "provider" | "none"; nextStep: string; receiptId?: string; authorization?: AuthorizationHandoff };
 export type OperationGoal = Exclude<OperationStage, "not-started">;
 export type WorkArtifact = { name: string; kind: "image" | "file" };
 export type ResultDelivery = { kind: "artifact" | "text"; source: SourceRef; revision: string };
@@ -55,7 +56,7 @@ export interface Task {
   };
 }
 
-export type WorkToolReceipt = {id:string; tool:string; outcome:"no-result" | "tool-error" | "tool-returned"};
+export type WorkToolReceipt = {id:string; tool:string; outcome:"no-result" | "tool-error" | "tool-returned"; userHandoffFingerprint?: string};
 export type WorkMemoryEvidence = { principles: string[]; reads: string[] };
 export type WorkPermissionDenial = { tool: string; count: number };
 

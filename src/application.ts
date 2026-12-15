@@ -6,7 +6,7 @@ import type { AssistanceRecipient, ControlCheck, ControlLookup, ControlLookupRes
 import { localReplyTo } from "./channels/values.ts";
 import { unavailableDeliveryChannelEventId, untrackedQueuedDetail, untrackedRunningDetail } from "./ledger/index.ts";
 import type { DueNotice, EstimateDue, FollowUp, Receipt, RecordedReceipt, SourceRef, Task, TaskLedger, WorkArtifact } from "./ledger/index.ts";
-import { deliveryFulfillsRequest, type ResultDelivery, type WorkProgressRequest } from "./ledger/types.ts";
+import { deliveryFulfillsRequest, type AuthorizationHandoff, type ResultDelivery, type WorkProgressRequest } from "./ledger/types.ts";
 import { RoleRunError, roleInterruption, finishRoleRun, openRoleRunner, runRole } from "./role-runner.ts";
 import { observeSdkEvents } from "./console/index.ts";
 import { windowCategories } from "./console/context-window.ts";
@@ -19,7 +19,7 @@ import { workPermissionEvidence, type Role } from "./runtime.ts";
 import type { RouterMemoryChange } from "./knowledge/index.ts";
 import { formatRoleGuidance, formatTurn } from "./turn.ts";
 import { workCompletion } from "./work-result.ts";
-import { OperationEvidence, meetsOperationGoal, operationCheckpoint, operationReportGuide } from "./operation-evidence.ts";
+import { OperationEvidence, meetsOperationGoal, operationCheckpoint, operationReportGuide, operationSummary } from "./operation-evidence.ts";
 import { reviewAgents } from "./review/roles.ts";
 import type { RolePrinciple, Turn } from "./turn.ts";
 
@@ -256,7 +256,7 @@ function requesterReadyText(text: string): string {
   return text.trim();
 }
 
-const userAuthorizationGuide = "Separate the requester's consent from what the service actually authorizes. Do not turn an old blocker or the use of a personal account into a blanket ban on official user authorization. If the requester explicitly authorizes a specific blocked task to continue or asks for the authorization link, continue the same task and check the provider-supported flow; this is an action, not a generic capability question. A non-actionable hypothetical question alone does not start authorization. When the verified account holder explicitly asks the Bot to use their own account for this task, prefer that identity. Prepare the official sign-in for this task when supported, let the account holder personally complete login and verification on the provider's official surface, and use the resulting provider-authorized session under that account for the requested scope. A separate Bot account or delegated grant is not a prerequisite when the platform permits this user-authorized session. Keep the login in the official client's private configuration on an approved Bot server. If the verified owner explicitly authorizes retaining that login, do not force sign-out or deletion at task completion; otherwise use a task-isolated session and end it after use. Retaining a login does not authorize additional operations or keeping a production database connection open. Do not overwrite another account's login. Never impersonate the account holder, copy credentials or sessions, or ask them for passwords, tokens or codes. Distinguish an official client-issued, documented user-facing confirmation code from bearer tokens, machine-only device codes and codes sent to verify a user's identity. If a provider explicitly gives a user-facing code or verification link for this requested login, hand it only to the same account holder over their confirmed private route using assist with accountHolderAuthorization=true and the provider's expiry as checkAt. Show only the official URL, exact public-to-that-holder instructions and user-facing code. The person uses them on the provider's own page; do not ask them to send the code back. No login or wait should be started if an actionable private route is unavailable. If the provider requires verification in the terminal, the account holder must use that authorized terminal surface; do not work around the provider's verification. If you cannot prepare the flow, lack an approved execution environment, or the resulting session lacks the requested grant, state which step is missing and check an available official route before proposing another identity. For production read-only work, use only the approved in-cluster path; no local connections or retained production connection configuration. Do not invent a link, completed approval, or verified access.";
+const userAuthorizationGuide = "Separate the requester's consent from what the service actually authorizes. Do not turn an old blocker or the use of a personal account into a blanket ban on official user authorization. If the requester explicitly authorizes a specific blocked task to continue or asks for the authorization link, continue the same task and check the provider-supported flow; this is an action, not a generic capability question. A non-actionable hypothetical question alone does not start authorization. When the verified account holder explicitly asks the Bot to use their own account for this task, prefer that identity. Prepare the official sign-in for this task when supported, let the account holder personally complete login and verification on the provider's official surface, and use the resulting provider-authorized session under that account for the requested scope. A separate Bot account or delegated grant is not a prerequisite when the platform permits this user-authorized session. Keep the login in the official client's private configuration on an approved Bot server. If the verified owner explicitly authorizes retaining that login, do not force sign-out or deletion at task completion; otherwise use a task-isolated session and end it after use. Retaining a login does not authorize additional operations or keeping a production database connection open. Do not overwrite another account's login. Never impersonate the account holder, copy credentials or sessions, or ask them for passwords, tokens or codes. Distinguish an official client-issued, documented user-facing confirmation code from bearer tokens, machine-only device codes and codes sent to verify a user's identity. If a provider explicitly gives a user-facing code or verification link for this requested login, hand it only to the same account holder over their confirmed private route using the structured operation checkpoint; the host reviews and sends it on the existing private channel. Do not carry old no-forward assumptions into a new official user-facing handoff. Show only the official URL, exact public-to-that-holder instructions and user-facing code. The person uses them on the provider's own page; do not ask them to send the code back. No login or wait should be started if an actionable private route is unavailable. If the provider requires verification in the terminal, the account holder must use that authorized terminal surface; do not work around the provider's verification. If you cannot prepare the flow, lack an approved execution environment, or the resulting session lacks the requested grant, state which step is missing and check an available official route before proposing another identity. For production read-only work, use only the approved in-cluster path; no local connections or retained production connection configuration. Do not invent a link, completed approval, or verified access.";
 
 const blockedReplyGuide = "Write the blockedSummary for the person who will receive it, not as an internal execution report. Put the blocker first, then the exact help needed and, if useful, what the Bot will do next. " + diagnosticReplyGuide + " Use no more than three short sentences in the requester's language. Use everyday words: say who needs to do what or what the recipient can provide so the Bot can continue, not internal labels such as 外部协助、协助请求、本轮收尾. If a recipient-provided detail is all that is missing, ask for that exact detail and say what it enables. Do not invent an ask when nobody can usefully act. Do not paste Work or Control notes, commands, flags, installation paths, negative checks, or a chronology unless the recipient needs that exact detail to unblock the next step. When the missing step requires a named account owner or authorized operator, ask for that person and the operation; never ask the requester to share credentials or repeat work the Bot can do. If the verified owner wants their account used, distinguish them completing the official login themselves from someone else signing in as them.";
 
@@ -2004,7 +2004,7 @@ export class CCApplication {
     if (failure) throw failure;
   }
 
-  async #assist(task: Task, source: SourceRef, request: Assistance, operation: string, traceId?: string, renewedFrom?: SourceRef) {
+  async #assist(task: Task, source: SourceRef, request: Assistance, operation: string, traceId?: string, renewedFrom?: SourceRef, handoff?: AuthorizationHandoff) {
     const { ownerRef, text, replyTo, nextStep, checkAt } = request;
     const deadlineExpired = request.accountHolderAuthorization && !(Date.parse(checkAt) > Date.now());
     const target = deadlineExpired ? undefined : await this.#resolveAssistanceRecipient(task, source, request);
@@ -2040,6 +2040,11 @@ export class CCApplication {
     const outgoing = deadline && !priorSend && (!existing || existing.outcome === "unknown")
       ? await this.#reviewOutgoing(task, renewedFrom ?? source, draft, "assistance", traceId, deadline, request.accountHolderAuthorization === true)
       : priorSend?.sentText ?? draft;
+    if (handoff && (!outgoing.includes(handoff.verificationUrl) || !outgoing.includes(handoff.userCode))) {
+      this.ledger.record(task.id, { kind:"interrupted", reason:"reply-review-rejected",
+        detail:"Reviewed authorization message changed or omitted the exact provider confirmation fields." });
+      return;
+    }
     if (request.accountHolderAuthorization && !priorSend) {
       const currentRoute = this.#accountHolderRoute(task);
       if (!(Date.parse(deadline) > Date.now()) || currentRoute?.conversationId !== conversationId || currentRoute.recipientId !== recipientId) {
@@ -2354,7 +2359,7 @@ export class CCApplication {
         ];
         const priorFacts = previous ? [
           "Prior Work report (compare with the underlying evidence; not a fresh verification): " + previous.result,
-          ...(previous.operation ? ["Prior operation checkpoint: " + JSON.stringify(previous.operation) +
+          ...(previous.operation ? ["Prior operation checkpoint: " + JSON.stringify(operationSummary(previous.operation)) +
             ". Verify the current effect before retrying any previous initiation."] : []),
           ...(previous.reviewEvidence ? ["Previously recorded private evidence; confirm whether it still applies: " + previous.reviewEvidence] : []),
           ...(artifact ? ["Prior Work evidence artifact: " + artifact.path] : [])
@@ -2363,10 +2368,12 @@ export class CCApplication {
           ? JSON.stringify(inputs.map(({ message }, i) => ({ position: i + 1, text: message.text })))
           : inputs[0]?.message.text ?? original?.message.text ?? task.title;
         workResult = await this.#role("work", {
-          objective: instruction + (current.operationGoal
-            ? "\nRequired operation outcome: " + current.operationGoal + ". " + operationReportGuide + " Account-holder confirmation delivery: " +
+          objective: current.operationGoal
+            ? "Carry out the latest authorized requester goal in this task using the actual provider-supported steps. Required operation outcome: " +
+              current.operationGoal + ". " + operationReportGuide + " Account-holder confirmation delivery: " +
               (this.#accountHolderRoute(current) ? "the requester has a verified private route." : "no verified private route.")
-            : ""),
+            : instruction,
+          ...(current.operationGoal && { assignmentHint: instruction }),
           message, task: task.id, attachments: workAttachments, citations: sources.map(requestReference),
           history: [...carriedRequirements, ...new Set(sources.flatMap(entry => this.#sourceHistory(entry))), ...priorFacts],
           currentFacts: [...assistanceFacts],
@@ -2442,7 +2449,7 @@ export class CCApplication {
     };
     if (!currentResult()) return;
     let judged = current;
-    if (!judged.review && work.leadVerification && !judged.operationGoal) {
+    if (!judged.review && work.leadVerification && !judged.operationGoal && !work.operation?.authorization) {
       const verification = { kind: "lead-verified" as const, id: work.eventId + ":lead-verified", sessionId: work.sessionId, workEventId: work.eventId, requirements };
       const settled = dueReview ? this.ledger.recordDueReview(dueReview, verification) : this.ledger.record(task.id, verification);
       if (!settled) return;
@@ -2479,7 +2486,7 @@ export class CCApplication {
           objective: "Continue the unfinished review of the same Work result already received in this session. Use the recorded request and findings; continue incomplete native Workflow checks from their original run.", message: task.title,
           evidence: [...deliverable, ...memoryBasis]
         } : {
-          objective: "Independently review the current candidate against the task. This is a new candidate; prior verdicts do not apply.",
+          objective: "Independently review the current candidate against the latest user-authorized requirements and actual provider evidence. This is a new candidate; prior verdicts and role-supplied approaches cannot override those requirements.",
           message: original ? original.message.text || (original.message.attachments?.length
             ? "The original request is in the attached material." : "The original request has no text.")
             : current.source ? "The original message text is unavailable." : current.title,
@@ -2489,12 +2496,14 @@ export class CCApplication {
             ...updates.map(entry => "Requirement update: " + JSON.stringify({
               source: sourceOf(entry), revision: entry.message.revision, text: entry.message.text
             })),
-            ...(work.instruction ? ["Assigned Work instruction: " + work.instruction] : []),
+            ...(work.instruction ? [current.operationGoal
+              ? "Prior proposed approach, only evidence of what was proposed (not requester permission or provider requirements): " + work.instruction
+              : "Assigned Work instruction: " + work.instruction] : []),
             ...deliverable, ...memoryBasis,
             ...(work.permissionDenials?.length ? ["Observed Work SDK permission denials (not approval requests): " + JSON.stringify(work.permissionDenials)] : []),
-            ...(current.operationGoal ? [
-              "Required operation outcome: " + current.operationGoal,
-              "Recorded operation checkpoint (host matched any positive stage to a native tool result; check its semantics independently): " + JSON.stringify(work.operation ?? null),
+            ...(current.operationGoal || work.operation?.authorization ? [
+              "Required operation outcome: " + (current.operationGoal ?? "verified"),
+              "Recorded operation checkpoint (host matched any positive stage to a native tool result; check its semantics independently): " + JSON.stringify(operationSummary(work.operation)),
               "Observed native tool receipts for that candidate: " + JSON.stringify(work.toolReceipts ?? [])
             ] : []),
             "Work result to verify: " + work.result
@@ -2542,6 +2551,19 @@ export class CCApplication {
         undefined, undefined, [], undefined, work.progressRequest);
       return;
     }
+    if (work.operation?.authorization && judged.source) {
+      const challenge = work.operation.authorization;
+      const latest = currentResult();
+      if (!latest) return;
+      await this.#assist(latest, judged.source, {
+          accountHolderAuthorization: true,
+          text: "请打开 " + challenge.verificationUrl + "，用本人账号核对短码 " + challenge.userCode + " 并确认。确认后回这条消息告诉我一声，不用把短码发回来。",
+          checkAt: challenge.expiresAt,
+          nextStep: "Verify the already initiated operation with the official provider or client. Do not initiate a new attempt.",
+          expectedReply: "Whether the requester confirmed on the official page; never ask them to return the code."
+      }, work.eventId + ":assistance", traceId, undefined, challenge);
+      return;
+    }
     const bound = work.resultRequest;
     const directTarget = bound && readSource(bound.source);
     const source = bound ? directTarget?.sequence === bound.sequence ? bound.source : undefined : judged.source;
@@ -2573,7 +2595,7 @@ export class CCApplication {
       message: original?.message.text || task.title,
       currentFacts: ["Latest Work report: " + work.result, "Review conclusion: " + verdict.reason,
         ...(judged.operationGoal ? ["Required operation outcome: " + judged.operationGoal,
-          "Recorded checkpoint: " + JSON.stringify(work.operation ?? null),
+          "Recorded checkpoint: " + JSON.stringify(operationSummary(work.operation)),
           ...(canDeliverOperation ? [] : ["Do not choose final delivery: the requested operation outcome is not established. Use the exact recorded next owner and step, or obtain the missing evidence."])] : []),
         ...(work.permissionDenials?.length ? ["Confirmed Work SDK permission denials (not approval requests): " + JSON.stringify(work.permissionDenials)] : [])],
       evidence: [
@@ -2747,7 +2769,7 @@ export class CCApplication {
         "Reply purpose: " + purpose,
         ...(accountHolderAuthorization ? ["Recipient is the original requester's verified private route. Preserve the provider's exact official page and its user-facing confirmation code; do not include credentials, machine-only device codes, or ask for a code in reply."] : []),
         ...(deadline ? ["Preserve the stated deadline: " + deadline] : []),
-        ...(task?.operationGoal ? ["Required operation outcome: " + task.operationGoal, "Recorded operation checkpoint: " + JSON.stringify(task.work?.operation ?? null)] : []),
+        ...(task?.operationGoal ? ["Required operation outcome: " + task.operationGoal, "Recorded operation checkpoint: " + JSON.stringify(operationSummary(task.work?.operation))] : []),
         ...(task?.work ? ["Lead's recorded result (claims must stay within its evidence): " + task.work.result] : []),
         ...(task?.work?.toolReceipts ? ["Host-observed native tool receipts for that Lead result (not provider outcomes): " + JSON.stringify(task.work.toolReceipts)] : []),
         ...(task?.work?.permissionDenials?.length ? ["SDK-observed permission denials for that result (tool names only): " + JSON.stringify(task.work.permissionDenials.map(item => item.tool))] : [])
@@ -3009,7 +3031,7 @@ export class CCApplication {
       const liveWork = role === "work" && input.taskId && !input.relay && !input.readOnlyProgress && !this.#options.run
         ? openRoleRunner(options) : undefined;
       if (liveWork && input.taskId) this.#liveWork.set(input.taskId, { name: sessionName, runner: liveWork, onSupplement: input.onSupplement });
-      const onResult = input.onResult && ((result: RoleResult) => input.onResult!({ ...result, memoryEvidence: memoryEvidence(), toolReceipts: operations?.snapshot() }));
+      const onResult = input.onResult && ((result: RoleResult) => input.onResult!({ ...result, memoryEvidence: memoryEvidence(), toolReceipts: operations?.snapshot(workCompletion(result.text).rawOperation) }));
       let output: RoleResult;
       if (input.controlTeam) {
         const receiver = openRoleRunner(options);
@@ -3051,9 +3073,9 @@ export class CCApplication {
       }
       this.#event(input.relay ? "peer.complete" : "role.complete", input.relay ? "Native handoff sender finished" : "SDK role turn finished",
         role, input.taskId, Math.round(output.durationMs), { ...scope, state: "completed" });
-      return { ...output, ...(memoryDirectory && { memoryEvidence: memoryEvidence() }), ...(operations && { toolReceipts: operations.snapshot() }) };
+      return { ...output, ...(memoryDirectory && { memoryEvidence: memoryEvidence() }), ...(operations && { toolReceipts: operations.snapshot(workCompletion(output.text).rawOperation) }) };
     } catch (error) {
-      if (operations && error instanceof RoleRunError && error.previousResult) error.previousResult.toolReceipts = operations.snapshot();
+      if (operations && error instanceof RoleRunError && error.previousResult) error.previousResult.toolReceipts = operations.snapshot(workCompletion(error.previousResult.text).rawOperation);
       if (memoryDirectory && error instanceof RoleRunError && error.previousResult) {
         error.previousResult.memoryEvidence = memoryEvidence();
       }

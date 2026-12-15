@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
-import type { OperationCheckpoint, OperationGoal, WorkToolReceipt } from "./ledger/types.ts";
+import type { AuthorizationHandoff, OperationCheckpoint, OperationGoal, WorkToolReceipt } from "./ledger/types.ts";
 
-/** Capture only native tool names and observed outcomes. Input and output can contain secrets. */
+/** Keep bounded transient output for handoff evidence; persist only receipts and matched fingerprints. */
 export class OperationEvidence {
   #calls = new Map<string, WorkToolReceipt>();
+  #output = new Map<string, string>();
 
   observe(event: SDKMessage): void {
     if ((event.type !== "assistant" && event.type !== "user") || event.parent_tool_use_id) return;
@@ -14,17 +16,36 @@ export class OperationEvidence {
       if (event.type === "assistant" && block.type === "tool_use" && !event.error
           && /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(block.name) && /^[A-Za-z0-9_-]{1,100}$/.test(block.id) && !this.#calls.has(block.id)) {
         this.#calls.set(block.id, { id: block.id, tool: block.name, outcome: "no-result" });
-        if (this.#calls.size > 32) this.#calls.delete(this.#calls.keys().next().value!);
+        if (this.#calls.size > 32) {
+          const first = this.#calls.keys().next().value!;
+          this.#calls.delete(first);
+          this.#output.delete(first);
+        }
       }
       if (event.type === "user" && block.type === "tool_result") {
         const observed = this.#calls.get(block.tool_use_id);
-        if (observed) observed.outcome = block.is_error ? "tool-error" : "tool-returned";
+        if (observed) {
+          observed.outcome = block.is_error ? "tool-error" : "tool-returned";
+          if (!block.is_error) {
+            const body = typeof block.content === "string" ? block.content
+              : block.content?.flatMap(entry => entry.type === "text" ? [entry.text] : []).join("\n");
+            if (body) this.#output.set(block.tool_use_id, body.slice(0, 16_384));
+          }
+        }
       }
     }
   }
 
-  snapshot(): WorkToolReceipt[] {
-    return [...this.#calls.values()].map(receipt => ({ ...receipt }));
+  snapshot(raw?: unknown): WorkToolReceipt[] {
+    const candidate = raw as Partial<OperationCheckpoint> | undefined;
+    const challenge = authorizationHandoff(candidate?.authorization);
+    return [...this.#calls.values()].map(receipt => {
+      const output = this.#output.get(receipt.id);
+      const matched = challenge && receipt.id === candidate?.receiptId && receipt.outcome === "tool-returned" &&
+        output?.match(/https:\/\/[^\s<>"'`，。]+/gu)?.some(url => url === challenge.verificationUrl) &&
+        output.includes(challenge.userCode);
+      return { ...receipt, ...(matched && {userHandoffFingerprint: handoffFingerprint(challenge)}) };
+    });
   }
 }
 
@@ -35,6 +56,29 @@ export const operationStageGuide = [
   "When reviewing outward text, distinguish Host-observed tool receipts from Lead-authored evidence. A tool return is not the provider action outcome; require the relevant source or result for claims of a refusal, execution or completion. If only a probe ran, state what it proves and that the action was not attempted. Report the concrete missing step without shifting the work to the requester or inventing a permission failure. If delivery would finish an action request whose required action has not been done, reject the final delivery with the precise remaining step; changing the wording alone must not close the task."
 ].join(" ");
 
+function authorizationHandoff(raw: unknown): AuthorizationHandoff | undefined {
+  if (!raw || typeof raw !== "object") return;
+  const { verificationUrl, userCode, expiresAt } = raw as Partial<AuthorizationHandoff>;
+  if (typeof verificationUrl !== "string" || verificationUrl.length > 2048 || /[\s<>]/u.test(verificationUrl)
+    || typeof userCode !== "string" || !userCode.trim() || userCode.length > 64 || /[\r\n<>`]/u.test(userCode)
+    || typeof expiresAt !== "string" || !/(Z|[+-]\d{2}:\d{2})$/u.test(expiresAt) || !Number.isFinite(Date.parse(expiresAt))) return;
+  try {
+    const url = new URL(verificationUrl);
+    if (url.protocol !== "https:" || url.username || url.password) return;
+    // Retain the provider's full URL string, including query and fragment; never recompose it.
+    return { verificationUrl, userCode, expiresAt: new Date(expiresAt).toISOString() };
+  } catch { return; }
+}
+
+const handoffFingerprint = (challenge: AuthorizationHandoff) =>
+  createHash("sha256").update(JSON.stringify(challenge)).digest("hex");
+
+export function operationSummary(checkpoint: OperationCheckpoint | undefined) {
+  if (!checkpoint) return null;
+  const { authorization, ...facts } = checkpoint;
+  return { ...facts, ...(authorization && { accountHolderHandoff: true, expiresAt: authorization.expiresAt }) };
+}
+
 export function operationCheckpoint(raw: unknown, receipts: readonly WorkToolReceipt[]): OperationCheckpoint | undefined {
   if (!raw || typeof raw !== "object") return;
   const c = raw as Partial<OperationCheckpoint>;
@@ -43,12 +87,16 @@ export function operationCheckpoint(raw: unknown, receipts: readonly WorkToolRec
   if ((c.stage === "verified") !== (c.nextOwner === "none")) return;
   if (typeof c.nextStep !== "string" || !c.nextStep.trim() || c.nextStep.length > 360) return;
   if (c.stage !== "not-started" && !receipts.some(receipt => receipt.id === c.receiptId && receipt.outcome === "tool-returned")) return;
+  const authorization = c.stage === "started" && c.nextOwner === "requester" ? authorizationHandoff(c.authorization) : undefined;
+  if (c.authorization !== undefined && (!authorization || !receipts.some(receipt =>
+    receipt.id === c.receiptId && receipt.userHandoffFingerprint === handoffFingerprint(authorization)))) return;
   return { stage:c.stage, nextOwner:c.nextOwner, nextStep:c.nextStep.trim(),
-    ...(c.stage !== "not-started" && {receiptId:c.receiptId}) };
+    ...(c.stage !== "not-started" && {receiptId:c.receiptId}), ...(authorization && {authorization}) };
 }
 
 export function meetsOperationGoal(goal: OperationGoal | undefined, checkpoint: OperationCheckpoint | undefined): boolean {
+  if (checkpoint?.authorization) return false;
   return !goal || checkpoint?.stage === "verified" || goal === "started" && checkpoint?.stage === "started";
 }
 
-export const operationReportGuide = 'End with <operation-checkpoint>{"stage":"not-started|started|verified","nextOwner":"lead|requester|provider|none","nextStep":"the concrete remaining step or completed effect","receiptId":"native tool use id"}</operation-checkpoint>. Include receiptId for a started or verified stage, referring to its actual provider-result tool call from this turn; a diagnostic tool result does not prove initiation or verification. Set nextOwner to none only for verified. Report an unsupported or not-attempted start as not-started, even if prerequisites were checked. A missing or unverified checkpoint does not complete the operation. Never put credentials or verification challenges into the checkpoint.';
+export const operationReportGuide = 'End with <operation-checkpoint>{"stage":"not-started|started|verified","nextOwner":"lead|requester|provider|none","nextStep":"the concrete remaining step or completed effect","receiptId":"native tool use id"}</operation-checkpoint>. Include receiptId for a started or verified stage, referring to its actual provider-result tool call from this turn; a diagnostic tool result does not prove initiation or verification. Set nextOwner to none only for verified. Report an unsupported or not-attempted start as not-started, even if prerequisites were checked. A missing or unverified checkpoint does not complete the operation. For official device authorization issued to the requester, include authorization: {verificationUrl, userCode, expiresAt} inside a started/requester checkpoint. Read the native client’s actual output, preserve the complete official HTTPS URL (including query and fragment) and exact provider-displayed user code, and derive expiry from the provider output. Put these only in authorization, not the prose or notes. The host sends the reviewed handoff to the verified requester. Do not pack raw output, passwords, machine-only device codes, access tokens or refresh tokens into any field. Once the person confirms, verify the original attempt using the provider or the authenticated client without initiating another login.';
