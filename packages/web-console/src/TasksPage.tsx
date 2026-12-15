@@ -93,7 +93,7 @@ export function TaskDetail({ id, header, drafts }: { id: string; header?: ReactN
       {!query.error && task?.originatingAuthorization && <section className="conversation-tools task-authorization" aria-label="登录确认">
         <div><strong>登录确认</strong><span>这是发起登录的客户端显示的短码。</span></div>
         <div><code>{task.originatingAuthorization.userCode}</code>
-          <a href={task.originatingAuthorization.verificationUrl} target="_blank" rel="noopener noreferrer">打开官方确认页</a>
+          <a href={task.originatingAuthorization.verificationUrl} target="_blank" rel="noopener noreferrer">打开本次登录授权页</a>
           <time dateTime={task.originatingAuthorization.expiresAt}>{dateTime(task.originatingAuthorization.expiresAt)} 前有效</time></div>
       </section>}
       {!task ? query.loading ? <Loading>正在读取任务…</Loading> : query.error ? null : <EmptyState title="无法读取任务" /> :

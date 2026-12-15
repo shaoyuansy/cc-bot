@@ -2041,8 +2041,7 @@ export class CCApplication {
       ? await this.#reviewOutgoing(task, renewedFrom ?? source, draft, "assistance", traceId, deadline,
         request.accountHolderAuthorization ? handoff?.presentation ?? "private-message" : undefined)
       : priorSend?.sentText ?? draft;
-    if (handoff && (!outgoing.includes(handoff.verificationUrl) ||
-      (handoff.presentation === "originating-client" ? outgoing.includes(handoff.userCode) : !outgoing.includes(handoff.userCode)))) {
+    if (handoff && (!outgoing.includes(handoff.verificationUrl) || !outgoing.includes(handoff.userCode))) {
       this.ledger.record(task.id, { kind:"interrupted", reason:"reply-review-rejected",
         detail:"Reviewed authorization message changed or omitted the exact provider confirmation fields." });
       return;
@@ -2374,7 +2373,7 @@ export class CCApplication {
             ? "Carry out the latest authorized requester goal in this task using the actual provider-supported steps. Required operation outcome: " +
               current.operationGoal + ". " + operationReportGuide + " Account-holder confirmation delivery: " +
               (this.#accountHolderRoute(current)
-                ? "the requester has a verified private notification route and can view originating-client confirmation on the authenticated original task page."
+                ? "the Host delivers the reviewed confirmation to the verified requester. If the official flow asks them to look at the originating client, that client is this authenticated task page, which can display the same observed output. Do not assume a separate terminal is needed."
                 : "no verified private notification route.")
             : instruction,
           ...(current.operationGoal && { assignmentHint: instruction }),
@@ -2562,7 +2561,7 @@ export class CCApplication {
       await this.#assist(latest, judged.source, {
           accountHolderAuthorization: true,
           text: challenge.presentation === "originating-client"
-            ? "打开 " + challenge.verificationUrl + "，扫码后用原任务页「登录确认」里的本次短码核对。确认完回这条消息，不用把短码发过来。"
+            ? "本次登录授权链接：" + challenge.verificationUrl + "。原任务显示的短码是 " + challenge.userCode + "。请先在原任务「登录确认」核对同一个码，再用本人账号扫码确认。确认完回这条消息，不用发回短码。"
             : "请打开 " + challenge.verificationUrl + "，用本人账号核对短码 " + challenge.userCode + " 并确认。确认后回这条消息告诉我一声，不用把短码发回来。",
           checkAt: challenge.expiresAt,
           nextStep: "Verify the already initiated operation with the official provider or client. Do not initiate a new attempt.",
@@ -2775,7 +2774,7 @@ export class CCApplication {
         "Reply purpose: " + purpose,
         ...(accountHolderAuthorization ? ["Recipient is the original requester's verified private route. Preserve the provider's exact official page. " +
           (accountHolderAuthorization === "originating-client"
-            ? "The code is displayed only on the originating task page; do not add a code to this private notice."
+            ? "Preserve the exact client-displayed user code and the instruction to compare it with the originating task page before approving."
             : "Preserve its user-facing confirmation code; do not include client credentials or ask for a code in reply.")] : []),
         ...(deadline ? ["Preserve the stated deadline: " + deadline] : []),
         ...(task?.operationGoal ? ["Required operation outcome: " + task.operationGoal, "Recorded operation checkpoint: " + JSON.stringify(operationSummary(task.work?.operation))] : []),

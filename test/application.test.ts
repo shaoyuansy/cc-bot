@@ -158,7 +158,8 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
   const drafts=f.sent.filter(x=>x.text.includes(authorization.verificationUrl));
   assert.equal(drafts.length,1);
   assert.equal(drafts[0]!.conversationId,"operator-dm");
-  assert.equal(drafts[0]!.text.includes(authorization.userCode),presentation==="private-message");
+  assert.ok(drafts[0]!.text.includes(authorization.userCode));
+  if(presentation==="originating-client") assert.match(drafts[0]!.text,/核对同一个码/u);
   const view=originatingAuthorization(task,f.ledger);
   assert.equal(view?.userCode,presentation==="originating-client"?authorization.userCode:undefined);
   assert.equal(view?.verificationUrl,presentation==="originating-client"?authorization.verificationUrl:undefined);
@@ -175,7 +176,7 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
   assert.equal(f.ledger.tasks().length,1);
   assert.equal(verifyCalls,1);
   assert.equal(f.ledger.task(task.id)?.phase,"delivered");
-  assert.equal(f.sent.filter(x=>x.text.includes(authorization.userCode)).length,presentation==="private-message"?1:0);
+  assert.equal(f.sent.filter(x=>x.text.includes(authorization.userCode)).length,1);
   assert.equal(originatingAuthorization(f.ledger.task(task.id)!,f.ledger),undefined);
 });
 }
