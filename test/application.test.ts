@@ -1391,3 +1391,34 @@ test("a late blocked-report receipt updates the task detail without re-opening o
   assert.match(f.sent.find(x=>x.id===receiptId)!.text,/producer output wasn’t checked/u);
   assert.equal(queries,1);
 });
+
+test("progress on a closed investigation does not recycle the old evidence request", async t => {
+  const roles: string[] = [];
+  const oldAsk = "Need an independently verifiable log response";
+  const publicText = "The validation log says the total field was missing. We still need to compare the calculation output with the submitted payload to see where it was lost; that comparison has not been run.";
+  const f = await fixture(t, async (options, turn) => {
+    roles.push(options.role);
+    if (options.role === "router") return result("router","",{action:"task_progress",taskId:"closed-investigation"});
+    assert.equal(options.resume,"original-lead");
+    assert.equal(options.readOnlyProgress,true);
+    assert.match(turn.objective,/name the exact missing input, output or record/i);
+    assert.match(turn.objective,/Do not claim an access limitation unless observed/);
+    assert.match(turn.currentFacts?.join("\n") ?? "",/validation log says the total field was missing/);
+    assert.doesNotMatch(turn.currentFacts?.join("\n") ?? "",new RegExp(oldAsk));
+    return result("original-lead",publicText+"\n<review-evidence>\nInternal transfer details\n</review-evidence>");
+  });
+  const original=message("closed-source","Investigate the failure");
+  const source={channel:original.channel,conversationId:original.conversationId,messageId:original.messageId};
+  const id="closed-investigation";
+  f.ledger.createTask({id,title:"Investigate the failure",source});
+  f.ledger.record(id,{kind:"start"});
+  f.ledger.record(id,{kind:"link-session",role:"work",sessionId:"original-lead"});
+  f.ledger.record(id,{kind:"work-complete",sessionId:"original-lead",result:"The validation log says the total field was missing."});
+  f.ledger.record(id,{kind:"close",reason:oldAsk});
+  f.channels.receive(message("ask-closed-progress","What specific data is missing?",original.messageId));
+  await f.app.poll(); await f.app.waitForControl();
+  assert.deepEqual(roles,["router","work"]);
+  assert.equal(f.ledger.task(id)?.phase,"closed");
+  assert.equal(f.sent.length,1);
+  assert.equal(f.sent[0]?.text,publicText);
+});

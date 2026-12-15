@@ -227,6 +227,8 @@ const diagnosticReplyGuide = "For investigation replies, lead with the supported
 
 const requesterReplyGuide = "For outward replies, say what changed and what the requester needs next. " + diagnosticReplyGuide + " Keep private verification notes, filesystem paths, file line numbers, connector message IDs and tool or review traces in the task record. For a completed contact update, say who confirmed it and that the profile was updated, then list only the verified profile facts (for example: 已和对方确认，资料已更新： followed by the display name, identity and responsibilities). After a contact write, read back the changed fields and verify the contact can be found in the roster before saying the update is complete. Do not claim a confirmation or write that did not occur. Omit the 核对证据 section from the outward reply. A shareable link requested by the user is different from an internal locator.";
 
+const progressReplyGuide = diagnosticReplyGuide + " Treat earlier closeout wording and requests as historical, not facts or instructions to repeat. Do not replace a recorded direct error with a generic evidence or access blocker. Separate the recorded outcome from its uninvestigated upstream cause or an unverified current state. Name the exact missing input, output or record and what it would establish. Do not claim an access limitation unless observed for that specific check.";
+
 function requesterReadyText(text: string): string {
   // Old completed Lead reports can still contain a trailing private evidence appendix.
   // Strip only an explicitly headed appendix with actual internal locators, not ordinary evidence or links.
@@ -537,14 +539,15 @@ export class CCApplication {
           }
           const response = await this.#role("work", {
             task: task.id,
-            objective: "As the task Lead, answer the current progress question. This is a read-only status turn, not an instruction to execute, review, change or close the task. Return only the requester-facing text for Router to relay. Separate verified progress from remaining blockers.",
+            objective: "As the task Lead, answer the current progress question. This is a read-only status turn, not an instruction to execute, review, change or close the task. Return only the requester-facing text for Router to relay. " + progressReplyGuide,
             message: entry.message.text,
-            currentFacts: [this.#controlEvidence(task, source, true, false)],
+            currentFacts: this.#progressFacts(task, source),
             citations: [reference]
           }, { resume: task.sessions.work, taskId: task.id, traceId, workSource: source, readOnlyProgress: true });
-          if (!response.text.trim()) throw new Error("The task Lead returned no progress answer.");
+          const text = requesterReadyText(workCompletion(response.text, false).result);
+          if (!text) throw new Error("The task Lead returned no progress answer.");
           if (!original()) return acknowledge();
-          await this.#reply(source, response.text.trim(), operation + ":reply", task, false, undefined, traceId);
+          await this.#reply(source, text, operation + ":reply", task, false, undefined, traceId);
           acknowledge();
         } catch (error) { failure = error; }
       }, true);
@@ -1042,9 +1045,9 @@ export class CCApplication {
     try {
       result = await this.#role("work", {
         task:task.id,
-        objective:(task.checkInAt === notice.expectedAt ? "The first promised progress update is now due and the task is not yet delivered. " : "An externally communicated completion estimate is now due and the task is not yet delivered. ") + "Give a brief factual update for the original requester. Say what remains before they can use the result. Give a revised completion estimate only when supported; do not substitute a check-in time, close the task, or restart work. In text omit a new date because the Host formats expectedAt.",
+        objective:(task.checkInAt === notice.expectedAt ? "The first promised progress update is now due and the task is not yet delivered. " : "An externally communicated completion estimate is now due and the task is not yet delivered. ") + "Give a brief factual update for the original requester. Say what remains before they can use the result. Give a revised completion estimate only when supported; do not substitute a check-in time, close the task, or restart work. In text omit a new date because the Host formats expectedAt. " + progressReplyGuide,
         message:"Report the status of this overdue promise once.",
-        currentFacts:[this.#controlEvidence(task, source, true, false)]
+        currentFacts:this.#progressFacts(task, source)
       }, {resume:task.sessions.work,taskId:task.id,traceId:notice.id,readOnlyProgress:true,
         schema:{type:"object",properties:{text:{type:"string"},expectedAt:{type:"string"}},required:["text"],additionalProperties:false}});
     } catch (error) {
@@ -1054,7 +1057,7 @@ export class CCApplication {
       return;
     }
     const output = result.output as {text?: string; expectedAt?: string} | undefined;
-    let reply = output?.text?.trim() || result.text.trim();
+    let reply = requesterReadyText(workCompletion(output?.text?.trim() || result.text, false).result);
     if (!this.#available() || !reply || !this.ledger.currentEstimate(notice)) return;
     const raw = output?.expectedAt?.trim();
     const time = raw && /(?:Z|[+-]\d{2}:\d{2})$/i.test(raw) ? Date.parse(raw) : NaN;
@@ -1706,6 +1709,17 @@ export class CCApplication {
       this.#startWork(task, objective, undefined, [...new Set(materials.flat())], traceOf(entries[0]!),
         () => this.channels.acknowledge(entries.map(entry => entry.sequence)), undefined, entries);
     }
+  }
+
+  #progressFacts(task: Task, source: SourceRef): string[] {
+    if (!task.sources.some(item => inConversation(item, source))) return [JSON.stringify(taskIdentity(task))];
+    const work = task.work, review = task.review;
+    const observation = task.phase === "running" && !task.interruption ? this.#workObservations.get(task.id) : undefined;
+    return [JSON.stringify({ ...taskIdentity(task), expectedAt: task.expectedAt, workRecordedAt: work?.at,
+      report: work?.result.slice(0, 3200),
+      nativeWorkObservation: observation?.sessionId === task.sessions.work ? observation : undefined,
+      review: review && { accepted: review.accepted, finalApproved: review.finalApproved },
+      followUp: task.followUp?.plan, interruption: task.interruption?.reason })];
   }
 
   #controlEvidence(task: Task, source: SourceRef, exact: boolean, quote: boolean) {
