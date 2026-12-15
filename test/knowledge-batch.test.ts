@@ -149,3 +149,72 @@ test("native Router indexes four writes in one assistant tool batch before the n
   assert.match(snapshot.contacts, /Contact A[\s\S]*Contact B/);
   assert.doesNotMatch(snapshot.memory + snapshot.contacts, /PRIVATE_BODY_/);
 });
+
+async function categorizedFixture(k: Knowledge) {
+  const source = join(k.memoryDir, "categories", "fixture", "entries");
+  const sibling = join(k.memoryDir, "categories", "sibling", "entries");
+  await Promise.all([mkdir(source, { recursive: true }), mkdir(sibling, { recursive: true })]);
+  const entry = join(source, "rule.md"), index = join(k.memoryEntriesDir, "fixture.md");
+  const siblingIndex = join(k.memoryEntriesDir, "sibling.md");
+  const siblingText = "# Sibling\n\n- [Other rule](<../categories/sibling/entries/other.md>)\n";
+  await Promise.all([
+    writeFile(entry, "> Old rule\n\nSummary: Old value.\n"),
+    writeFile(index, "# Fixture category\n\n- [Old rule](<../categories/fixture/entries/rule.md>)\n"),
+    writeFile(join(sibling, "other.md"), "> Other rule\n"),
+    writeFile(siblingIndex, siblingText)
+  ]);
+  await k.refreshIndexes();
+  return { entry, index, siblingIndex, siblingText };
+}
+
+test("ordinary Router completion writes the correction and updates its original secondary index before the next turn", async t => {
+  const { knowledge: k } = await instance(t);
+  const f = await categorizedFixture(k);
+  const root = await readFile(k.memoryIndexPath, "utf8");
+  const contacts = await readFile(k.contactsIndexPath, "utf8");
+  await k.stageRouterMemory([{entry:"categories/fixture/entries/rule.md",replace:"Old rule",text:"Updated rule"}]);
+  assert.match(root,/entries\/fixture\.md/);
+  assert.match(await readFile(f.index,"utf8"),/\[Updated rule\]\(<\.\.\/categories\/fixture\/entries\/rule\.md>\)/);
+  assert.match(await readFile(f.entry,"utf8"),/^> Updated rule/);
+  assert.equal(await readFile(k.memoryIndexPath,"utf8"),root);
+  assert.equal(await readFile(f.siblingIndex,"utf8"),f.siblingText);
+  assert.equal(await readFile(k.contactsIndexPath,"utf8"),contacts);
+  await k.stageRouterMemory([{entry:"categories/fixture/entries/rule.md",replace:"Obsolete value",text:"Wrong value"}]);
+  assert.doesNotMatch(await readFile(f.entry,"utf8"),/Wrong value/);
+});
+
+test("startup recovers an indexed correction without applying the body twice", async t => {
+  const { dataDir, knowledge: k } = await instance(t);
+  const f = await categorizedFixture(k);
+  const changes = [{entry:"categories/fixture/entries/rule.md",replace:"Old rule",text:"Old rule corrected"}];
+  const rename = fs.rename;
+  const mock = t.mock.method(fs, "rename", async (...args: Parameters<typeof rename>) => {
+    if (String(args[1]) === f.index) throw Error("fixture: index write interrupted");
+    return rename(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await k.stageRouterMemory(changes);
+    assert.match(await readFile(f.entry,"utf8"),/^> Old rule corrected/);
+    assert.match(await readFile(f.index,"utf8"),/\[Old rule\]/);
+    assert.deepEqual(JSON.parse(await readFile(join(k.memoryDir,"router-memory-pending.json"),"utf8")),changes);
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  const reopened = await openKnowledge(dataDir);
+  assert.match(await readFile(reopened.memoryIndexPath,"utf8"),/entries\/fixture\.md/);
+  assert.match(await readFile(f.index,"utf8"),/\[Old rule corrected\]/);
+  assert.equal(await readFile(f.entry,"utf8"),"> Old rule corrected\n\nSummary: Old value.\n");
+  assert.equal(await readFile(f.siblingIndex,"utf8"),f.siblingText);
+  await assert.rejects(readFile(join(reopened.memoryDir,"router-memory-pending.json")), {code:"ENOENT"});
+});
+
+test("categorized native Edit updates that category but never edits the root or sibling", async t => {
+  const { workspace, knowledge: k } = await instance(t);
+  const f = await categorizedFixture(k);
+  const root = await readFile(k.memoryIndexPath,"utf8");
+  const hook = k.session("work").hooks.PostToolBatch![0]!.hooks[0]!;
+  await writeFile(f.entry,"> Corrected native rule\n\nSummary: Revised fixture.\n");
+  await hook({session_id:"fixture",transcript_path:join(workspace,"fixture.jsonl"),cwd:workspace,hook_event_name:"PostToolBatch",tool_calls:[call("Edit","fixture-edit",f.entry)]},undefined,{signal:new AbortController().signal});
+  assert.match(await readFile(f.index,"utf8"),/\[Corrected native rule\]/);
+  assert.equal(await readFile(k.memoryIndexPath,"utf8"),root);
+  assert.equal(await readFile(f.siblingIndex,"utf8"),f.siblingText);
+});
