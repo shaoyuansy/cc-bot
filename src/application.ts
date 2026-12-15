@@ -1043,7 +1043,7 @@ export class CCApplication {
     try {
       result = await this.#role("work", {
         task:task.id,
-        objective:(task.checkInAt === notice.expectedAt ? "The first promised progress update is now due and the task is not yet delivered. " : "An externally communicated completion estimate is now due and the task is not yet delivered. ") + "Give a brief factual update for the original requester. Say what remains before they can use the result. Give a revised completion estimate only when supported; do not substitute a check-in time, close the task, or restart work. In text omit a new date because the Host formats expectedAt. " + progressReplyGuide,
+        objective:(task.checkInAt === notice.expectedAt ? "The first promised progress update is now due and the task is not yet delivered. " : "An externally communicated completion estimate is now due and the task is not yet delivered. ") + "Talk to the requester like a colleague in this conversation, not like a status report. In one or two short sentences, say what changed since the last message and what you are doing next. If there is no change but this check-in was explicitly promised, just say what you are waiting on and what you will do next; do not recycle the earlier report or add a generic line about no reliable completion time. Give a revised completion estimate only when you can back it up; do not substitute a check-in time, close the task, or restart work. Omit the date from the text; the Host formats expectedAt. " + progressReplyGuide,
         message:"Report the status of this overdue promise once.",
         currentFacts:this.#progressFacts(task, source)
       }, {resume:task.sessions.work,taskId:task.id,traceId:notice.id,readOnlyProgress:true,
@@ -1060,7 +1060,10 @@ export class CCApplication {
     const raw = output?.expectedAt?.trim();
     const time = raw && /(?:Z|[+-]\d{2}:\d{2})$/i.test(raw) ? Date.parse(raw) : NaN;
     const revised = time > Math.max(Date.parse(notice.expectedAt), at ? Date.parse(at) : Date.now()) ? new Date(time).toISOString() : undefined;
-    if (revised) reply += "\n预计完成：" + this.#assistanceDeadlineLabel(revised) + "。";
+    if (revised) {
+      if (!/[。！？!?]$/u.test(reply)) reply += "。";
+      reply += "应该 " + this.#acceptanceTimeLabel(revised, at ? Date.parse(at) : Date.now()) + " 前能做完。";
+    }
     await this.#reply(source,reply,operation,task,false,undefined,notice.id,undefined,revised);
     this.ledger.finishEstimate(notice);
   }
