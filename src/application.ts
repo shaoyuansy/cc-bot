@@ -209,6 +209,12 @@ function singleRouterDecision(output: unknown): Decision | undefined {
 const routerSingleSchema = { ...routerSchema, properties: { ...routerSchema.properties, action: decisionSchema.properties.action } };
 const routerBatchSchema = { ...routerSchema, required: ["action", "decisions"], properties: { ...routerSchema.properties, action: { enum: ["batch"] } } };
 
+const leadAssistanceSchema = {
+  type: "object", required: ["action"],
+  properties: { action: { enum: ["assist", "reply"] }, assistance: decisionSchema.properties.assistance, text: { type: "string" } },
+  additionalProperties: false
+};
+
 const reviewDispositionSchema = {
   ...routerSchema,
   properties: { ...routerSchema.properties, action: { enum: ["reply", "work", "control", "close", "follow_up", "assist"] } }
@@ -265,7 +271,7 @@ const dispatchGuide = [
   "When continuing an existing task and the new request makes the actual goal clear or materially changes it, include updatedTitle for the same task. Example: a task titled 这是你的工作 is now explicitly about checking the editor release logs; adjust the title to 排查编辑器发布日志. Do not rename for a progress update, a link or screenshot that only adds evidence, an unchanged recheck, or an internal execution step. Never create a new task just to change its name.",
   "For a progress question on an identified task, select task_progress with taskId. The original task Lead answers. Only use Router Control when the target itself requires discovery. This does not reopen the task.",
   "Own the next task decision. If any authorized implementation, verification or evidence lookup can be done now, start it with Work or Control, including read-only steps that do not depend on the remaining blocker. Do not ask the user to tell you to start again. Only record follow_up for an observed prerequisite, a real time condition, or assistance already requested; state what specifically remains.",
-  "When the requester asks the Bot to ask a named contact for information, this is an action, not advice to the requester. Check the contacts index and relevant task-linked conversation evidence; you can use Control to look for prior messages if the identity is unclear. Missing from the roster does not mean unreachable: for an exact name use assist and let the Host resolve it, rather than asking the requester to do your work or closing without lookup. Send only the requested question, never copy private messages or a contact profile into another conversation. If asked to record the contact, update Contacts through the existing native file tools only from verified answer or other verified evidence; a search match is not proof of a role, name preference, or other profile detail.",
+  "When the requester asks the Bot to ask a named contact for information, this is an action, not advice to the requester. Check the contacts index and relevant task-linked conversation evidence; you can use Control to look for prior messages if the identity is unclear. Missing from the roster does not mean unreachable: for an exact name use assist and let the Host resolve it, rather than asking the requester to do your work or closing without lookup. For an existing task use assist to route the named request back to its Lead; the Lead, not Router, writes the external ask from what the task actually lacks. For a standalone new request, send only the requested question. Never copy private messages or a contact profile into another conversation. If asked to record the contact, update Contacts through the existing native file tools only from verified answer or other verified evidence; a search match is not proof of a role, name preference, or other profile detail.",
   approvalEvidenceGuide,
   externalAssistanceGuide,
   "A direct follow-up such as 'Try again' to a message saying access was denied is a request to recheck current access, not a status question. Use action control with runtimeAccess true to verify current configuration and an independent read of the linked Work workspace before replying. Set taskId when the quote chain links the prior task. Do this even if historic denial appears only in quoted text, not the current task record. After Control returns the result, do not repeat the verification or replay blocked commands. State what the current check verified and what it could not verify.",
@@ -508,6 +514,7 @@ export class CCApplication {
     }
     if (!original() || store.receipt(operation + ":reply") || store.receipt(operation + ":assistance")) return acknowledge();
     const source = sourceOf(entry), reference = requestReference(entry);
+    if (intent.leadAssistance && intent.taskId) return this.#finishLeadAssistance(intent.taskId, entry, intent.leadAssistance, prior);
     if (intent.leadProgress) {
       const taskId = intent.taskId!;
       let failure: unknown;
@@ -1457,6 +1464,13 @@ export class CCApplication {
       this.ledger.record(task.id, {kind:"follow-up",plan:this.ledger.resolveFollowUp(task.id, decision.followUp)});
       if (decision.text) await this.#reply(source, decision.text, operation + ":reply", task, false, undefined, traceId);
     } else if (decision.action === "assist" && decision.assistance) {
+      if (task) {
+        const { recipientRef, recipientName, ownerRef, replyTo } = decision.assistance;
+        this.channels.store.deferControl(entry.sequence, { taskId: task.id, candidates: [], instruction: entry.message.text,
+          leadAssistance: { recipientRef, recipientName, ownerRef, replyTo } });
+        this.#event("lead.assistance.handoff", "Named assistance assigned to the original task Lead", "work", task.id, undefined, { traceId });
+        return false;
+      }
       task ??= this.ledger.createTask({ id: operation, title: decision.title ?? text.slice(0, 120), source });
       if (!task.source) task = this.ledger.record(task.id, {kind:"add-source",source});
       task = await this.#acknowledgeWork(task, source, operation, decision, traceId);
@@ -1847,15 +1861,62 @@ export class CCApplication {
     return this.channels.resolveDirectAssistanceRecipient(source.channel, name).catch(() => undefined);
   }
 
-  async #assist(task: Task, source: SourceRef, request: Assistance, operation: string, traceId?: string) {
+  async #finishLeadAssistance(taskId: string, entry: InboxEntry, routing: NonNullable<ControlLookup["leadAssistance"]>, prior: ControlLookupResult | undefined) {
+    const { sequence } = entry;
+    const source = sourceOf(entry), operation = operationOf(entry), traceId = traceOf(entry);
+    const store = this.channels.store;
+    let failure: unknown;
+    await this.#trackWork(taskId, async () => {
+      try {
+        const task = this.ledger.task(taskId);
+        const isCurrent = () => store.currentControlSource(sequence) && !store.correction(sequence);
+        if (!task) { this.channels.acknowledge([sequence]); return; }
+        if (!isCurrent() || !this.#available()) return;
+        const result = prior ? undefined : await this.#role("work", {
+          task: task.id,
+          objective: "As the original task Lead, decide what to ask the requested person. " +
+            "Use the existing investigation and check available evidence first; don't repeat completed checks. " +
+            "Ask only for the actual missing observations, naming what to look up, the relevant record or time, and what to reply with. " +
+            "If the answer can be shared as a minimal redacted result, ask for that, not for database access, credentials, or an internal procedure. " +
+            "Write in the recipient's language like a colleague. Briefly say why the answer helps, without copying private task notes, internal terminology, or a ceremonial greeting. " +
+            "If asking, return assist with the exact final body in assistance.text (no deadline in the body), what you will do next, and one ISO reply deadline; the host sends. " +
+            "If the task already has the answer or you need clarification before asking, return reply with a short explanation for the requester, and do not contact anyone. " + assistanceContentGuide,
+          message: entry.message.text,
+          currentFacts: [describe(task),
+            "Recipient selected from this request: " + JSON.stringify({ name: routing.recipientName, ref: routing.recipientRef })],
+          citations: [requestReference(entry)],
+          history: [...this.#sourceHistory(entry), ...await this.#readMissingQuote(entry)],
+          evidence: this.#recipientEvidence(task.sources)
+        }, { taskId, traceId, resume: task.sessions.work, workSource: source, readOnlyProgress: true, schema: leadAssistanceSchema });
+        const authored = singleRouterDecision(prior ? JSON.parse(prior.text) : result?.output);
+        const latest = this.ledger.task(taskId);
+        if (!this.#available() || !isCurrent() || !latest) return;
+        if (authored?.action === "assist" && authored.assistance?.text?.trim() && Number.isFinite(Date.parse(authored.assistance.checkAt))) {
+          if (!prior) store.saveControlResult(sequence, {text: JSON.stringify(authored), at: new Date().toISOString()});
+          const { text, nextStep, checkAt } = authored.assistance;
+          // Router supplies only the recipient binding; none of its draft text can reach the channel.
+          await this.#assist(latest, latest.source ?? source, { ...routing, ...(!routing.recipientRef && !routing.recipientName && { recipientRef: authored.assistance.recipientRef, recipientName: authored.assistance.recipientName }), text, nextStep, checkAt }, operation + ":assistance", traceId, source);
+        } else if (authored?.action === "reply" && authored.text?.trim()) {
+          await this.#reply(source, requesterReadyText(authored.text), operation + ":reply", latest, false, undefined, traceId);
+        } else {
+          throw new Error("Original Lead did not return an assistance decision.");
+        }
+        this.channels.acknowledge([sequence]);
+      } catch (error) { failure = error; }
+    }, true);
+    if (failure) throw failure;
+  }
+
+  async #assist(task: Task, source: SourceRef, request: Assistance, operation: string, traceId?: string, renewedFrom?: SourceRef) {
     const { ownerRef, text, replyTo, nextStep, checkAt } = request;
     const target = await this.#resolveAssistanceRecipient(task, source, request);
     if (!target) {
-      await this.#reportAssistanceBlocker(task,
-        request.recipientName
-          ? "我还没确认怎么联系这位负责人。麻烦引用一条对方在相关会话里发过的消息，我核对后就能继续跟进。"
-          : "我还没确认该找谁处理这件事。麻烦告诉我负责人是谁，或引用一条对方在相关会话里发过的消息，我核对后就能继续跟进。",
-        operation, traceId);
+      const blocker = request.recipientName || (request.recipientRef && renewedFrom)
+        ? "我还没确认怎么联系这位负责人。麻烦引用一条对方在相关会话里发过的消息，我核对后就能继续跟进。"
+        : "我还没确认该找谁处理这件事。麻烦告诉我负责人是谁，或引用一条对方在相关会话里发过的消息，我核对后就能继续跟进。";
+      if (renewedFrom && (task.phase === "closed" || task.phase === "delivered"))
+        await this.#reply(renewedFrom, blocker, operation.replace(/:assistance$/, ":reply"), task, false, undefined, traceId);
+      else await this.#reportAssistanceBlocker(task, blocker, operation, traceId);
       return;
     }
     const existing = this.ledger.receipt(operation);
@@ -1864,6 +1925,9 @@ export class CCApplication {
     const deadline = existing?.assistance?.checkAt ??
       (Number.isFinite(requestedDeadline) ? new Date(requestedDeadline).toISOString() : "");
     const owner = ownerRef && task.sources.some(scope => inConversation(scope, ownerRef)) && this.#observedRecipient(ownerRef);
+    if (renewedFrom && !existing && deadline && (task.phase === "closed" || task.phase === "delivered")) {
+      this.ledger.record(task.id, { id: operation + ":resume", kind: "resume" });
+    }
     const pending = this.ledger.recordReceipt({
       id: operation, taskId: task.id, source, outcome: deadline ? "unknown" : "failed", purpose: "assistance", recipientId,
       assistance: existing?.assistance ?? { channel, conversationId, nextStep: nextStep.trim(), checkAt: deadline,
@@ -1874,8 +1938,12 @@ export class CCApplication {
       { id: "send:" + operation, traceId });
     const body = text.trim();
     const separator = /[。！？.!?]$/u.test(body) ? "" : "。";
+    const shortDeadline = this.#acceptanceTimeLabel(deadline, Date.now());
+    const deadlineText = /^\d{2}:\d{2}$/u.test(shortDeadline) ? "麻烦今天 " + shortDeadline + " 前回我一下。"
+      : shortDeadline.startsWith("明天 ") ? "麻烦" + shortDeadline + " 前回我一下。"
+      : "麻烦在 " + shortDeadline + " 前回复。";
     const receipt = await this.channels.send({ id: operation, channel, conversationId,
-      text: body + separator + "麻烦在 " + this.#assistanceDeadlineLabel(deadline) + " 前回复。",
+      text: body + separator + deadlineText,
       replyTo: replyTo && task.sources.some(scope => scope.channel === channel && scope.conversationId === conversationId) &&
         this.channels.store.message(channel, conversationId, replyTo, true) ? replyTo : undefined,
       mentions: [recipientId] });
