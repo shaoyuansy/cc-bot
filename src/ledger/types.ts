@@ -14,11 +14,13 @@ export type FollowUp = FollowUpDetails & (
   | { kind: "person"; receiptId: string }
   | { kind: "prerequisite"; taskId: string }
 );
-export type InterruptionReason = "disconnected" | "model-unavailable" | "model-quota" | "refused" | "unknown-effect" | "assistance-failed" | "assistance-unconfirmed" | "delivery-failed" | "review-decision-missing" | "unreviewed-result";
+export type InterruptionReason = "disconnected" | "model-unavailable" | "model-quota" | "refused" | "unknown-effect" | "assistance-failed" | "assistance-unconfirmed" | "delivery-failed" | "review-decision-missing" | "unreviewed-result" | "review-requirements-changed";
 
 export type WorkProgressRequest = { source: SourceRef; sequence: number };
 export type WorkArtifact = { name: string; kind: "image" | "file" };
 export type ResultDelivery = { kind: "artifact" | "text"; source: SourceRef; revision: string };
+
+export type ReviewDecision = Pick<import("../application.ts").Decision, "action" | "text" | "artifact" | "instruction" | "followUp" | "assistance" | "blockedReport" | "blockedSummary" | "blockedOwnerRef">;
 
 export interface Task {
   id: string;
@@ -27,6 +29,7 @@ export interface Task {
   source?: SourceRef;
   sources: SourceRef[];
   requirementSources?: SourceRef[];
+  requirementEventId?: string;
   resultDelivery?: ResultDelivery;
   sessions: Partial<Record<SessionRole, string>>;
   createdAt: string;
@@ -34,7 +37,8 @@ export interface Task {
   expectedAt?: string;
   checkInAt?: string;
   work?: { eventId: string; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; at: string };
-  review?: { sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; finalApproved?: boolean; requesterReply?: string; verifiedBy?: "lead"; at: string };
+  review?: { eventId?: string; requirementEventId?: string; requirements?: string; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; finalApproved?: boolean; requesterReply?: string; verifiedBy?: "lead"; at: string };
+  reviewDisposition?: { workEventId: string; reviewId: string; requirements: string; decision: ReviewDecision };
   delivery?: { eventId: string; receiptId: string; at: string };
   closure?: { eventId: string; reason: string; cancelled: boolean; at: string; reportReceiptId?: string };
   followUp?: { eventId: string; plan: FollowUp };
@@ -56,8 +60,9 @@ export type TaskEvent = (
   | { kind: "start" }
   | { kind: "estimate"; expectedAt: string; progressOnly?: true }
   | { kind: "work-complete"; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; memoryEvidence?: WorkMemoryEvidence; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest }
-  | { kind: "review"; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; workEventId?: string; finalApproved?: boolean; requesterReply?: string }
-  | { kind: "lead-verified"; sessionId: string; workEventId: string }
+  | { kind: "review"; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; workEventId?: string; requirements?: string; finalApproved?: boolean; requesterReply?: string }
+  | { kind: "lead-verified"; sessionId: string; workEventId: string; requirements?: string }
+  | ({ kind: "review-disposition" } & NonNullable<Task["reviewDisposition"]>)
   | { kind: "interrupted"; sessionId?: string; reason: InterruptionReason; detail?: string }
   | { kind: "resume" }
   | { kind: "delivered"; receiptId: string }
@@ -94,7 +99,8 @@ export interface Receipt {
 }
 
 export const deliveryFulfillsRequest = (task: Task, receipt: Receipt): boolean =>
-  !task.resultDelivery || (task.resultDelivery.kind === "artifact") === receipt.fileAttached;
+  (!task.review?.requirements || task.review.requirementEventId === task.requirementEventId) &&
+  (!task.resultDelivery || (task.resultDelivery.kind === "artifact") === receipt.fileAttached);
 
 export type RecordedReceipt = Omit<Receipt, "purpose" | "at">
   & { purpose: "reply" | "assistance"; at: string };

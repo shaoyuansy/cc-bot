@@ -334,11 +334,27 @@ export function openRoleRunner(options: RoleRunOptions) {
   };
 }
 
-export async function runRole(options: RoleRunOptions, turn: Turn, onEvent?: Observer,
-  publisher?: PeerPublisherProgress): Promise<RoleResult> {
-  const runner = openRoleRunner(options);
+// Persist admitted results before teardown; a stuck stream must not hold the task open.
+export async function finishRoleRun(run: () => Promise<RoleResult>, close: () => Promise<void>,
+  onResult?: (result: RoleResult) => void, cleanupMs = 5_000): Promise<RoleResult> {
   try {
-    if (!publisher) return await runner.run(turn, onEvent);
+    const result = await run();
+    onResult?.(result);
+    return result;
+  } finally {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([Promise.resolve().then(close).catch(() => {}),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, cleanupMs); })]);
+    } finally { clearTimeout(timer); }
+  }
+}
+
+export async function runRole(options: RoleRunOptions, turn: Turn, onEvent?: Observer,
+  publisher?: PeerPublisherProgress, onResult?: (result: RoleResult) => void): Promise<RoleResult> {
+  const runner = openRoleRunner(options);
+  return finishRoleRun(async () => {
+    if (!publisher) return runner.run(turn, onEvent);
     void runner.initialization().then(publisher.ready, () => {});
     let sendId: string | undefined;
     return await runner.run(turn, (event, readContext) => {
@@ -353,7 +369,5 @@ export async function runRole(options: RoleRunOptions, turn: Turn, onEvent?: Obs
       }
       onEvent?.(event, readContext);
     });
-  } finally {
-    await runner.close();
-  }
+  }, () => runner.close(), onResult);
 }
