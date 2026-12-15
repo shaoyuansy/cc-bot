@@ -32,7 +32,7 @@ const message = (messageId: string, text: string, replyTo?: string): InboundMess
 
 async function fixture(t: import("node:test").TestContext, run: ApplicationOptions["run"], readMessage?: ChannelAdapter["readMessage"],
   onSend?: (intent: SendIntent, ledger: TaskLedger) => void, recall?: ChannelAdapter["recall"],
-  replyReview?: NonNullable<ApplicationOptions["run"]>, privateRecipient?: ChannelAdapter["privateRecipient"], web = false) {
+  replyReview?: NonNullable<ApplicationOptions["run"]>, privateRecipient?: ChannelAdapter["privateRecipient"], web = false, appOptions:Partial<ApplicationOptions> = {}) {
   const path = await mkdtemp(join(tmpdir(), "cc-app-"));
   const store = new ChannelStore(join(path, "channels.sqlite"));
   const ledger = new TaskLedger(join(path, "tasks.sqlite"));
@@ -57,7 +57,7 @@ async function fixture(t: import("node:test").TestContext, run: ApplicationOptio
     }
   };
   const channels = new ChannelGateway({ store, adapters: [adapter, ...(web ? [{...adapter,id:"web"}] : [])] });
-  const app = new CCApplication({ workspace: path, dataDir: path, ledger, channels, run: withReplyReview(run, replyReview) });
+  const app = new CCApplication({ workspace: path, dataDir: path, ledger, channels, run: withReplyReview(run, replyReview), ...appOptions });
   t.after(async () => {
     store.close();
     ledger.close();
@@ -65,6 +65,53 @@ async function fixture(t: import("node:test").TestContext, run: ApplicationOptio
   });
   return { app, channels, ledger, sent };
 }
+
+test("a registered device client starts from the original task without another Lead refusal", {timeout:15000}, async t => {
+  const url="https://example.test/authorize/?client=cli#confirm";
+  const code="TEST-123";
+  const taskId="registered-operation", cmd="登录 Example";
+  const processCode="process.stderr.write("+JSON.stringify("Open "+url+"\nCode "+code+"\n")+");setTimeout(()=>{},30000)";
+  const controller=new AbortController();
+  t.after(()=>controller.abort());
+  let work=0, review=0;
+  const f=await fixture(t,async (options,turn)=>{
+    if (options.role==="review") {
+      ++review;
+      assert.ok(turn.evidence?.some(x=>x.includes("RegisteredDeviceClient")));
+      assert.ok(!turn.evidence?.some(x=>x.includes(code)));
+      return result("review","",{accepted:true,reason:"Official client issued a real fixture challenge, not a completed login.",finalApproved:false});
+    }
+    if (options.role==="work") ++work;
+    return result("unneeded","",{action:"ignore"});
+  },undefined,undefined,undefined,undefined,
+  actor=>actor==="operator"?{channel:"fixture",conversationId:"operator-dm",recipientId:actor}:undefined,
+  true,{abortController:controller,env:{CC_BOT_DEVICE_CLIENT:JSON.stringify({
+    taskId,commands:[cmd],executable:process.execPath,args:["-e",processCode],origin:"https://example.test",
+    output:"Open (?<url>https://[^\\s]+)\\r?\\nCode (?<code>[A-Z0-9-]+)\\r?\\n",validitySeconds:60
+  })}});
+  const origin=message("register-origin","Use my account for the official client.");
+  f.channels.receive(origin);
+  await f.app.poll();
+  f.ledger.createTask({id:taskId,title:"Example client login",source:{channel:origin.channel,conversationId:origin.conversationId,messageId:origin.messageId}});
+  f.ledger.record(taskId,{kind:"operation-goal",goal:"verified"});
+  f.ledger.record(taskId,{kind:"link-session",role:"work",sessionId:"original-lead"});
+  const send=(id:string)=>f.channels.receive({...message(id,cmd),channel:"web",senderId:"console-operator",
+    operatorTaskInput:{taskId,sessionId:"original-lead"}});
+  send("start-real-client");
+  await f.app.poll(); await f.app.waitForWork();
+  const task=f.ledger.task(taskId)!;
+  assert.equal(work,0);
+  assert.equal(review,1);
+  assert.equal(task.sessions.work,"original-lead");
+  assert.equal(task.followUp?.plan.kind,"person");
+  assert.equal(originatingAuthorization(task,f.ledger)?.userCode,code);
+  assert.deepEqual(f.sent.filter(i=>i.text.includes(code)).map(i=>i.conversationId),["operator-dm"]);
+  assert.ok(f.sent.find(i=>i.text.includes(code))?.text.includes(url));
+  send("do-not-duplicate");
+  await f.app.poll(); await f.app.waitForWork();
+  assert.equal(f.ledger.task(taskId)?.work?.eventId,task.work?.eventId);
+  assert.equal(f.sent.filter(i=>i.text.includes(code)).length,1);
+});
 
 for (const scenario of ["private", "unreachable", "expired"] as const) {
   test("account-holder verification uses only the bound private channel: " + scenario, { timeout: 3000 }, async t => {

@@ -46,3 +46,9 @@ The isolated DingTalk rehearsal uses separate empty databases: an exact-boundary
 The isolated image checks use synthetic responses and local transports. A live UAT result requires credentials for the specific provider and channel and the receipts above.
 
 The SDK retains and resumes the compacted transcript; Host does not add a compaction scheduler or replay the original history. Its [idle compaction setting](https://code.claude.com/docs/en/env-vars) is off; native foreground compaction remains enabled. Stable role guidance and knowledge paths are supplied as SDK system instructions, not copied into each turn. The loopback regression drives actual SDK compaction with simulated provider usage and a scripted summary, so it verifies the boundary, context continuity, and native file reads, not a particular live provider's threshold or summary quality.
+
+### Registered device authorization
+
+The service can start a configured official device client from an authenticated input on its original task. Set the optional `CC_BOT_DEVICE_CLIENT` as deploy-time JSON with `taskId`, exact operator `commands`, an absolute `executable`, fixed `args`, the official HTTPS `origin`, an `output` pattern with named `url` and `code` captures, and `validitySeconds` matching the provider. Leave it unset when no approved client is registered. Registration is operational configuration, not a model instruction or a shell tool; user text never becomes process arguments.
+
+Use this only for an approved account-holder workflow. The registration applies to the selected task and a verified private recipient, never a group message. The server runs one bounded attempt and passes actual output through the existing independent review, private notification, and originating-task confirmation view. It does not approve the login for the requester. A reply is only a signal for Lead to verify the same provider attempt.

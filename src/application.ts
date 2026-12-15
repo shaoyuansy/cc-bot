@@ -19,7 +19,8 @@ import { workPermissionEvidence, type Role } from "./runtime.ts";
 import type { RouterMemoryChange } from "./knowledge/index.ts";
 import { formatRoleGuidance, formatTurn } from "./turn.ts";
 import { workCompletion } from "./work-result.ts";
-import { OperationEvidence, meetsOperationGoal, operationCheckpoint, operationReportGuide, operationSummary } from "./operation-evidence.ts";
+import { OperationEvidence, handoffFingerprint, meetsOperationGoal, operationCheckpoint, operationReportGuide, operationSummary } from "./operation-evidence.ts";
+import { configuredDeviceClient, requestsDeviceStart, startDeviceClient } from "./device-client.ts";
 import { reviewAgents } from "./review/roles.ts";
 import type { RolePrinciple, Turn } from "./turn.ts";
 
@@ -381,6 +382,7 @@ type LiveExecutionState = { phase: LiveExecutionPhase; phaseStartedAt: string };
 
 export class CCApplication {
   readonly #options: ApplicationOptions;
+  readonly #deviceClient: ReturnType<typeof configuredDeviceClient>;
   readonly #inFlight = new Map<string, Promise<void>>();
   readonly #latestExecution = new Map<string, Promise<void>>();
   readonly #controlInFlight = new Map<number, Promise<void>>();
@@ -401,6 +403,7 @@ export class CCApplication {
 
   constructor(options: ApplicationOptions) {
     this.#options = options;
+    this.#deviceClient = configuredDeviceClient(options.env?.CC_BOT_DEVICE_CLIENT);
     mkdirSync(options.dataDir, { recursive: true });
     this.#receipts.push(...(options.eventHistory?.recentReceipts().slice().reverse() ?? []));
     try {
@@ -1436,13 +1439,23 @@ export class CCApplication {
     // The Lead interprets the new input; Router does not re-decide or refuse for it.
     const operationReply = assistanceTask?.work?.operation?.authorization ? assistanceTask : undefined;
     const directOperation = operatorOperation ?? operationReply;
+    const registeredStart = operatorOperation && requestsDeviceStart(this.#deviceClient, operatorOperation.id, entry.message.text);
+    if (operatorOperation && registeredStart) {
+      const issued = operatorOperation.work?.operation?.authorization;
+      if (issued && Date.parse(issued.expiresAt) > Date.now() || this.#inFlight.has(operatorOperation.id)) {
+        await this.#reply(sourceOf(entry), issued
+          ? "这次登录确认仍有效，请在原任务里核对。"
+          : "原任务正在处理，先不重复启动登录。", operationOf(entry) + ":reply", operatorOperation, false, undefined, traceId);
+        return true;
+      }
+    }
     if (directOperation) return this.#applyDecision(entry, candidates, {
       action: "work", taskId: directOperation.id,
       ...(operationReply && {operationGoal:"verified"}),
       instruction: operationReply
         ? "The person replied to the exact issued confirmation. Verify the existing operation if they confirmed; a reply is not proof of completion. Do not initiate a new operation without a new request."
         : "Handle the latest operator message directly on this selected task. If it asks for action, act within the existing authorized scope. If it asks for information, answer without starting or repeating the operation."
-    }, workBatch);
+    }, registeredStart ? undefined : workBatch);
     if (accountContinuation) return this.#applyDecision(entry, candidates, {
       action: "work", taskId: accountContinuation.id, operationGoal: "verified",
       instruction: "Continue the identified authorization task. Check and prepare the service's official sign-in for this requester within the original task scope. Do not sign in for the user or treat written consent as a completed login. If the user must confirm, tell them the exact next step; verify the resulting session and access before claiming success. Do not send sign-in challenges or credentials to a group or to a different task origin. " + userAuthorizationGuide
@@ -2325,6 +2338,7 @@ export class CCApplication {
       };
       let workResult: RoleResult;
       let finishStandalone: ((deadline?: string) => void) | undefined;
+      let stopDeviceAttempt: (() => void) | undefined;
       const workEventId = randomUUID();
       let completed: Task | undefined;
       const persistWork = (result: RoleResult, verified = true) => {
@@ -2379,7 +2393,30 @@ export class CCApplication {
         const message = inputs.length > 1
           ? JSON.stringify(inputs.map(({ message }, i) => ({ position: i + 1, text: message.text })))
           : inputs[0]?.message.text ?? [...priorUpdates].sort((a,b)=>b.sequence-a.sequence)[0]?.message.text ?? original?.message.text ?? task.title;
-        workResult = await this.#role("work", {
+        const selected = inputs.length === 1 && inputs[0]?.message.operatorTaskInput?.taskId === current.id;
+        const client = this.#deviceClient;
+        if (client && selected && current.sessions.work && current.operationGoal &&
+          requestsDeviceStart(client, current.id, message)) {
+          const prior = current.work?.operation?.authorization;
+          const active = prior && Date.parse(prior.expiresAt) > Date.now();
+          const start = active || !this.#accountHolderRoute(current) ? undefined :
+            await startDeviceClient(client, this.#options.abortController?.signal);
+          if (start && "authorization" in start) stopDeviceAttempt = start.stop;
+          const challenge = start && "authorization" in start ? start : undefined;
+          const explanation = challenge ? "已启动登记的官方客户端，服务返回了本次登录确认。等你在官方页面确认后，我再检查登录结果。" :
+            active ? "上一轮登录确认还在有效期内，没有重复启动。请核对原任务的登录确认。" :
+            !start ? "原发起人的私聊不可用，本次没有启动登录。请先给我发一条私聊消息，我再从原任务继续。" :
+            ("reason" in start && start.reason === "client-not-found") ? "部署里找不到已登记的登录命令，没有启动登录。" :
+            "登录命令没有返回可用的官方授权链接和短码，这次没有进入等确认。";
+          const operation = challenge ? {stage:"started",nextOwner:"requester",nextStep:"在官方授权页确认本次登录",
+            receiptId:challenge.id, authorization:challenge.authorization} :
+            {stage:"not-started",nextOwner:"lead",nextStep:explanation};
+          workResult = {sessionId:current.sessions.work, output:undefined, usage:{inputTokens:0,outputTokens:0},durationMs:0,
+            text:explanation + "\n<operation-checkpoint>" + JSON.stringify(operation) + "</operation-checkpoint>",
+            toolReceipts:challenge ? [{id:challenge.id,tool:"RegisteredDeviceClient",outcome:"tool-returned",
+              userHandoffFingerprint:handoffFingerprint(challenge.authorization)}] :
+              [{id:randomUUID(),tool:"RegisteredDeviceClient",outcome:"tool-error"}]};
+        } else workResult = await this.#role("work", {
           objective: current.operationGoal
             ? "Carry out the latest authorized requester goal in this task using the actual provider-supported steps. Required operation outcome: " +
               current.operationGoal + ". " + operationReportGuide + " Account-holder confirmation delivery: " +
@@ -2420,10 +2457,12 @@ export class CCApplication {
         }
         if (!hasLaterWork() && !recorded.followUp) await this.#finishWork(recorded, traceId);
       } finally {
-        if (finishStandalone) {
-          const wait = this.ledger.task(task.id)?.followUp?.plan;
-          finishStandalone(wait?.kind === "person" ? wait.checkAt : undefined);
-        }
+        const wait = this.ledger.task(task.id)?.followUp?.plan;
+        const attempt = this.ledger.task(task.id);
+        const issued = this.ledger.receipt(workEventId + ":assistance");
+        if (stopDeviceAttempt && (issued?.outcome === "failed" || attempt?.phase !== "completed" ||
+          attempt?.interruption || attempt?.review?.accepted === false)) stopDeviceAttempt();
+        if (finishStandalone) finishStandalone(wait?.kind === "person" ? wait.checkAt : undefined);
       }
     });
   }
@@ -2560,6 +2599,24 @@ export class CCApplication {
     const verdict = canDeliverOperation ? verifiedReview : {...verifiedReview,finalApproved:false,requesterReply:undefined};
     const reviewId = verdict.eventId ?? work.eventId + ":legacy-review:" + verdict.at;
     const handoff = { taskId: task.id, sessionId: verdict.sessionId };
+    const registeredClientRun = work.toolReceipts?.some(receipt => receipt.tool === "RegisteredDeviceClient");
+    if (registeredClientRun && (!verdict.accepted || !work.operation?.authorization)) {
+      const latest = currentResult(true);
+      if (latest) {
+        const lastInput = latest.requirementSources?.at(-1);
+        const source = lastInput && readSource(lastInput)?.message.operatorTaskInput?.taskId === latest.id ? lastInput : undefined;
+        const explanation = work.operation?.authorization
+          ? "官方登录已启动，但本次确认没能发出，登录没完成。我已停止这一轮，没有再发起。"
+          : work.result;
+        try {
+          await this.#reportAssistanceBlocker(latest, explanation, work.eventId + ":device-start-blocked",
+            traceId, explanation, undefined, undefined, source);
+        } catch {
+          if (currentResult(true)) this.ledger.record(task.id, {kind:"close",reason:explanation});
+        }
+      }
+      return;
+    }
     if (!verdict.accepted) {
       if (judged.operationGoal && work.operation?.stage === "not-started") {
         const events = this.ledger.events(task.id);
