@@ -54,6 +54,7 @@ test("batch indexing ignores unrelated files and refreshes contact edits by Rout
   await submit("work", [call("Write", "memory", memory), call("Edit", "same-memory", memory), call("Write", "private-contact", contact)]);
   assert.deepEqual([...refreshed].sort(), [k.memoryIndexPath,k.contactsIndexPath].sort());
   refreshed.length=0;
+  await writeFile(contact, "# Contact demo\n\n> New Router correction.\n");
   await submit("control",[call("Edit","not-a-contact-owner",contact)]);
   await submit("review",[call("Edit","not-a-review-effect",contact)]);
   assert.deepEqual(refreshed,[]);
