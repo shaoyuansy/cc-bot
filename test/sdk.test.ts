@@ -388,11 +388,21 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
   const otherAnswer = "Control returned B.";
   const { setTimeout: delay } = await import("node:timers/promises");
   const slow = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  let sentDuringExecution = false, repeatedDispatch = 0;
   const f = await fixture(t, request => {
     const system = JSON.stringify(request.system);
     const current = JSON.stringify(request.messages.at(-1));
+    if (current.includes("Relay the already recorded Lead delivery instruction")) repeatedDispatch++;
     if (system.includes("You are Work")) {
       assert.doesNotMatch(current, /Relay the already recorded Work result/);
+      const all = JSON.stringify(request.messages);
+      const intent = current.match(/call SendMessage to (cc-intake-[a-f0-9]+) with message (lead-intent:[a-f0-9-]+)/);
+      if (intent && !all.includes('toolu_work_intent_001')) {
+        sentDuringExecution = true;
+        return { type:"tool_use", id:"toolu_work_intent_001",name:"SendMessage",
+          input:{to:intent[1],message:intent[2],summary:"Lead delivery intent"} };
+      }
+      if (all.includes('toolu_work_intent_001')) assert.match(all,/sent|reach|unavailable/i);
       return { type: "text", text: "The requested fixture was verified." };
     }
     if (system.includes("You are Control")) {
@@ -476,6 +486,10 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     const received = dispatchEvents.find(event => event.id === "lead-to-router:" + task!.delivery!.receiptId);
     const sent = dispatchEvents.find(event => event.id === "send:" + task!.delivery!.receiptId);
     assert.equal(received?.kind, "router.delivery.received");
+    assert.equal(sentDuringExecution,true,"The active Lead emitted a SendMessage call");
+    assert.equal(repeatedDispatch,0,"The successful in-turn peer message removes the separate delivery relay");
+    const intent = history.event("lead-intent:"+task!.work!.eventId);
+    assert.ok(intent && intent.at <= received.at, "The active Lead sent its native intent before approved delivery: "+JSON.stringify(dispatchEvents.filter(e=>/intent|peer|tool/.test(e.kind)).map(e=>[e.kind,e.label,e.role,e.code])));
     assert.ok(sent && received.at <= sent.at, "Router must receive the exact delivery before external send");
     dashboard = await startConsole({ snapshot: () => app.snapshot(), history: (before, _, trace) => history.page(before, trace) });
     const snapshot = await (await fetch(dashboard.url + "/api/snapshot")).json() as ReturnType<typeof app.snapshot>;

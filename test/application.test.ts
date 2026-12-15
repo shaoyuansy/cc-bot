@@ -1,6 +1,6 @@
 import { withReplyReview } from "./fixtures/reply-review.ts";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -189,7 +189,7 @@ for (const confirmationResult of ["verified", "not-verified", "no-confirmation"]
 });
 }
 
-for (const [privateAvailable, ownerVerified] of [[false,true],[true,false],[true,true]]) test("a Web task continued from DingTalk uses its verified private route or replies with status: "+privateAvailable+"/"+ownerVerified, async t => {
+for (const [privateAvailable, ownerVerified] of [[false,true],[true,false],[true,true]]) test("a Web task continued from DingTalk sends one challenge on the verified route, without cross-channel status: "+privateAvailable+"/"+ownerVerified, async t => {
   const verifiedPrivate=privateAvailable&&ownerVerified;
   const taskId="cross-channel-login", start="Use official sign-in for the existing task";
   const auth={verificationUrl:"https://example.test/confirm/?client=cli",userCode:"FIXTURE-A1",expiresAt:new Date(Date.now()+600000).toISOString(),presentation:"originating-client"};
@@ -203,15 +203,8 @@ for (const [privateAvailable, ownerVerified] of [[false,true],[true,false],[true
     observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:"login",content:"Open "+auth.verificationUrl+" confirmation code "+auth.userCode}]}} as SDKMessage);
     return result("existing-lead","Official challenge received.\n<reply-route>current</reply-route>\n<operation-checkpoint>"+JSON.stringify({stage:"started",nextOwner:"requester",nextStep:"Confirm in the official client.",receiptId:"login",authorization:auth})+"</operation-checkpoint>");
   },undefined,undefined,undefined,async(_options,turn)=>{
-    if (turn.message.includes("确认方式发到了")) {
-      const reviewed = JSON.stringify(turn);
-      assert.match(reviewed,/Confirmed channel delivery receipt/);
-      assert.match(reviewed,/official client started/);
-      assert.ok(!reviewed.includes(auth.userCode) && !reviewed.includes(auth.verificationUrl));
-      if (!turn.currentFacts?.some(fact=>fact.includes("Confirmed channel delivery receipt")))
-        return result("review","",{accepted:false,text:"",reason:"No proof of confirmed delivery"});
-    }
-    return result("review","",{accepted:true,text:turn.message,reason:"Recorded facts support the status"});
+    assert.doesNotMatch(turn.currentFacts?.join(" ")??"", /Confirmed channel delivery receipt/);
+    return result("review","",{accepted:true,text:turn.message,reason:"Recorded facts support the reply"});
   }, actor=>actor==="console-operator"?{channel:"web",conversationId:"primary",recipientId:actor}
     : actor==="ding-self"&&privateAvailable?{channel:"dingtalk",conversationId:"ding-current",recipientId:actor}:undefined,true,
     {env:{CC_DINGTALK_SELF_ID:"ding-self"}},true);
@@ -225,11 +218,9 @@ for (const [privateAvailable, ownerVerified] of [[false,true],[true,false],[true
   assert.equal(f.ledger.tasks().length,1);
   assert.equal(f.ledger.task(taskId)?.followUp?.plan.kind,"person");
   const current=f.sent.filter(x=>x.conversationId==="ding-current");
-  assert.equal(current.length,1);assert.equal(current[0]?.replyTo,"ding-request");
-  if (!verifiedPrivate) {
-    assert.match(current[0]!.text,/\u5de5\u4f5c\u53f0\u5bf9\u8bdd/u);
-    assert.ok(!current[0]?.text.includes(auth.userCode) && !current[0]?.text.includes(auth.verificationUrl));
-  }
+  assert.equal(f.sent.length,1);
+  assert.equal(current.length,verifiedPrivate?1:0);
+  if(verifiedPrivate) assert.equal(current[0]?.replyTo,"ding-request");
   assert.deepEqual(f.sent.filter(x=>x.text.includes(auth.userCode)).map(x=>x.conversationId),[verifiedPrivate?"ding-current":"primary"]);
   assert.ok(!f.ledger.task(taskId)?.work?.result.includes("reply-route"));
 });
@@ -591,7 +582,8 @@ test("review failure preserves the task and notifies the original Lead without d
   assert.equal(notice?.taskId, task?.id);
   assert.equal(notices.length, 1);
   assert.equal(await f.app.poll(), 0);
-  assert.equal(f.ledger.nextDue()?.id, notice?.id, "Ignoring a missing review must not consume the breakpoint");
+  assert.equal(f.ledger.nextDue(), undefined, "The same disconnected review is not polled again without progress");
+  assert.deepEqual(f.ledger.task(task!.id)?.interruption, task?.interruption, "The unresolved review remains visible");
   assert.deepEqual(workRuns, [undefined]);
   assert.equal(reviewRuns, 2, "retry only the native handoff; never retry execution");
 });
@@ -872,7 +864,119 @@ test("a quoted permission retry checks current access without resuming a denied 
   assert.match(f.sent.at(-1)?.text ?? "", /Workspace metadata is readable/);
 });
 
-test("an internal partial review cannot settle with ignore and the recorded gap goes back to Router", async t => {
+test("Lead uses linked request history to report the concrete blocker once via the reviewed reply path", async t => {
+  const taskId = "contextual-patrol-blocker";
+  const source = {channel:"fixture",conversationId:"test-room",messageId:"patrol-original"};
+  const update = {...source,messageId:"patrol-update"};
+  const draft = "The portal accepted your confirmation, but the client has no usable session.";
+  let notices=0, replyReviews=0;
+  const f=await fixture(t,async (options,turn)=>{
+    assert.equal(options.role,"work");
+    assert.equal(options.resume,"task-lead");
+    assert.match(options.guidance??"",/original request, subsequent task messages, and the verified results/);
+    assert.match(turn.history?.join(" ")??"",/Verify the connection.*I approved it in the portal/);
+    assert.ok(turn.evidence?.includes("Latest Work findings: The client reported no usable session."));
+    assert.ok(turn.evidence?.includes("Observed interruption: The original client stopped."));
+    notices++;
+    return result("task-lead","",{action:"close",instruction:"No usable client session",blockedSummary:{blocker:draft,ask:""}});
+  },undefined,undefined,undefined,async (options,turn)=>{
+    assert.equal(options.role,"review");
+    assert.equal(turn.message,draft);
+    replyReviews++;
+    return result("reply-review","",{accepted:true,text:draft,reason:"Specific and supported by the recorded facts."});
+  });
+  for (const m of [message(source.messageId,"Verify the connection"),message(update.messageId,"I approved it in the portal")]) {
+    f.channels.receive(m);
+    f.channels.acknowledge([f.channels.nextBatch(1)[0]!.sequence]);
+  }
+  f.ledger.createTask({id:taskId,title:"Connection",source});
+  f.ledger.record(taskId,{kind:"add-source",source:update,requirement:true});
+  f.ledger.record(taskId,{kind:"start"});
+  f.ledger.record(taskId,{kind:"work-complete",sessionId:"task-lead",result:"The client reported no usable session."});
+  f.ledger.record(taskId,{kind:"interrupted",reason:"disconnected",detail:"The original client stopped."});
+  await f.app.patrol("2030-01-01T00:00:00Z");
+  await f.app.patrol("2030-01-01T00:01:00Z");
+  assert.equal(notices,1);
+  assert.equal(replyReviews,1);
+  assert.deepEqual(f.sent.map(m=>[m.replyTo,m.text]),[[source.messageId,draft]]);
+  assert.equal(f.ledger.task(taskId)?.phase,"closed");
+  assert.equal(f.ledger.task(taskId)?.delivery,undefined);
+});
+
+for(const finalApproved of [true,false]) test("an accepted independent finding saves one reusable lesson even before task completion: "+finalApproved, async t => {
+  const first="Verify the source comparison", second="Check another source comparison";
+  const lesson={entry:"comparison-source-key.md",text:"> Match both records by a stable ID before comparing fields.\n\nSummary: Match immutable IDs.\n\n**Why:** Names can repeat.\n\n**How to apply:** Join by stable ID."};
+  const staged:unknown[]=[];
+  const directory=await mkdtemp(join(tmpdir(),"cc-learned-memory-"));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const knowledge=await (await import("../src/knowledge/index.ts")).openKnowledge(directory);
+  let reviews=0, used=false;
+  const f=await fixture(t,async (options,turn)=>{
+    if(options.role==="router")return result("router","",{action:"work",title:turn.message,instruction:turn.message});
+    if(options.role==="review"){
+      reviews++;
+      assert.match(options.guidance??"",/even if the task is still open/);
+      return result("review","",{accepted:true,finalApproved:reviews===1?finalApproved:true,reason:"Confirmed the comparison method",...(reviews===1&&{memoryChanges:[lesson]})});
+    }
+    if(options.readOnlyProgress) return result("lead-follow-up","",{action:"follow_up",followUp:{kind:"time",nextStep:"Check the planned export",assignee:"lead",checkAt:"2090-01-01T00:00:00Z"}});
+    if(turn.message===second){
+      assert.deepEqual(staged,[lesson]);
+      const index=await readFile(knowledge.memoryIndexPath,"utf8");
+      const body=await readFile(join(knowledge.memoryEntriesDir,lesson.entry),"utf8");
+      assert.match(index,/comparison-source-key/);
+      assert.ok(body.includes("Join by stable ID."));
+      used=true;
+    }
+    return result("lead-"+turn.message,"Comparison verified.");
+  },undefined,undefined,undefined,undefined,undefined,false,{stageRouterMemory:async changes=>{
+    await knowledge.stageRouterMemory(changes);
+    staged.push(...changes);
+  }});
+  f.channels.receive(message("learn-original",first));
+  await f.app.poll();await f.app.waitForWork();
+  assert.deepEqual(staged,[lesson]);
+  if(!finalApproved) assert.equal(f.ledger.tasks()[0]?.followUp?.plan.kind,"time");
+  f.channels.receive(message("learn-following",second));
+  await f.app.poll();await f.app.waitForWork();
+  assert.equal(used,true);
+  assert.equal(reviews,2);
+  assert.deepEqual(staged,[lesson]);
+});
+
+for (const verdict of ["empty", "reply-rejected"] as const)
+test("ledger stops waking the same unresolved interruption without progress: "+verdict, async t => {
+  const taskId = "repeated-interruption";
+  const source = { channel:"fixture", conversationId:"test-room", messageId:"original-loop" };
+  let checks=0, reviews=0;
+  const f = await fixture(t, async (options, turn) => {
+    assert.equal(options.role,"work");
+    assert.equal(options.resume,"original-loop-lead");
+    assert.match(turn.objective,/Act on this due item/);
+    checks++;
+    return result("original-loop-lead","No response requested.",verdict==="empty"?undefined:{action:"reply",text:"No response requested."});
+  }, undefined, undefined, undefined, async () => {
+    reviews++;
+    return result("reply-review","",{accepted:false,text:"",reason:"No new result or useful next step."});
+  });
+  f.channels.receive(message(source.messageId,"Start the operation"));
+  f.channels.acknowledge([f.channels.nextBatch(1)[0]!.sequence]);
+  f.ledger.createTask({id:taskId,title:"Operation",source});
+  f.ledger.record(taskId,{kind:"link-session",role:"work",sessionId:"original-loop-lead"});
+  f.ledger.record(taskId,{kind:"interrupted",reason:"disconnected",detail:"Original operation disconnected."});
+  const before = f.ledger.task(taskId)!;
+  await f.app.patrol("2030-01-01T00:00:00Z");
+  await f.app.patrol("2030-01-01T00:01:00Z");
+  assert.equal(checks,1);
+  assert.equal(reviews,verdict==="empty"?0:1);
+  assert.equal(f.sent.length,0);
+  assert.deepEqual(f.ledger.task(taskId)?.interruption,before.interruption);
+  assert.equal(f.ledger.nextDue("2030-01-01T00:02:00Z"),undefined);
+  f.ledger.record(taskId,{kind:"interrupted",reason:"disconnected",detail:"A different interruption with new evidence."});
+  await f.app.patrol("2030-01-01T00:03:00Z");
+  assert.equal(checks,2,"a different breakpoint can still wake the Lead");
+});
+
+test("a missing review disposition is recorded once and patrol resumes the saved result", async t => {
   let routerDecisions = 0, workRuns = 0, reviewRuns = 0;
   const f = await fixture(t, async (options, turn) => {
     if (options.role === "work") { workRuns++; return result("work", "Internal partial report; signed acceptance evidence was not found."); }
@@ -884,7 +988,7 @@ test("an internal partial review cannot settle with ignore and the recorded gap 
       const schema = (options.outputFormat as {schema?: {properties?: {action?: {enum?: string[]}}}})?.schema;
       assert.ok(schema?.properties?.action?.enum?.includes("follow_up"));
       assert.ok(!schema?.properties?.action?.enum?.includes("ignore"));
-      if (routerDecisions < 3) return result("router", "", { action: "ignore" });
+      if (routerDecisions < 2) return result("router", "", { action: "ignore" });
       assert.match(turn.objective, /No external send does not mean no task decision/);
       return result("router", "", { action: "follow_up", followUp: {
         kind: "time", nextStep: "Check the signed acceptance evidence", assignee: "Bot", checkAt: "2030-01-01T09:00:00Z"
@@ -897,11 +1001,11 @@ test("an internal partial review cannot settle with ignore and the recorded gap 
   await f.app.poll();
   await f.app.waitForWork();
   const id = f.ledger.tasks()[0]!.id;
-  assert.equal(routerDecisions, 2);
+  assert.equal(routerDecisions, 1);
   assert.equal(f.ledger.task(id)?.interruption?.reason, "review-decision-missing");
   assert.equal(f.ledger.nextDue()?.taskId, id);
   await f.app.patrol();
-  assert.equal(routerDecisions, 3);
+  assert.equal(routerDecisions, 2);
   assert.equal(workRuns, 1);
   assert.equal(reviewRuns, 1);
   assert.equal(f.sent.length, 1);
@@ -1864,7 +1968,7 @@ for(const route of ["current","original"] as const) test("Lead chooses one verif
   const reply=f.sent.filter(x=>x.text==="Checked.");
   assert.equal(reply.length,1);
   assert.equal(reply[0]?.replyTo,route==="current"?fresh.messageId:original.messageId);
-  assert.equal(f.sent.length,route==="current"?1:2);
+  assert.equal(f.sent.length,1);
   assert.equal(f.ledger.task("route-choice")?.phase,"delivered");
 });
 
@@ -2033,14 +2137,19 @@ test("the original Lead classifies same-task messages across channels before cha
   const status="Is work still queued?", context="Here is the reference note, no action needed.", clarification="Does this still use revision A?", change="Switch to revision B.";
   let executions=0;const classifications:string[]=[];
   const f=await fixture(t,async (o,turn)=>{
-    if(o.role==="router")return result("router","",turn.message===origin.text?{action:"ignore"}:{action:turn.message===status?"task_progress":"task_message",taskId,text:"Do not send Router-authored text"});
+    if(o.role==="router"){
+      assert.match(o.guidance??"",/explicit request to execute now, select work/);
+      return result("router","",turn.message===origin.text?{action:"ignore"}:turn.message===change
+        ? {action:"work",taskId,instruction:"Use revision B.",updatedTitle:"Deploy revision B"}
+        : {action:turn.message===status?"task_progress":"task_message",taskId,text:"Do not send Router-authored text"});
+    }
     assert.equal(o.role,"work");assert.equal(o.resume,"task-lead");
     if(o.readOnlyProgress){
       classifications.push(turn.message);
       if(turn.message===status)return result("task-lead","",{kind:"status",action:"reply",text:"It is queued.",replyRoute:"current"});
       if(turn.message===context)return result("task-lead","",{kind:"supplement",action:"observe"});
       if(turn.message===clarification)return result("task-lead","",{kind:"clarification",action:"reply",text:"Yes, revision A.",replyRoute:"current"});
-      return result("task-lead","",{kind:"change",action:"work",instruction:"Use revision B.",updatedTitle:"Deploy revision B"});
+      assert.fail("A clearly assigned action must not start a classification turn");
     }
     executions++;assert.equal(turn.objective,"Use revision B.");
     return result("task-lead","Revision B verified.\n<lead-verified>Verified the synthetic outcome.</lead-verified>\n<reply-route>current</reply-route>");
@@ -2055,7 +2164,7 @@ test("the original Lead classifies same-task messages across channels before cha
   assert.deepEqual(f.sent.map(x=>[x.channel,x.replyTo,x.text]),[["dingtalk","status","It is queued."],["dingtalk","clarification","Yes, revision A."]]);
   assert.deepEqual(f.ledger.task(taskId)?.requirementSources,undefined);
   await add("change",change);
-  assert.deepEqual(classifications,[status,context,clarification,change]);assert.equal(executions,1);assert.equal(f.ledger.tasks().length,1);
+  assert.deepEqual(classifications,[status,context,clarification]);assert.equal(executions,1);assert.equal(f.ledger.tasks().length,1);
   const task=f.ledger.task(taskId);assert.equal(task?.title,"Deploy revision B");
   assert.deepEqual(task?.requirementSources?.map(x=>x.messageId),["change"]);
 });

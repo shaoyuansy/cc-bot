@@ -218,3 +218,13 @@ test("categorized native Edit updates that category but never edits the root or 
   assert.equal(await readFile(k.memoryIndexPath,"utf8"),root);
   assert.equal(await readFile(f.siblingIndex,"utf8"),f.siblingText);
 });
+
+
+test("Router and Lead learn in their current turn, including before task completion", async t => {
+  const data = await mkdtemp(join(tmpdir(), "cc-learning-roles-"));
+  t.after(()=>rm(data,{recursive:true,force:true}));
+  const knowledge = await openKnowledge(data);
+  assert.match(knowledge.session("router").guidance,/user corrects a lasting rule/);
+  assert.match(knowledge.session("work").guidance,/even while the task is still in progress/);
+  assert.doesNotMatch(knowledge.session("review").guidance,/Learn as you execute|Learn from conversations/);
+});

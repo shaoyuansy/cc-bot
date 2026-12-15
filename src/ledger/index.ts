@@ -705,7 +705,7 @@ export class TaskLedger {
         (!eligible || eligible(notice)));
   }
 
-  suspendDue(notice: Pick<DueNotice, "id">, reason: "refused" | "invalid-request"): void {
+  suspendDue(notice: Pick<DueNotice, "id">, reason: "refused" | "invalid-request" | "no-progress"): void {
     this.#db.prepare("INSERT OR IGNORE INTO due_suspensions (id,reason,at) VALUES (?,?,?)")
       .run(notice.id, reason, timestamp());
   }
