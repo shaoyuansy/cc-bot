@@ -286,7 +286,7 @@ export class ChannelStore {
     this.record({ ...receipt, state: "sent", messageId: message.messageId });
   }
 
-  nextBatch(limit: number, echoChannels: readonly string[] = []): InboxEntry[] {
+  nextBatch(limit: number, echoChannels: readonly string[] = [], active: readonly number[] = []): InboxEntry[] {
     if (!Number.isSafeInteger(limit) || limit < 1) return [];
     return this.#transaction(() => {
       const rows = this.#db.prepare(`WITH echo_checks AS MATERIALIZED (
@@ -306,6 +306,7 @@ export class ChannelStore {
       ) SELECT sequence, body, received_at, stored_at, handed_off_at
         FROM channel_inbox AS inbox
         WHERE acknowledged = 0 AND NOT (${superseded("inbox")})
+        AND inbox.sequence NOT IN (SELECT value FROM json_each(?))
         AND NOT EXISTS (SELECT 1 FROM channel_control_lookup WHERE sequence = inbox.sequence)
         AND NOT EXISTS (
           SELECT 1 FROM channel_control_lookup AS lookup CROSS JOIN channel_inbox AS older USING(sequence)
@@ -322,7 +323,7 @@ export class ChannelStore {
           WHERE pending.channel = inbox.channel AND pending.conversation_id = inbox.conversation_id
             AND pending.sequence <= inbox.sequence
         )
-        ORDER BY sequence LIMIT ?`).all(Date.now(), JSON.stringify(echoChannels), limit) as Row[];
+        ORDER BY sequence LIMIT ?`).all(Date.now(), JSON.stringify(echoChannels), JSON.stringify(active), limit) as Row[];
       if (!rows.length) return [];
       const head = entry(rows[0]!).message;
       const stamp = Date.now();

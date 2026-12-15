@@ -1364,7 +1364,7 @@ test("native outward review cannot approve a different draft than Lead selected"
 
 for (const [kind,reviewAccepted] of [["progress",true],["progress",false],["task-message",true],["verification",true],["native-verification",true]] as const)
 test("native outward review returns directly to the original Lead turn: " + kind + " " + reviewAccepted, {timeout:45000}, async t => {
-  const question="Did the fixture sign in?", draft="The fixture signed in.", approved="The previous attempt signed in; the current account was not checked.";
+  const question=kind==="native-verification"?"核实的结果呢":"Did the fixture sign in?", draft="The fixture signed in.", approved="The previous attempt signed in; the current account was not checked.";
   const verdict={accepted:reviewAccepted,text:reviewAccepted?approved:"",reason:"Distinguish the historical attempt from the current account."};
   const verification=kind==="verification"||kind==="native-verification";
   let sawDraft=false,sawVerdict=false,sawFreshEvidence=false,sawOriginalRouter=false;
@@ -1416,7 +1416,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
       const name=all.match(/Send to (cc-inquiry-[0-9a-f]+)/)?.[1],ref=all.match(/first line (router-inquiry:[0-9a-f-]+)/)?.[1];
       assert.ok(name&&ref);
       return {type:"tool_use",id:retry?"toolu_native_inquiry_retry":"toolu_orig_router_inquiry",name:"SendMessage",
-        input:{to:name,message:ref+"\n"+JSON.stringify({action:verification?"task_verify":kind==="progress"?"task_progress":"task_message",taskId:"native-progress-original",question}),summary:"Verify current fixture state"}};
+        input:{to:name,message:ref+"\n"+JSON.stringify({action:verification?"task_verify":kind==="progress"?"task_progress":"task_message",taskId:"native-progress-original",question,replyWorkflow:"Send draft via native reply-draft using the assigned reference, then wait for review."}),summary:"Verify current fixture state"}};
     }
     return {type:"tool_use",id:"toolu_native_progress",name:"StructuredOutput",input:{action:kind==="progress"?"task_progress":kind==="verification"?"task_verify":"task_message",taskId:"native-progress-original"}};
   });
@@ -1434,7 +1434,11 @@ test("native outward review returns directly to the original Lead turn: " + kind
     ledger.createTask({id:"native-progress-original",title:"Fixture sign-in",source});
     if(verification)ledger.record("native-progress-original",{kind:"close",reason:"Original attempt ended."});
     channels.receive({...source,messageId:"progress",replyTo:"original-request",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:question});
-    await app.poll();await app.waitForControl();await app.waitForWork();
+    await app.poll();
+    // The inbox is continuously polled in UAT while the original Lead waits for review.
+    for(let i=0;i<5;i++){ assert.equal(await app.poll(),0,"a claimed source must not be handed to Router again"); await new Promise(resolve=>setTimeout(resolve,25)); }
+    await app.waitForControl();await app.waitForWork();
+    assert.equal(store.message(source.channel,source.conversationId,"progress")?.disposition,reviewAccepted?undefined:"failed");
     assert.ok(sawDraft&&sawVerdict);
     assert.equal(sent.length,reviewAccepted?1:0);
     if(reviewAccepted)assert.deepEqual({text:sent[0]?.text,replyTo:sent[0]?.replyTo},{text:approved,replyTo:"progress"});

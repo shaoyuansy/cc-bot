@@ -304,7 +304,7 @@ const replyJudgment = "Read the current message, cited context and prior outcome
 const dispatchGuide = [
   replyJudgment, focusedReplyGuide, userAuthorizationGuide,
   "Use authorized history when an older missing part of the conversation matters. Resolve references across recent messages or attachments. Ask one focused question only when the target remains unclear.",
-  "Assign one whole matter to its original Lead. For an explicit request to execute now, select work with taskId and a concrete outcome. Use task_verify when a matched task needs actual evidence to answer whether something succeeded or is true now, including a pointed follow-up asking why you have not checked it. Do not answer directly from missing evidence or merely acknowledge a requester-supplied claim; the original Lead should verify before replying. A query-only check may use task_verify even if the previous task is closed; it does not reopen or repeat the original action. Use task_progress for a summary of recorded progress and task_message for ambiguous updates. Do not send a direct Router reply as a substitute for the Lead checking the facts of an identified task. This distinction depends on the question and facts, not keywords. When new context resolves an earlier blocker, continue the original task. A changed goal can include updatedTitle for the same task; an update without a changed goal keeps its title.",
+  "Assign one whole matter to its original Lead. For an explicit request to execute now, select work with taskId and a concrete outcome. Use task_verify when a matched task needs actual evidence to answer whether something succeeded or is true now, including a pointed follow-up asking why you have not checked it. Do not answer directly from missing evidence or merely acknowledge a requester-supplied claim; the original Lead should verify before replying. A query-only check may use task_verify even if the previous task is closed; it does not reopen or repeat the original action. When someone follows up asking for a verification result, use task_progress only if a reliable completed check already answers that question. Otherwise use task_verify, even if the earlier task was closed. Use task_message for ambiguous updates. Do not send a direct Router reply as a substitute for the Lead checking the facts of an identified task. This distinction depends on the question and facts, not keywords. When new context resolves an earlier blocker, continue the original task. A changed goal can include updatedTitle for the same task; an update without a changed goal keeps its title.",
   "Use Control for missing recorded facts, task discovery, channel history or authorized task administration, not for a decision you can make. Use controlChecks in parallel for independent evidence. Set channelHistory to the requested window and the conversation; use Beijing time unless specified. For an explicit retry after denied access, use control with runtimeAccess true to check current access.",
   "When asked to stop existing work, close the matching tasks without claiming delivery. For correction or recall use the recorded channel receipt. Set resultDelivery only for a direct request to change form; match a task across channels, but use the current authorized audience for replies.",
   "For new tasks give a short, natural acceptance and a rough completion estimate when supported by the scope. For known progress and updates, answer the actual question instead of issuing a new acceptance. Name a person only when useful.",
@@ -450,6 +450,7 @@ export class CCApplication {
   #replyLedgerCursor = "";
   #closed = false;
   #routerTurn: Promise<unknown> = Promise.resolve();
+  readonly #nativeInquiries = new Set<number>();
 
   constructor(options: ApplicationOptions) {
     this.#options = options;
@@ -472,7 +473,7 @@ export class CCApplication {
     try {
       this.#recoverWorkResults();
       this.#wakeControl();
-      const admitted = this.channels.nextBatch(Math.min(limit, intakeWindow));
+      const admitted = this.channels.nextBatch(Math.min(limit, intakeWindow), [...this.#nativeInquiries]);
       const batch: InboxEntry[] = [];
       for (const entry of admitted) {
         const correction = this.channels.store.correction(entry.sequence);
@@ -1684,25 +1685,29 @@ export class CCApplication {
         });
         void dispatched.catch(()=>ready.resolve(false));
       } else if (ask.action==="task_message" && task) {
+        this.#nativeInquiries.add(entry.sequence);
         dispatched=this.#finishLeadMessage(task.id,entry,undefined,incoming).catch(error=>{
           this.#recordSourceFailure([entry],error,"work");
-        }).finally(()=>ready.resolve(false));
-      } else if (task) dispatched=this.#trackWork(task.id,async()=>{
-        try {
-          const reply=await this.#reviewLeadProgressInTurn(task,entry,source,traceId,requestReference(entry),ask.action==="task_verify",incoming);
-          if (!this.channels.store.currentControlSource(entry.sequence)) return;
-          await this.#reply(source,reply,operation+":reply",task,false,undefined,traceId,undefined,undefined,false,true);
-          this.channels.acknowledge([entry.sequence]);
-        } catch (error) { this.#recordSourceFailure([entry],error,"work"); }
-        finally {ready.resolve(false);}
-      },true).then(()=>{});
+        }).finally(()=>{this.#nativeInquiries.delete(entry.sequence);ready.resolve(false);});
+      } else if (task) {
+        this.#nativeInquiries.add(entry.sequence);
+        dispatched=this.#trackWork(task.id,async()=>{
+          try {
+            const reply=await this.#reviewLeadProgressInTurn(task,entry,source,traceId,requestReference(entry),ask.action==="task_verify",incoming);
+            if (!this.channels.store.currentControlSource(entry.sequence)) return;
+            await this.#reply(source,reply,operation+":reply",task,false,undefined,traceId,undefined,undefined,false,true);
+            this.channels.acknowledge([entry.sequence]);
+          } catch (error) { this.#recordSourceFailure([entry],error,"work"); }
+          finally {ready.resolve(false);}
+        },true).then(()=>{}).finally(()=>this.#nativeInquiries.delete(entry.sequence));
+      }
       let timer:ReturnType<typeof setTimeout>|undefined;
       try {
         return await Promise.race([ready.promise,new Promise<boolean>(resolve=>{timer=setTimeout(()=>resolve(false),nativePeerWaitMs);})]);
       } finally {clearTimeout(timer);}
     }});
     return { hint:"To assign work, a task_message, task_verify, or task_progress, use native SendMessage in this Router turn. Send to " + recipient +
-      ", first line " + reference + ", then JSON with action, taskId (omit for a new task), exact current question as question, and, for work, title and concrete instruction. Include operationGoal only when the user actually asks to start or verify an operation. If the first SendMessage reports the cold peer unreachable, use ListAgents once to check whether the prepared recipient is now online and retry the exact send once only if listed. Once sent successfully, return ignore rather than assigning the same source again. There is no Host publisher." +
+      ", first line " + reference + ", then JSON with action, taskId (omit for a new task), exact current question as question, and, for work, title and concrete instruction. For task_verify and task_progress include replyWorkflow describing the native path: draft to cc-reply-review-"+ref.replaceAll("-","")+" with first line reply-draft:"+ref+", wait for verdict, then use the approved Lead delivery route. The router-inquiry reference is inbound only. Include operationGoal only when the user actually asks to start or verify an operation. If the first SendMessage reports the cold peer unreachable, use ListAgents once to check whether the prepared recipient is now online and retry the exact send once only if listed. Once sent successfully, return ignore rather than assigning the same source again. There is no Host publisher." +
       (active&&live ? " For active task "+active.id+", use its live Lead "+live.name+" with the same first-line reference instead." : ""),
       close:()=>{this.#routerIntakes.delete(recipient+"\u0000"+reference);if(activeKey)this.#routerIntakes.delete(activeKey); if(!dispatched)signal.abort();}, claimed:()=>!!dispatched };
   }
@@ -2208,7 +2213,7 @@ export class CCApplication {
   async #leadWithOutwardReview(task:Task, source:SourceRef, traceId:string, turn:Turn,
       config:{purpose:"progress"|"task-reply"|"verification"; schema?:Record<string,unknown>; guidance?:string; incoming?:NativeInquiry; ledgerReminder?:boolean;
         extract:(lead:RoleResult)=>{text:string;route:string}|undefined}) {
-    const ref=randomUUID(), suffix=ref.replaceAll("-","");
+    const ref=config.incoming?.reference.slice("router-inquiry:".length) ?? randomUUID(), suffix=ref.replaceAll("-","");
     const team:InTurnReview={receiver:"cc-reply-review-"+suffix,lead:config.incoming?.recipient ?? "cc-progress-lead-"+suffix,
       request:"reply-draft:"+ref,response:"reply-verdict:"+ref,replyOnly:true};
     const ready=Promise.withResolvers<void>(), abort=new AbortController();
@@ -2233,7 +2238,9 @@ export class CCApplication {
         readOnlyProgress:true,liveVerification:config.purpose==="verification",nativeReplyPeer:true,inTurnReview:team,schema:config.schema,ledgerReminder:config.ledgerReminder,dispatchIntent:dispatch.target,
         ...(config.incoming && {publisher:config.incoming.signal,passivePeer:{reference:config.incoming.reference,ready:config.incoming.ready,onReceived:config.incoming.received,waitMs:nativePeerWaitMs}}),
         guidance:[config.guidance,contract, config.incoming && "Read the actual inbound question in the Router's native message. Use the recorded same-conversation context and facts if useful: " +
-          JSON.stringify({facts:turn.currentFacts,history:turn.history}),"If you choose to reply, send the draft from this turn using native SendMessage to " + team.receiver +
+          JSON.stringify({facts:turn.currentFacts,history:turn.history}),
+          config.incoming && "The router-inquiry reference is inbound only, never a reply address. Do not answer the sending peer by quoting that reference or use its generic reply shortcut. Even a short recorded-status answer goes first to the independent reply reviewer.",
+          "If you choose to reply, send the draft from this turn using native SendMessage to " + team.receiver +
           ". Put " + team.request + " on the first line, then JSON with candidate (the exact requester-facing draft) and route (current, current-private, or original; use current for progress). Wait for " +
           team.response + " in this same turn. If approved, call native SendMessage to " + dispatch.target.receiver + " with " + dispatch.target.reference +
           " on the first line, then JSON with taskId, full approved text and the approved route, without internal evidence or credentials. Then return the exact approved text and route. If rejected, do not present the unapproved draft as ready."].filter(Boolean).join(" ")});
@@ -2253,6 +2260,11 @@ export class CCApplication {
         throw new ReplyDraftRejected("Lead's final text did not match the independently approved native reply.");
       if (!lead.dispatchIntentSubmitted)
         throw new RoleRunError("native-lead-router-handoff-missing");
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      try {
+        const arrived=await Promise.race([dispatch.done.then(()=>true),new Promise<boolean>(resolve=>{timer=setTimeout(()=>resolve(false),nativePeerWaitMs);})]);
+        if(!arrived)throw new RoleRunError("native-lead-router-handoff-not-received");
+      } finally {clearTimeout(timer);}
       if(config.purpose==="verification" && verified.memoryChanges?.length===1 &&
           lead.toolReceipts?.some(receipt=>receipt.outcome==="tool-returned" && !/^(SendMessage|StructuredOutput)$/i.test(receipt.tool)))
         this.#stageLearnedMemory(verified.memoryChanges,"review",task.id,traceId);
