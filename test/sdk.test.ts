@@ -171,6 +171,41 @@ test("official SDK streams a native Read result and keeps the SDK session ID on 
   assert.match(JSON.stringify(f.requests[2].messages), /Read finished/);
 });
 
+test("verification forks the original native client context without starting the operation again", { timeout: 30000 }, async (t) => {
+  const originalScheme = "fixture-primary-config";
+  let clientPath:string, statePath:string;
+  const f=await fixture(t,request=>{
+    const last=JSON.stringify(request.messages.at(-1));
+    const all=JSON.stringify(request.messages);
+    if (last.includes("Verify without starting again")) {
+      assert.ok(all.includes(originalScheme),"the new native session includes the original client configuration");
+      assert.ok(all.includes("toolu_original_native_client"),"it inherits the exact initiating native tool request");
+      return {type:"tool_use",id:"toolu_verify_native_client",name:"Bash",
+        input:{command:`node "${clientPath}" "${statePath}" ${originalScheme} status`,description:"Check the same simulated client"}};
+    }
+    if (last.includes("toolu_verify_native_client")) {
+      assert.ok(last.includes("SAME_CLIENT_VERIFIED"));
+      return {type:"text",text:"The original client is verified."};
+    }
+    if (last.includes("toolu_original_native_client")) return {type:"text",text:"The native operation started."};
+    return {type:"tool_use",id:"toolu_original_native_client",name:"Bash",
+      input:{command:`node "${clientPath}" "${statePath}" ${originalScheme} start`,description:"Start the simulated client"}};
+  });
+  clientPath=join(f.workspace,"fixture-client.cjs").replaceAll("\\","/");
+  statePath=join(f.workspace,"fixture-client-state").replaceAll("\\","/");
+  await writeFile(clientPath,`const fs=require("node:fs"),[,,file,profile,action]=process.argv;
+  if (action==="start") fs.writeFileSync(file,profile,{flag:"wx"});
+  else if (fs.readFileSync(file,"utf8")===profile) console.log("SAME_CLIENT_VERIFIED");
+  else process.exitCode=1;`);
+  const {runRole}=await import("../src/role-runner.ts");
+  const initiated=await runRole({...f,role:"work"},{objective:"Start this fixture once",message:"Use the configured simulated client."});
+  const checked=await runRole({...f,role:"work",resume:initiated.sessionId,forkSession:true},
+    {objective:"Verify without starting again",message:"Check the original client and configuration."});
+  assert.notEqual(checked.sessionId,initiated.sessionId);
+  assert.equal(checked.text,"The original client is verified.");
+  assert.equal(await readFile(statePath,"utf8"),originalScheme);
+});
+
 test("the review role does not offer shell or write tools to the model", { timeout: 60000 }, async (t) => {
   const f = await fixture(t, () => ({ type: "text", text: "Review connected" }));
   let result: string | undefined;

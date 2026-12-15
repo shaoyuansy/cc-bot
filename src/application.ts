@@ -1249,10 +1249,21 @@ export class CCApplication {
       .slice(0, 24);
     const alreadyChecked = !!receipt && task.work?.verificationReceiptId === receipt.id;
     const directConfirmation = !!authorizationRequester && !alreadyChecked && observed.some(row => localReplyTo(row) === receipt?.messageId);
+    const finishAuthorizationWait = (pending: Task) => {
+      // A local follow-up deadline is evidence that this wait ended, not a
+      // report about the remote provider's token or process state.
+      const source = request && inConversation(request, authorizationRequester!) ? authorizationRequester
+        : request && receipt?.messageId ? {channel:request.channel,conversationId:request.conversationId,messageId:receipt.messageId}
+        : pending.source;
+      return this.#reportAssistanceBlocker(pending, "这轮确认的等待时间到了，我还没验到登录成功。先到这里。",
+        notice.id, notice.id, "The authorization follow-up deadline passed without a verified client session.",
+        undefined, notice, source, !!pending.sessions.work, [
+          "The ledger's follow-up deadline has arrived: " + notice.plan.checkAt + ". The current task has no verified client session.",
+          "This is a blocker update, not a claim the provider expired the authorization or that the operation was delivered. Do not ask for another login or verification code."
+        ]);
+    };
     if (authorizationRequester && !directConfirmation) {
-      const source = request && inConversation(request, authorizationRequester) ? authorizationRequester : task.source;
-      await this.#reportAssistanceBlocker(task, "这轮授权已过期，没拿到登录成功的结果。要继续的话，重新发起一次就行。",
-        notice.id, notice.id, "Authorization expired without a verified sign-in.", undefined, notice, source, !!task.sessions.work);
+      await finishAuthorizationWait(task);
       return;
     }
     const facts = observed.map(row => "Assistance response candidate: " + JSON.stringify({
@@ -1281,9 +1292,7 @@ export class CCApplication {
         undefined, undefined, [], notice, undefined, facts);
     } else {
       if (authorizationRequester) {
-        await this.#reportAssistanceBlocker(current, "这轮授权已过期，没拿到登录成功的结果。要继续的话，重新发起一次就行。",
-          notice.id, notice.id, "Authorization expired without a verified sign-in.", undefined, notice,
-          request && inConversation(request, authorizationRequester) ? authorizationRequester : task.source, owner);
+        await finishAuthorizationWait(current);
         return;
       }
       const shortTime = this.#acceptanceTimeLabel(notice.plan.checkAt, Date.now());
@@ -2071,12 +2080,23 @@ export class CCApplication {
   }
 
   async #reportAssistanceBlocker(task: Task, text: string, operation: string, traceId?: string, reason?: string, ownerRef?: SourceRef,
-    notice?: Exclude<DueNotice, {kind:"schedule"}>, requestedSource?: SourceRef, fromLead = false) {
+    notice?: Exclude<DueNotice, {kind:"schedule"}>, requestedSource?: SourceRef, fromLead = false, statusEvidence?: readonly string[]) {
     const current = notice ? this.ledger.currentDueTask(notice) : this.ledger.task(task.id) ?? task;
     if (!current || current.phase === "closed" || current.phase === "delivered") return false;
     const owner = ownerRef && current.sources.some(scope => inConversation(scope, ownerRef)) && this.#observedRecipient(ownerRef);
     const target = requestedSource ?? (owner ? ownerRef : current.source);
-    const reply = target && await this.#reply(target, text, operation + ":blocked-report", current, false, undefined, traceId, !requestedSource && owner ? [owner.senderId] : undefined, undefined, false, false, undefined, false, fromLead ? current : undefined);
+    let reply: DeliveryReceipt | undefined;
+    try {
+      if (target) reply = await this.#reply(target, text, operation + ":blocked-report", current, false, undefined, traceId,
+        !requestedSource && owner ? [owner.senderId] : undefined, undefined, false, false,
+        statusEvidence, false, fromLead ? current : undefined);
+    } catch (error) {
+      if (!replyReviewRejected(error) || notice?.kind !== "follow-up") throw error;
+      // The user is no longer the blocker. Don't pretend the failed draft was
+      // sent or keep redispatching the same, already-ended person wait.
+      this.ledger.interruptDueReply(notice, "The wait ended but its result message was not approved; Lead must correct the final status, not restart the operation.");
+      return false;
+    }
     const reportState = target ? "" : "（无原始回复渠道）";
     const close = { id: operation + ":blocked-close", kind: "close", reason: (reason?.trim() || text.trim()) + reportState, ...(reply && { reportReceiptId: reply.id }) } as const;
     if (notice) return this.ledger.applyDueTaskDecision(notice, close);
@@ -2602,6 +2622,7 @@ export class CCApplication {
       let operationInputSequence = current.work?.operationInputSequence;
       let executionResume = current.sessions.work;
       let verificationReceiptId: string | undefined;
+      let forkVerification = false;
       let dispatchIntent: { target: LeadDispatchIntent; done: Promise<void>; close: () => void } | undefined;
       const persistWork = (result: RoleResult, verified = true) => {
         if (completed) return;
@@ -2660,10 +2681,12 @@ export class CCApplication {
         const continuation = explicitConfirmation || issuedForInput || dueConfirmation;
         const previousAuthorizationReceipt = historicalAttempt && this.ledger.receipt(historicalAttempt.id + ":assistance");
         if (continuation && previousAuthorizationReceipt?.outcome === "sent") {
-          // Keep the SDK session that owns the live login subprocess intact.
-          // The same logical Lead verifies using an independent SDK session.
+          // Fork the exact initiating SDK history: it contains the executable,
+          // working directory and config actually used, even if later turns changed.
+          // The new SDK session does not replace or interrupt the native process.
           verificationReceiptId = previousAuthorizationReceipt.id;
-          executionResume = undefined;
+          executionResume = historicalAttempt?.kind === "work-complete" ? historicalAttempt.sessionId : undefined;
+          forkVerification = !!executionResume;
         }
         const requestPhase = continuation ? "confirmation" : operationInput ? "new-input" : "internal";
         const freshAfterExpiry = !!current.operationGoal && requestPhase === "new-input" && priorAttempt === "expired";
@@ -2697,7 +2720,7 @@ export class CCApplication {
         workResult = await this.#role("work", {
           objective: current.operationGoal
             ? "Required operation outcome: " + current.operationGoal + ". " + (continuation
-              ? "Verify the previously started operation. Use the official client to check its current state. Do not start it again. " + operationReportGuide
+              ? "Verify the previously started operation. Reuse the original executable, working directory and configuration from the initiating native tool call in this conversation. Use the official client for a read-only check of that same attempt. Do not start it again, and do not treat a missing command on PATH as evidence of a failed operation. " + operationReportGuide
               : "Carry out the requested operation through its supported native tools. If authorization requires a later human step, first initiate the approved request and record the client result; the host separately handles reviewed delivery and the account holder confirms personally. " + operationReportGuide)
             : instruction,
           ...(current.operationGoal && { ...(!operationInput && {assignmentHint: instruction}),
@@ -2723,7 +2746,7 @@ export class CCApplication {
             ...(!freshAfterExpiry && current.interruption?.reason === "unknown-effect"
               ? ["The prior turn's effect is unknown. Check what already happened before continuing; do not repeat it blindly."] : [])
           ]
-        }, { resume: executionResume, taskId: task.id, traceId, handoff, guidance: workGuide + " " + leadReplyRouteGuide + " " + userAuthorizationGuide + " " + requesterReplyGuide,
+        }, { resume: executionResume, forkSession: forkVerification, taskId: task.id, traceId, handoff, guidance: workGuide + " " + leadReplyRouteGuide + " " + userAuthorizationGuide + " " + requesterReplyGuide,
           workSource: inputs[0] && sourceOf(inputs[0]), onSupplement: noteProgressRequest, onResult: persistWork, dispatchIntent: nativeIntent,
           ...(current.operationGoal && {onStandalone: (finish: (deadline?: string) => void) => { finishStandalone = finish; }}) });
       } catch (error) {
@@ -2849,7 +2872,9 @@ export class CCApplication {
           : receipt.messageId ? {channel:attempt.channel,conversationId:attempt.conversationId,messageId:receipt.messageId} : undefined;
         await this.#reportAssistanceBlocker(current, "这次授权没拿到可用的登录结果，客户端仍未验证成功。要重试的话，再明确发起一次就行。",
           work.eventId, traceId, "The issued authorization did not produce a verified client session.", undefined, undefined,
-          confirmationSource ?? receipt.source, true);
+          confirmationSource ?? receipt.source, true, [
+            "The original authorization notice was sent; the new read-only verification round recorded no authenticated session. This update reports an unsuccessful check, not login success, expiry at the provider, or delivery of the operation."
+          ]);
         return;
       }
     }
@@ -3409,7 +3434,7 @@ export class CCApplication {
 
   #failureDiagnostics = new Map<Role, ReturnType<typeof createSdkFailureDiagnostics>>();
 
-  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; replyReview?: boolean; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}): Promise<RoleResult> {
+  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; replyReview?: boolean; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}): Promise<RoleResult> {
     const preparingAt = role === "router" && input.traceId && this.#options.resources ? performance.now() : undefined;
     const resources = await this.#options.resources?.(role);
     if (role === "router" && !input.relay && resources?.operatorPrinciples !== undefined)
@@ -3495,7 +3520,7 @@ export class CCApplication {
       const isolatedReadback = !!owner && Date.parse(owner.expiresAt) > Date.now();
       const options: RoleRunOptions = {
         role, workspace, dataDir, model, env, effort, abortController,
-        resume: isolatedReadback ? undefined : input.resume, sessionName,
+        resume: isolatedReadback ? undefined : input.resume, forkSession: !isolatedReadback && input.forkSession, sessionName,
         relayOnly: !!input.relay, readOnlyProgress: input.readOnlyProgress, replyReview: input.replyReview, reviewScope: input.reviewScope, resources: input.relay ? undefined : resources?.sdk,
         guidance: input.relay ? undefined : formatRoleGuidance({ role, guidance: input.guidance, indexes: resources?.indexes, principles: resources?.principles }),
         outputFormat: input.schema ? { type: "json_schema", schema: input.schema } : undefined,

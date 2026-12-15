@@ -76,6 +76,7 @@ export interface SessionOptions {
   model?: string;
   effort?: Options["effort"];
   resume?: string;
+  forkSession?: boolean;
   sessionName?: string;
   env?: NodeJS.ProcessEnv;
   abortController?: AbortController;
@@ -89,7 +90,7 @@ export interface SessionOptions {
 }
 
 export function buildSessionOptions({
-  role, workspace, dataDir, model, effort, resume, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, readOnlyProgress, replyReview, reviewScope, resources, hooks, agents, guidance
+  role, workspace, dataDir, model, effort, resume, forkSession, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, readOnlyProgress, replyReview, reviewScope, resources, hooks, agents, guidance
 }: Omit<SessionOptions, "input">): Options {
   if (!isAbsolute(workspace) || !isAbsolute(dataDir)) {
     throw new TypeError("workspace and dataDir must be absolute paths");
@@ -142,7 +143,7 @@ export function buildSessionOptions({
     ...(!outwardOnly && agents && { agents }),
     ...(model && { model }),
     ...(effort && { effort }),
-    ...(resume && { resume }),
+    ...(resume && { resume, ...(forkSession && {forkSession:true}) }),
     extraArgs: { "replay-user-messages": null, ...(sessionName && { name: sessionName }) },
     ...(abortController && { abortController }),
     ...(maxTurns !== undefined && { maxTurns })

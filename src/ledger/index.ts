@@ -409,6 +409,17 @@ export class TaskLedger {
     });
   }
 
+  interruptDueReply(notice: Extract<TaskDue, {kind:"follow-up"}>, detail: string): boolean {
+    return this.#transaction(() => {
+      const task = this.currentDueTask(notice);
+      if (!task) return false;
+      const current = this.#record(task, {kind:"follow-up",plan:null});
+      this.#record(current, {kind:"interrupted",reason:"reply-review-rejected",detail});
+      this.#acknowledgeDue(notice.id, timestamp());
+      return true;
+    });
+  }
+
   recordDueReview(notice: Extract<TaskDue, {kind:"interruption"}>, review: Extract<TaskEvent, {kind:"review" | "lead-verified"}>): Task | undefined {
     return this.#transaction(() => {
       const current = this.currentDueTask(notice);

@@ -107,7 +107,7 @@ for (const scenario of ["private", "unreachable", "expired"] as const) {
 }
 
 for (const presentation of ["private-message", "originating-client"] as const) {
-for (const confirmationResult of ["verified", "not-verified", "no-confirmation"] as const) test("official user challenge survives the Lead/Review handoff: " + presentation + ", confirmed=" + confirmationResult, { timeout: 5000 }, async t => {
+for (const confirmationResult of ["verified", "not-verified", "deadline", "deadline-rejected"] as const) test("official user challenge survives the Lead/Review handoff: " + presentation + ", confirmed=" + confirmationResult, { timeout: 5000 }, async t => {
   const start = "Start and verify official login using my account.";
   const authorization = {
     verificationUrl:"https://example.test/confirm/?client=cli#approve",userCode:"FIXTURE-A9",
@@ -135,12 +135,13 @@ for (const confirmationResult of ["verified", "not-verified", "no-confirmation"]
     if(turn.objective.includes("interim verdict")) { dispositionTurns++; return result("wrong"); }
     if(turn.message===confirmation) {
       ++verifyCalls;
-      assert.equal(options.resume,undefined,"use a separate SDK verification session, not the running login owner");
+      assert.equal(options.resume,"lead","take context from the exact session that started this attempt");
+      assert.equal(options.forkSession,true,"verification runs in a fork, not the SDK process owning the original command");
       assert.match(turn.objective,/Verify the previously started operation/);
       if(confirmationResult==="not-verified") return result("verification-lead","The provider has not produced an authenticated client session.");
       observe?.({type:"assistant",message:{content:[{type:"tool_use",id:"verified-client",name:"Bash"}]}} as SDKMessage);
       observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:"verified-client",content:"The account's authenticated read succeeded."}]}} as SDKMessage);
-      return result("lead","Login verified.\n<operation-checkpoint>"+JSON.stringify({
+      return result("verification-lead","Login verified.\n<operation-checkpoint>"+JSON.stringify({
         stage:"verified",nextOwner:"none",nextStep:"Authenticated provider check passed.",receiptId:"verified-client"
       })+"</operation-checkpoint>");
     }
@@ -155,6 +156,10 @@ for (const confirmationResult of ["verified", "not-verified", "no-confirmation"]
     })+"</operation-checkpoint>");
   },undefined,undefined,undefined,async(_options,turn)=>{
     if(turn.message.includes(authorization.userCode)) authorizationReplyReviews++;
+    if (confirmationResult.startsWith("deadline") && turn.message.includes("等待时间到了")) {
+      assert.ok(turn.currentFacts?.some(f=>f.includes("follow-up deadline has arrived")&&f.includes(authorization.expiresAt)));
+      if (confirmationResult==="deadline-rejected") return result("reply-review","",{accepted:false,text:"",reason:"The draft needs correction."});
+    }
     return result("reply-review","",{accepted:true,text:turn.message,reason:"Approved exact handoff"});
   },actor=>actor==="operator"?{channel:"fixture",conversationId:"operator-dm",recipientId:actor}:undefined);
   f.channels.receive(message("explicit-login",start));
@@ -175,6 +180,23 @@ for (const confirmationResult of ["verified", "not-verified", "no-confirmation"]
   assert.ok(!JSON.stringify(detail).includes(authorization.userCode) && !JSON.stringify(detail).includes(authorization.verificationUrl));
   assert.equal(task.review?.finalApproved,false);
   assert.equal(task.delivery,undefined);
+  if (confirmationResult.startsWith("deadline")) {
+    const due=new Date(Date.parse(authorization.expiresAt)+1_000).toISOString();
+    await f.app.patrol(due);await f.app.waitForWork();
+    const after=f.ledger.task(task.id)!;
+    assert.equal(after.followUp,undefined,"the expired wait does not survive review outcome");
+    assert.equal(verifyCalls,0);
+    assert.equal(f.sent.filter(x=>x.text.includes(authorization.userCode)).length,1);
+    if (confirmationResult==="deadline-rejected") {
+      assert.equal(after.interruption?.reason,"reply-review-rejected");
+      assert.equal(after.phase,"running","a rejected status is not reported as closed or delivered");
+      assert.equal(f.sent.filter(x=>x.conversationId==="operator-dm").length,1,"a rejected status never goes out");
+    } else {
+      assert.equal(after.phase,"closed");
+      assert.equal(f.sent.filter(x=>x.conversationId==="operator-dm").length,2,"the expiry status goes to the original private conversation");
+    }
+    return;
+  }
   taskId=task.id;
   const challengeReceipt="sent-"+(f.sent.indexOf(drafts[0]!)+1);
   f.channels.receive({...message("owner-approved",confirmation,challengeReceipt),conversationId:"operator-dm"});
