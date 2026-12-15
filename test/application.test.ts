@@ -32,7 +32,7 @@ const message = (messageId: string, text: string, replyTo?: string): InboundMess
 
 async function fixture(t: import("node:test").TestContext, run: ApplicationOptions["run"], readMessage?: ChannelAdapter["readMessage"],
   onSend?: (intent: SendIntent, ledger: TaskLedger) => void, recall?: ChannelAdapter["recall"],
-  replyReview?: NonNullable<ApplicationOptions["run"]>, privateRecipient?: ChannelAdapter["privateRecipient"], web = false, appOptions:Partial<ApplicationOptions> = {}) {
+  replyReview?: NonNullable<ApplicationOptions["run"]>, privateRecipient?: ChannelAdapter["privateRecipient"], web = false, appOptions:Partial<ApplicationOptions> = {}, ding = false) {
   const path = await mkdtemp(join(tmpdir(), "cc-app-"));
   const store = new ChannelStore(join(path, "channels.sqlite"));
   const ledger = new TaskLedger(join(path, "tasks.sqlite"));
@@ -56,7 +56,7 @@ async function fixture(t: import("node:test").TestContext, run: ApplicationOptio
       return { ...receipt, state: "sent", messageId: "confirmed-final" };
     }
   };
-  const channels = new ChannelGateway({ store, adapters: [adapter, ...(web ? [{...adapter,id:"web"}] : [])] });
+  const channels = new ChannelGateway({ store, adapters: [adapter, ...(web ? [{...adapter,id:"web"}] : []), ...(ding ? [{...adapter,id:"dingtalk"}] : [])] });
   const app = new CCApplication({ workspace: path, dataDir: path, ledger, channels, run: withReplyReview(run, replyReview), ...appOptions });
   t.after(async () => {
     store.close();
@@ -181,7 +181,8 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
 });
 }
 
-test("a Web task continued from DingTalk keeps official confirmation private but replies to the current request", async t => {
+for (const [privateAvailable, ownerVerified] of [[false,true],[true,false],[true,true]]) test("a Web task continued from DingTalk uses its verified private route or replies with status: "+privateAvailable+"/"+ownerVerified, async t => {
+  const verifiedPrivate=privateAvailable&&ownerVerified;
   const taskId="cross-channel-login", start="Use official sign-in for the existing task";
   const auth={verificationUrl:"https://example.test/confirm/?client=cli",userCode:"FIXTURE-A1",expiresAt:new Date(Date.now()+600000).toISOString(),presentation:"originating-client"};
   const f=await fixture(t,async (o,turn,observe)=>{
@@ -189,25 +190,39 @@ test("a Web task continued from DingTalk keeps official confirmation private but
     if(o.role==="review")return result("review","",{accepted:true,finalApproved:false,reason:"Official client waiting for user"});
     assert.equal(o.resume,"existing-lead");
     assert.match(o.guidance??"",/Choose where the reply belongs/);
-    assert.ok(turn.currentFacts?.some(x=>x.includes("Current conversation")&&x.includes("ding-group")));
+    assert.ok(turn.currentFacts?.some(x=>x.includes("Current conversation")&&x.includes("ding-current")));
     observe?.({type:"assistant",message:{content:[{type:"tool_use",id:"login",name:"Bash"}]}} as SDKMessage);
     observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:"login",content:"Open "+auth.verificationUrl+" confirmation code "+auth.userCode}]}} as SDKMessage);
     return result("existing-lead","Official challenge received.\n<reply-route>current</reply-route>\n<operation-checkpoint>"+JSON.stringify({stage:"started",nextOwner:"requester",nextStep:"Confirm in the official client.",receiptId:"login",authorization:auth})+"</operation-checkpoint>");
-  },undefined,undefined,undefined,undefined, actor=>actor==="console-operator"?{channel:"web",conversationId:"primary",recipientId:actor}:undefined,true);
+  },undefined,undefined,undefined,async(_options,turn)=>{
+    if (turn.message.includes("确认方式发到了")) {
+      const reviewed = JSON.stringify(turn);
+      assert.match(reviewed,/Confirmed channel delivery receipt/);
+      assert.match(reviewed,/official client started/);
+      assert.ok(!reviewed.includes(auth.userCode) && !reviewed.includes(auth.verificationUrl));
+      if (!turn.currentFacts?.some(fact=>fact.includes("Confirmed channel delivery receipt")))
+        return result("review","",{accepted:false,text:"",reason:"No proof of confirmed delivery"});
+    }
+    return result("review","",{accepted:true,text:turn.message,reason:"Recorded facts support the status"});
+  }, actor=>actor==="console-operator"?{channel:"web",conversationId:"primary",recipientId:actor}
+    : actor==="ding-self"&&privateAvailable?{channel:"dingtalk",conversationId:"ding-current",recipientId:actor}:undefined,true,
+    {env:{CC_DINGTALK_SELF_ID:"ding-self"}},true);
   const origin={...message("web-original","Use my account"),channel:"web",conversationId:"primary",senderId:"console-operator"};
   f.channels.receive(origin);
   await f.app.poll();
   f.ledger.createTask({id:taskId,title:"Official sign-in",source:{channel:"web",conversationId:"primary",messageId:"web-original"}});
   f.ledger.record(taskId,{kind:"link-session",role:"work",sessionId:"existing-lead"});
-  f.channels.receive({...message("ding-request",start),conversationId:"ding-group"});
+  f.channels.receive({...message("ding-request",start),channel:"dingtalk",conversationId:"ding-current",senderId:"ding-self",...(ownerVerified&&{fromChannelAccount:true})});
   await f.app.poll();await f.app.waitForWork();
   assert.equal(f.ledger.tasks().length,1);
   assert.equal(f.ledger.task(taskId)?.followUp?.plan.kind,"person");
-  const group=f.sent.filter(x=>x.conversationId==="ding-group");
-  assert.equal(group.length,1);assert.equal(group[0]?.replyTo,"ding-request");
-  assert.match(group[0]!.text,/\u5de5\u4f5c\u53f0\u5bf9\u8bdd/u);
-  assert.ok(!group[0]?.text.includes(auth.userCode) && !group[0]?.text.includes(auth.verificationUrl));
-  assert.deepEqual(f.sent.filter(x=>x.text.includes(auth.userCode)).map(x=>x.conversationId),["primary"]);
+  const current=f.sent.filter(x=>x.conversationId==="ding-current");
+  assert.equal(current.length,1);assert.equal(current[0]?.replyTo,"ding-request");
+  if (!verifiedPrivate) {
+    assert.match(current[0]!.text,/\u5de5\u4f5c\u53f0\u5bf9\u8bdd/u);
+    assert.ok(!current[0]?.text.includes(auth.userCode) && !current[0]?.text.includes(auth.verificationUrl));
+  }
+  assert.deepEqual(f.sent.filter(x=>x.text.includes(auth.userCode)).map(x=>x.conversationId),[verifiedPrivate?"ding-current":"primary"]);
   assert.ok(!f.ledger.task(taskId)?.work?.result.includes("reply-route"));
 });
 
@@ -2001,6 +2016,38 @@ test("Router and its reply reviewer see relevant participants in the source conv
   }
   assert.equal(reviewed,true);
   assert.deepEqual(f.sent.map(({replyTo,text})=>[replyTo,text]),[["ready","Yes, finance approved."]]);
+});
+
+test("the original Lead classifies same-task messages across channels before changing requirements or replying", async t => {
+  const taskId="task-message-transfer", origin={...message("original-intake","Deploy revision A."),channel:"web",conversationId:"primary",senderId:"console-operator"};
+  const status="Is work still queued?", context="Here is the reference note, no action needed.", clarification="Does this still use revision A?", change="Switch to revision B.";
+  let executions=0;const classifications:string[]=[];
+  const f=await fixture(t,async (o,turn)=>{
+    if(o.role==="router")return result("router","",turn.message===origin.text?{action:"ignore"}:{action:turn.message===status?"task_progress":"task_message",taskId,text:"Do not send Router-authored text"});
+    assert.equal(o.role,"work");assert.equal(o.resume,"task-lead");
+    if(o.readOnlyProgress){
+      classifications.push(turn.message);
+      if(turn.message===status)return result("task-lead","",{kind:"status",action:"reply",text:"It is queued.",replyRoute:"current"});
+      if(turn.message===context)return result("task-lead","",{kind:"supplement",action:"observe"});
+      if(turn.message===clarification)return result("task-lead","",{kind:"clarification",action:"reply",text:"Yes, revision A.",replyRoute:"current"});
+      return result("task-lead","",{kind:"change",action:"work",instruction:"Use revision B.",updatedTitle:"Deploy revision B"});
+    }
+    executions++;assert.equal(turn.objective,"Use revision B.");
+    return result("task-lead","Revision B verified.\n<lead-verified>Verified the synthetic outcome.</lead-verified>\n<reply-route>current</reply-route>");
+  },undefined,undefined,undefined,undefined,undefined,true,{},true);
+  f.channels.receive(origin);await f.app.poll();
+  f.ledger.createTask({id:taskId,title:"Deploy revision A",source:{channel:origin.channel,conversationId:origin.conversationId,messageId:origin.messageId}});
+  f.ledger.record(taskId,{kind:"link-session",role:"work",sessionId:"task-lead"});
+  const add=async(id:string,text:string)=>{f.channels.receive({...message(id,text),channel:"dingtalk",conversationId:"fixture-private"});await f.app.poll();await f.app.waitForControl();await f.app.waitForWork();};
+  await add("status",status);assert.deepEqual(f.sent.map(x=>[x.channel,x.replyTo,x.text]),[["dingtalk","status","It is queued."]]);
+  await add("context",context);assert.equal(f.sent.length,1);
+  await add("clarification",clarification);
+  assert.deepEqual(f.sent.map(x=>[x.channel,x.replyTo,x.text]),[["dingtalk","status","It is queued."],["dingtalk","clarification","Yes, revision A."]]);
+  assert.deepEqual(f.ledger.task(taskId)?.requirementSources,undefined);
+  await add("change",change);
+  assert.deepEqual(classifications,[status,context,clarification,change]);assert.equal(executions,1);assert.equal(f.ledger.tasks().length,1);
+  const task=f.ledger.task(taskId);assert.equal(task?.title,"Deploy revision B");
+  assert.deepEqual(task?.requirementSources?.map(x=>x.messageId),["change"]);
 });
 
 for (const informational of [true,false]) test("reply review separates an environment probe from execution and an unfinished action from delivery: "+informational, async t => {

@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-export async function fixture(t: import("node:test").TestContext, response: (body: any, index: number) => Record<string, any>) {
+export async function fixture(t: import("node:test").TestContext, response: (body: any, index: number) => Record<string, any>, options?: { skipThreadPublisher?: boolean }) {
   const dataDir = await mkdtemp(join(await realpath(tmpdir()), "cc-bot-sdk-"));
   const workspace = join(dataDir, "work");
   await mkdir(workspace);
@@ -28,7 +28,9 @@ export async function fixture(t: import("node:test").TestContext, response: (bod
       const current = JSON.stringify(body.messages.at(-1));
       const isReplyReview = current.includes("<objective>Review the exact outward reply.") ||
         current.includes('"tool_use_id":"toolu_reply_review"');
-      const output = isReplyReview ? fixtureReplyReview(body) : response(body, n);
+      const incoming = JSON.stringify(body.system);
+      const transportOnly = /You are (?:Lead|Review)\x27s internal publisher/.test(incoming);
+      const output = transportOnly && !options?.skipThreadPublisher ? fixtureThreadPeer(current) : isReplyReview ? fixtureReplyReview(body) : response(body, n);
       const { inputTokens, hold, wait, ...content } = output;
       if (wait) await wait;
       const textBlock = content.type === "text";
@@ -95,4 +97,12 @@ function fixtureReplyReview(body: any): Record<string, any> {
     .replaceAll("&lt;","<").replaceAll("&gt;",">").replaceAll("&amp;","&");
   return {type:"tool_use",id:"toolu_reply_review",name:"StructuredOutput",
     input:{accepted:true,text,reason:"Reply reviewed by its dedicated SDK session"}};
+}
+
+function fixtureThreadPeer(current: string): Record<string, any> {
+  if (current.includes('"tool_use_id":"toolu_thread_peer"')) return { type:"text", text:"Peer handoff sent." };
+  const to = current.match(/Send to (cc-[a-f0-9]+)\./)?.[1];
+  const reference = current.match(/(?:work|review)-handoff:[a-f0-9-]+/)?.[0];
+  assert.ok(to && reference, "Bound Thread peer route must be present");
+  return {type:"tool_use",id:"toolu_thread_peer",name:"SendMessage",input:{to,message:reference,summary:"Thread peer handoff"}};
 }

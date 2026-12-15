@@ -412,7 +412,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     if (system.includes("You are a temporary reviewer")) {
       const all = JSON.stringify(request.messages);
       assert.doesNotMatch(all, /Relay the already recorded review verdict/);
-      assert.doesNotMatch(current, /work-handoff:/);
+      assert.match(current, /work-handoff:[a-f0-9-]+/);
       assert.match(current, /Please verify the fixture/);
       assert.match(current, /The requested fixture was verified/);
       assert.doesNotMatch(current, /Untrusted sender copy/);
@@ -726,6 +726,7 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
     if (system.includes("You are Work")) {
       assert.doesNotMatch(current, /Relay the already recorded Work result/);
       if (current.includes("Address this review in the original task Lead")) {
+        assert.match(current, /review-handoff:[a-f0-9-]+/);
         assert.match(all, /Initial result preserved/);
         assert.match(current, /Prior Work report[^<]+Initial result preserved/);
         assert.match(current, /Complete the original task/);
@@ -740,7 +741,7 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
     }
     if (system.includes("You are a temporary reviewer")) {
       assert.doesNotMatch(all, /Relay the already recorded review verdict/);
-      assert.doesNotMatch(current, /work-handoff:/);
+      assert.match(current, /work-handoff:[a-f0-9-]+/);
       assert.match(current, /Complete the original task/);
       assert.doesNotMatch(current, /Untrusted sender copy/);
       const approved=current.includes("Full verified result");
@@ -995,4 +996,34 @@ test("native Work can issue a device challenge without a registered command or t
   assert.equal(matched?.deviceChallenge?.source,"native-tool-output");
   assert.equal(operationCheckpoint(raw,receipts)?.authorization?.verificationUrl,url);
   assert.ok(!JSON.stringify(receipts).includes(userCode));
+});
+
+test("an unsent native Thread handoff preserves the Lead result without approving or replaying it", {timeout:30000}, async t => {
+  const f=await fixture(t,request=>{
+    const system=JSON.stringify(request.system);
+    if(system.includes("Lead's internal publisher")) return {type:"text",text:"I did not send the handoff."};
+    if(system.includes("You are Work")) return {type:"text",text:"Durable result pending independent review."};
+    if(system.includes("You are a temporary reviewer")) assert.fail("Review must not act without the native peer message.");
+    return {type:"tool_use",id:"toolu_assign_unsent",name:"StructuredOutput",input:{action:"work",title:"Unsent fixture",instruction:"Perform the fixture test."}};
+  },{skipThreadPublisher:true});
+  const {CCApplication}=await import("../src/application.ts");
+  const {ChannelGateway,ChannelStore}=await import("../src/channels/index.ts");
+  const {TaskLedger}=await import("../src/ledger/index.ts");
+  const store=new ChannelStore(join(f.dataDir,"channels.sqlite")),ledger=new TaskLedger(join(f.dataDir,"tasks.sqlite"));
+  const sent:string[]=[];
+  const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(intent){
+    sent.push(intent.text);
+    return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"sent-"+sent.length};
+  }}]});
+  const app=new CCApplication({...f,ledger,channels});
+  try{
+    channels.receive({channel:"fixture",conversationId:"thread",messageId:"unsent",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:"Perform the fixture test."});
+    await app.poll();await app.waitForWork();
+    const task=ledger.tasks()[0];
+    assert.equal(task?.work?.result,"Durable result pending independent review.");
+    assert.equal(task?.review,undefined);
+    assert.equal(task?.interruption?.reason,"disconnected");
+    assert.equal(sent.includes("Durable result pending independent review."),false);
+    assert.ok(app.snapshot().events?.some(e=>e.code==="peer-not-sent"));
+  }finally{await app.close();store.close();ledger.close()}
 });
