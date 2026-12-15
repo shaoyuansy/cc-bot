@@ -903,7 +903,7 @@ test("Lead uses linked request history to report the concrete blocker once via t
   assert.equal(f.ledger.task(taskId)?.delivery,undefined);
 });
 
-test("a completed independent review saves one reusable lesson for a later task, without a learning turn", async t => {
+for(const finalApproved of [true,false]) test("an accepted independent finding saves one reusable lesson even before task completion: "+finalApproved, async t => {
   const first="Verify the source comparison", second="Check another source comparison";
   const lesson={entry:"comparison-source-key.md",text:"> Match both records by a stable ID before comparing fields.\n\nSummary: Match immutable IDs.\n\n**Why:** Names can repeat.\n\n**How to apply:** Join by stable ID."};
   const staged:unknown[]=[];
@@ -915,9 +915,10 @@ test("a completed independent review saves one reusable lesson for a later task,
     if(options.role==="router")return result("router","",{action:"work",title:turn.message,instruction:turn.message});
     if(options.role==="review"){
       reviews++;
-      assert.match(options.guidance??"",/one optional reusable lesson/);
-      return result("review","",{accepted:true,finalApproved:true,reason:"Confirmed comparison",...(reviews===1&&{memoryChanges:[lesson]})});
+      assert.match(options.guidance??"",/even if the task is still open/);
+      return result("review","",{accepted:true,finalApproved:reviews===1?finalApproved:true,reason:"Confirmed the comparison method",...(reviews===1&&{memoryChanges:[lesson]})});
     }
+    if(options.readOnlyProgress) return result("lead-follow-up","",{action:"follow_up",followUp:{kind:"time",nextStep:"Check the planned export",assignee:"lead",checkAt:"2090-01-01T00:00:00Z"}});
     if(turn.message===second){
       assert.deepEqual(staged,[lesson]);
       const index=await readFile(knowledge.memoryIndexPath,"utf8");
@@ -934,6 +935,7 @@ test("a completed independent review saves one reusable lesson for a later task,
   f.channels.receive(message("learn-original",first));
   await f.app.poll();await f.app.waitForWork();
   assert.deepEqual(staged,[lesson]);
+  if(!finalApproved) assert.equal(f.ledger.tasks()[0]?.followUp?.plan.kind,"time");
   f.channels.receive(message("learn-following",second));
   await f.app.poll();await f.app.waitForWork();
   assert.equal(used,true);
