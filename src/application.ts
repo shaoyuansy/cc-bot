@@ -1085,7 +1085,9 @@ export class CCApplication {
     else if (task?.source && decision.action === "assist" && decision.assistance) {
       await this.#assist(task, task.source, decision.assistance, notice.id + ":assistance", undefined, undefined, undefined, !!owner);
     }
-    else if (task?.source && decision.action === "reply" && decision.text) await this.#reply(task.source, decision.text, notice.id, task);
+    else if (task?.source && decision.action === "reply" && decision.text)
+      await this.#reply(task.source, decision.text, notice.id, task, false, undefined, notice.id,
+        undefined, undefined, false, false, undefined, false, owner ? task : undefined);
     if (notice.kind === "schedule") this.ledger.acknowledgeDue(notice);
     return notice;
   }
@@ -2179,8 +2181,9 @@ export class CCApplication {
         ? "我还没确认怎么联系这位负责人。麻烦引用一条对方在相关会话里发过的消息，我核对后就能继续跟进。"
         : "我还没确认该找谁处理这件事。麻烦告诉我负责人是谁，或引用一条对方在相关会话里发过的消息，我核对后就能继续跟进。";
       if (renewedFrom && (task.phase === "closed" || task.phase === "delivered"))
-        await this.#reply(renewedFrom, blocker, operation.replace(/:assistance$/, ":reply"), task, false, undefined, traceId);
-      else await this.#reportAssistanceBlocker(task, blocker, operation, traceId);
+        await this.#reply(renewedFrom, blocker, operation.replace(/:assistance$/, ":reply"), task, false, undefined, traceId,
+          undefined, undefined, false, false, undefined, false, fromLead ? task : undefined);
+      else await this.#reportAssistanceBlocker(task, blocker, operation, traceId, undefined, undefined, undefined, undefined, fromLead);
       return;
     }
     const existing = this.ledger.receipt(operation);
@@ -2217,9 +2220,14 @@ export class CCApplication {
         return;
       }
     }
-    if (!existing && fromLead) {
-      await this.#handoffLeadDelivery(task, operation, traceId);
-      if (request.accountHolderAuthorization && !(Date.parse(deadline) > Date.now())) return;
+    if (!existing && fromLead) await this.#handoffLeadDelivery(task, operation, traceId);
+    if (request.accountHolderAuthorization && !priorSend) {
+      // A withdrawal or replacement can arrive during either awaited handoff.
+      const latest = this.ledger.task(task.id);
+      const bound = task.work?.responseRequest;
+      const active = bound && this.channels.store.message(bound.source.channel, bound.source.conversationId, bound.source.messageId, true);
+      if (!(Date.parse(deadline) > Date.now()) || latest?.candidateEventId !== task.candidateEventId ||
+          latest?.requirementEventId !== task.requirementEventId || (bound && (active?.sequence !== bound.sequence || active.disposition))) return;
     }
     if (renewedFrom && !existing && deadline && (task.phase === "closed" || task.phase === "delivered")) {
       this.ledger.record(task.id, { id: operation + ":resume", kind: "resume" });
