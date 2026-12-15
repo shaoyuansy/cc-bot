@@ -379,7 +379,7 @@ const batchObjective =
 
 type WorkObservation = { sessionId: string; observedAt: string; excerpt: string };
 type PeerHandoff = { taskId?: string; sessionId: string; from?: "control" | "work" | "review" };
-type NativeThreadSend = { to: string; reference: string; sessionId: string };
+type NativeThreadSend = { to: string; reference: string; sessionId: string; beginSend?: () => boolean };
 type PeerRelay = { to: string; message: string; summary: string };
 type LeadDispatchIntent = {
   reference: string; receiver: string; workEventId: string; taskId: string;
@@ -2312,7 +2312,7 @@ export class CCApplication {
     const reviewedAuthorization = !!handoff && request.accountHolderAuthorization && task.review?.authorizationHandoffApproved === true;
     const outgoing = deadline && !priorSend && !reviewedAuthorization && (!existing || existing.outcome === "unknown")
       ? await this.#reviewOutgoing(task, reviewSource, draft, "assistance", traceId, deadline,
-        request.accountHolderAuthorization ? handoff?.presentation ?? "private-message" : undefined)
+        request.accountHolderAuthorization ? handoff?.presentation ?? "private-message" : undefined, false, [], fromLead)
       : priorSend?.sentText ?? draft;
     if (handoff && (!outgoing.includes(handoff.verificationUrl) || !outgoing.includes(handoff.userCode))) {
       this.ledger.record(task.id, { kind:"interrupted", reason:"reply-review-rejected",
@@ -2498,8 +2498,36 @@ export class CCApplication {
       if (images.length) turn = { ...turn, attachments: [...new Set([...turn.attachments ?? [], ...images])] };
     }
     const reference = "work-supplement:" + randomUUID();
-    const reservation = work.runner.reserveSupplement(reference, request && (() => work.onSupplement?.(request)));
+    let received = false;
+    const reservation = work.runner.reserveSupplement(reference, () => {
+      received = true;
+      if (request) work.onSupplement?.(request);
+    });
     if (!reservation) return false;
+    if (sender?.from === "control" && sender.taskId === taskId && !this.#options.run) {
+      let attempted = false;
+      try {
+        await this.#role("control", {
+          objective: "Send the new task supplement from this original Control session to the active Lead. Do not run the task again.",
+          message: "Native Thread handoff to " + work.name + " with reference " + reference +
+            ". Use SendMessage with the reference followed by your own specific follow-up instruction from this conversation. Include the original requester update as a quote when relevant. Send once, then stop.",
+          history: request ? ["Recorded requirement update: " + request.message.text] : [],
+          citations: turn.citations, attachments: turn.attachments
+        }, { taskId, traceId, resume:sender.sessionId, threadSend:{to:work.name,reference,sessionId:sender.sessionId,
+          beginSend:()=>attempted = reservation.beginSend()} });
+        return true;
+      } catch (error) {
+        if (received) return true;
+        if (error instanceof RoleRunError && error.code === "refusal") {
+          reservation.preserveAfterRefusal();
+          return true;
+        }
+        if (attempted && error instanceof RoleRunError && !["peer-send-failed","peer-not-sent"].includes(error.code)) return true;
+        reservation.releaseUnsent();
+        if (error instanceof RoleRunError && (error.availability || requestRejected(error))) throw error;
+        return false;
+      }
+    }
     const relay: ResidentRelay = { beginSend: reservation.beginSend, payload: {
       to: work.name, summary: "Original Work supplement", message: formatTurn({ ...turn, role: "work" }) + "\n" + reference
     } };
@@ -3249,7 +3277,7 @@ export class CCApplication {
   }
 
   async #reviewOutgoing(task: Task | undefined, source: SourceRef, draft: string,
-    purpose: "reply" | "delivery" | "assistance" | "acceptance" | "round-status", traceId?: string, deadline?: string, accountHolderAuthorization?: AuthorizationHandoff["presentation"], maySkip = false, statusEvidence: readonly string[] = []) {
+    purpose: "reply" | "delivery" | "assistance" | "acceptance" | "round-status", traceId?: string, deadline?: string, accountHolderAuthorization?: AuthorizationHandoff["presentation"], maySkip = false, statusEvidence: readonly string[] = [], leadAuthored = false) {
     const readSource = () => this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
     const basis = () => {
       const current = task && this.ledger.task(task.id);
@@ -3265,6 +3293,7 @@ export class CCApplication {
     };
     const snapshot = basis();
     const request = readSource();
+    const leadSession = leadAuthored ? task?.sessions.work ?? task?.work?.sessionId : undefined;
     const result = await this.#role("review", {
       objective: "Review the exact outward reply. This is reply review only, not execution or result verification." +
         (purpose === "round-status" ? " The draft reports what happened in an ended round or expired wait, not that the requested operation succeeded or that the whole task was delivered." : ""),
@@ -3288,13 +3317,17 @@ export class CCApplication {
         ...(task?.work?.permissionDenials?.length ? ["SDK-observed permission denials for that result (tool names only): " + JSON.stringify(task.work.permissionDenials.map(item => item.tool))] : [])
       ]
     }, {taskId:task?.id, traceId, sessionName:task ? undefined : "Reply review", replyReview:true,
-      ...(task?.work && {
-        handoff: { taskId: task.id, sessionId: task.work.sessionId, from: "work" as const }
+      ...(leadSession && task && {
+        exactReplyDraft:draft.trim(), handoff: { taskId: task.id, sessionId: leadSession, from: "work" as const }
       }),
       schema:{type:"object",properties:{accepted:{type:"boolean"},text:{type:"string"},reason:{type:"string"},
         ...(maySkip && { noReplyNeeded:{type:"boolean"} })},
         required:["accepted","text","reason"],additionalProperties:false},
-      guidance: requesterReplyGuide + (maySkip ? " " + replyJudgment + " Set noReplyNeeded true with accepted false and empty text only when the supplied facts and conversation show this is an unnecessary conversational reply. Missing context is not evidence that the reply is redundant. Never use it to skip a direct request, a distinct question, a change that needs confirmation or a task result." : "") + " Independently check facts, audience, timing and next step. Fix wording directly. Turn a real missing fact into a focused question if the recipient can answer it; otherwise reject with the specific gap. Return the approved text or rejection; Router sends it." });
+      guidance: requesterReplyGuide + (maySkip ? " " + replyJudgment + " Set noReplyNeeded true with accepted false and empty text only when the supplied facts and conversation show this is an unnecessary conversational reply. Missing context is not evidence that the reply is redundant. Never use it to skip a direct request, a distinct question, a change that needs confirmation or a task result." : "") + " Independently check facts, audience, timing and next step. Fix wording directly. Turn a real missing fact into a focused question if the recipient can answer it; otherwise reject with the specific gap. Return the approved text or rejection; Router sends it." }).catch((error: unknown) => {
+      if (replyReviewRejected(error) && task && purpose === "delivery" && snapshot === basis() && this.ledger.task(task.id)?.candidateEventId)
+        this.ledger.record(task.id,{kind:"interrupted",reason:"reply-review-rejected",detail:"The review received a different draft than the original Lead selected. No message was sent."});
+      throw error;
+    });
     const verdict = result.output as { accepted?: boolean; text?: string; reason?: string; noReplyNeeded?: boolean } | undefined;
     const approved = verdict?.accepted === true && typeof verdict.text === "string" ? verdict.text.trim() : "";
     if (snapshot !== basis() || !this.#available()) throw new RoleRunError("stale-reply-review");
@@ -3317,7 +3350,7 @@ export class CCApplication {
     file?: {path:string;kind:"image"|"file"}, traceId?: string, mentions?: string[], promisedAt?: string, acceptance = false, alreadyReviewed = false, statusEvidence?: readonly string[], omitQuote = false, leadAuthor?: Task, roundStatus = false) {
     const existing = this.channels.store.receipt(operation);
     if (text.trim() && !existing && !alreadyReviewed)
-      text = await this.#reviewOutgoing(task, source, text, roundStatus ? "round-status" : delivery ? "delivery" : acceptance ? "acceptance" : "reply", traceId, promisedAt, undefined, false, statusEvidence);
+      text = await this.#reviewOutgoing(task, source, text, roundStatus ? "round-status" : delivery ? "delivery" : acceptance ? "acceptance" : "reply", traceId, promisedAt, undefined, false, statusEvidence, !!leadAuthor || delivery);
     if (leadAuthor) await this.#handoffLeadDelivery(leadAuthor, operation,
       {text,channel:source.channel,conversationId:source.conversationId,kind:delivery ? "result" : "reply",...(file && {attachment:file.kind})}, traceId);
     if (delivery && task && !existing) {
@@ -3433,7 +3466,7 @@ export class CCApplication {
 
   #failureDiagnostics = new Map<Role, ReturnType<typeof createSdkFailureDiagnostics>>();
 
-  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; replyReview?: boolean; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam; threadSend?: NativeThreadSend } = {}): Promise<RoleResult> {
+  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; replyReview?: boolean; exactReplyDraft?: string; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam; threadSend?: NativeThreadSend } = {}): Promise<RoleResult> {
     const preparingAt = role === "router" && input.traceId && this.#options.resources ? performance.now() : undefined;
     const resources = await this.#options.resources?.(role);
     if (role === "router" && !input.relay && resources?.operatorPrinciples !== undefined)
@@ -3479,16 +3512,21 @@ export class CCApplication {
       // same logical role (for example an outgoing-text reviewer closing down).
       const sessionName = input.handoff && role !== "router" && !this.#options.run
         ? stableName + randomUUID().slice(0, 8) : stableName;
-      const directThreadPeer = !this.#options.run && !input.replyReview && !!input.taskId && input.handoff?.taskId === input.taskId && role !== "router";
+      const directThreadPeer = !this.#options.run && !!input.taskId && input.handoff?.taskId === input.taskId && role !== "router";
       let relayToolUseId: string | undefined;
       let nativeThreadToolUseId: string | undefined;
       let nativeThreadSent = false;
       let relayRejected = false, nativeRelayAccepted = false;
       let dispatchToolUseId: string | undefined, dispatchIntentSubmitted = false;
-      const relayHooks: RoleRunOptions["hooks"] = input.relay || input.supplementRelay || input.controlPeer || input.dispatchIntent || role === "router" ? { ...resources?.hooks, PreToolUse: [...(resources?.hooks?.PreToolUse ?? []), { matcher: "^SendMessage$", hooks: [async event => {
+      const relayHooks: RoleRunOptions["hooks"] = input.threadSend?.beginSend || input.relay || input.supplementRelay || input.controlPeer || input.dispatchIntent || role === "router" ? { ...resources?.hooks, PreToolUse: [...(resources?.hooks?.PreToolUse ?? []), { matcher: "^SendMessage$", hooks: [async event => {
           if (event.hook_event_name !== "PreToolUse") return {};
           const nativeIntent = input.dispatchIntent;
           const requested = event.tool_input as {to?: string; message?: string} | null;
+          const direct = input.threadSend;
+          if (direct?.beginSend && requested?.to === direct.to && requested.message?.includes(direct.reference)) {
+            if (!direct.beginSend()) return {decision:"block", reason:"The receiving turn already ended."};
+            return {};
+          }
           if (nativeIntent && requested?.to === nativeIntent.receiver) {
             if (requested.message !== nativeIntent.reference || dispatchToolUseId)
               return { decision:"block",reason:"The Router intent accepts only its one opaque reference." };
@@ -3523,6 +3561,7 @@ export class CCApplication {
       const nativeRoleContext = directThreadPeer ? formatTurn({ ...turn,
         objective: turn.objective.split(" Review finding: ")[0]!,
         ...(role === "control" && input.handoff?.from === "work" && {message:"Use the native Lead message for the specific question."}),
+        ...(input.exactReplyDraft !== undefined && {message:"Review only the exact outward draft after the reference on the first line of the Lead’s native message."}),
         evidence: turn.evidence?.filter(fact => !/^(Work result to verify:|Internal Lead readback\/evidence:|Control lookup:|Control findings:|Prior Work result:)/.test(fact)),
         currentFacts: turn.currentFacts?.filter(fact => !/^(Latest Work report:|Review conclusion:|Control findings:)/.test(fact))
       }) : undefined;
@@ -3646,7 +3685,8 @@ export class CCApplication {
           this.ledger.record(input.taskId, { kind: "link-session", role, sessionId: event.session_id });
         }
         if (handoffReference && !handoffReceived && event.type === "user" && event.origin?.kind === "peer" &&
-            event.origin.body?.includes(handoffReference)) {
+            event.origin.body?.includes(handoffReference) && (input.exactReplyDraft === undefined ||
+              event.origin.body.replace(/\r\n/g,"\n").trim() === (handoffReference+"\n"+input.exactReplyDraft).replace(/\r\n/g,"\n").trim())) {
           handoffReceived = true;
           if (from !== "control") this.#event(role === "review" ? "review.input.received" : role === "work" ? "review.rework.received" : "review.return.received",
             "Native peer received the review handoff", role, input.handoff?.taskId, undefined,
@@ -3697,8 +3737,10 @@ export class CCApplication {
               objective: "Speak directly to your teammate from this original session. Do not execute the task again.",
               message: "Native Thread handoff to " + sessionName + " with reference " + handoffReference +
                 ". Use SendMessage to that teammate, include the reference and the actual " + summary.toLowerCase() +
-                " from this conversation in the message. Include the concrete request, findings, evidence pointer or verdict that applies, without credentials, short codes or raw private output. If requester updates are supplied, carry the relevant ones as requester quotes without changing them. Send once, then stop.",
-              history: scopeUpdates
+                (input.exactReplyDraft !== undefined
+                  ? ". Put only the reference, then a newline, then the exact outward draft in the supplied draft record. Do not rewrite, summarize or add formatting. Send once, then stop."
+                  : " from this conversation in the message. Include the concrete request, findings, evidence pointer or verdict that applies, without credentials, short codes or raw private output. If requester updates are supplied, carry the relevant ones as requester quotes without changing them. Send once, then stop."),
+              history: input.exactReplyDraft === undefined ? scopeUpdates : ["Exact draft record: " + JSON.stringify(input.exactReplyDraft)]
             }, { taskId: handoff.taskId, resume: handoff.sessionId, threadSend: {to:sessionName, reference:handoffReference, sessionId:handoff.sessionId}, publisher, publisherProgress, ...scope });
             return;
           }
@@ -3717,6 +3759,7 @@ export class CCApplication {
         output = resident ? await resident.run(turn, observe) : await run(options, turn, observe, input.publisherProgress, onResult);
       }
       if (liveWork) input.onStandalone?.(liveWork.finishStandaloneBy);
+      if (directThreadPeer && input.exactReplyDraft !== undefined && !handoffReceived) throw new RoleRunError("reply-review-rejected");
       if (input.threadSend && (!nativeThreadSent || output.sessionId !== input.threadSend.sessionId))
         throw new RoleRunError(nativeThreadToolUseId ? "peer-send-failed" : "peer-not-sent");
       if ((input.relay || input.controlPeer) && (!relayToolUseId || relayRejected)) {

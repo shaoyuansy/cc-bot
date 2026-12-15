@@ -1268,3 +1268,92 @@ test("the original Lead and Control exchange a scoped question and answer direct
     assert.ok(app.snapshot().events?.some(e=>e.kind==="peer.sender.sent" && e.role==="control"));
   } finally { await app.close();store.close();ledger.close(); }
 });
+
+test("running Lead receives Control's supplement from the original SDK session", {timeout:45000}, async t => {
+  const waiting=Promise.withResolvers<void>(), release=Promise.withResolvers<void>();
+  const extra="Please add the signed receipt to this same task.";
+  const instruction="Use the signed fixture receipt to complete the report.";
+  let taskId="",executions=0,received=false;
+  const f=await fixture(t,request=>{
+    const system=JSON.stringify(request.system), all=JSON.stringify(request.messages), last=JSON.stringify(request.messages.at(-1));
+    if (system.includes("You are Router") && last.includes("<objective>Understand and process this channel message.") && last.includes(extra))
+      return {type:"tool_use",id:"toolu_supplement_lookup",name:"StructuredOutput",input:{action:"control",taskId,controlAction:"work",instruction}};
+    if (last.includes("Structured output provided successfully"))return {type:"text",text:"Recorded."};
+    if (last.includes("toolu_supplement_external_relay"))return {type:"text",text:"Router informed."};
+    if (last.includes("Relay the already recorded Control lookup result")) {
+      const to=last.match(/Send to (cc-[a-f0-9]+)\./)?.[1], reference=last.match(/control-handoff:[a-f0-9-]+/)?.[0];
+      assert.ok(to && reference);
+      return {type:"tool_use",id:"toolu_supplement_external_relay",name:"SendMessage",input:{to,message:reference,summary:"Control operation status to Router"}};
+    }
+    if(system.includes("You are Control"))return {type:"tool_use",id:"toolu_supplement_match",name:"StructuredOutput",input:{taskId,evidence:instruction}};
+    if(system.includes("You are Work")) {
+      if(last.includes("work-supplement:") && last.includes(instruction)) {
+        received=true;
+        return {type:"text",text:"Verified using the signed receipt.\n<lead-verified>Confirmed the reported fixture state.</lead-verified>"};
+      }
+      executions++;
+      waiting.resolve();
+      return {type:"text",text:"Initial work result.",wait:release.promise};
+    }
+    if(system.includes("You are a temporary reviewer"))return {type:"tool_use",id:"toolu_supplement_review",name:"StructuredOutput",input:{accepted:true,finalApproved:true,reason:"Verified."}};
+    if(last.includes("Communicate the recorded Control operation result"))return {type:"tool_use",id:"toolu_supplement_ignore",name:"StructuredOutput",input:{action:"ignore"}};
+
+    return {type:"tool_use",id:"toolu_supplement_assign",name:"StructuredOutput",input:{action:"work",title:"Check fixture receipt",instruction:"Check the fixture status."}};
+  });
+  const {CCApplication}=await import("../src/application.ts");
+  const {ChannelGateway,ChannelStore}=await import("../src/channels/index.ts");
+  const {TaskLedger}=await import("../src/ledger/index.ts");
+  const store=new ChannelStore(join(f.dataDir,"channels.sqlite")),ledger=new TaskLedger(join(f.dataDir,"tasks.sqlite"));
+  const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(i){
+    return {id:i.id,state:"sent",channel:i.channel,conversationId:i.conversationId,messageId:"sent-"+i.id};
+  }}]});
+  const app=new CCApplication({...f,ledger,channels});
+  const receive=(id:string,text:string,replyTo?:string)=>channels.receive({channel:"fixture",conversationId:"thread",messageId:id,senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text,replyTo});
+  try {
+    receive("original","Check the fixture status.");
+    await app.poll(); await waiting.promise;
+    taskId=ledger.tasks()[0]!.id;
+    receive("supplement",extra,"original");
+    await app.poll();
+    await app.waitForControl();
+    release.resolve();
+    await app.waitForWork();
+    assert.ok(received,"the active Lead got the real Control peer message");
+    assert.equal(executions,1);
+    assert.ok(f.requests.some(r => {
+      const last=JSON.stringify(r.messages.at(-1));
+      return last.includes("<role>control</role>") && last.includes("Native Thread handoff to") && last.includes("work-supplement:")
+        && !last.includes(instruction) && JSON.stringify(r.messages.slice(0,-1)).includes(instruction);
+    }),"the active supplement came from Control's own recorded decision");
+  } finally { release.resolve(); await app.close();store.close();ledger.close(); }
+});
+
+
+test("native outward review cannot approve a different draft than Lead selected", {timeout:35000}, async t => {
+  const final="The intended exact result.";
+  const f=await fixture(t,request=>{
+    const system=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1));
+    if(last.includes("Structured output provided successfully"))return {type:"text",text:"Recorded."};
+    if(system.includes("You are Work"))return {type:"text",text:final+"\n<lead-verified>Checked the fixture record.</lead-verified>"};
+    if(last.includes("lead-dispatch:"))return {type:"tool_use",id:"toolu_exact_review_nomsg",name:"StructuredOutput",input:{action:"ignore"}};
+    return {type:"tool_use",id:"toolu_exact_review_assign",name:"StructuredOutput",input:{action:"work",title:"Verify fixture",instruction:"Check the fixture record."}};
+  },{alterThreadDraft:true});
+  const {CCApplication}=await import("../src/application.ts");
+  const {ChannelGateway,ChannelStore}=await import("../src/channels/index.ts");
+  const {TaskLedger}=await import("../src/ledger/index.ts");
+  const store=new ChannelStore(join(f.dataDir,"channels.sqlite")),ledger=new TaskLedger(join(f.dataDir,"tasks.sqlite"));
+  const sent:string[]=[];
+  const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(i){
+    sent.push(i.text);
+    return {id:i.id,state:"sent",channel:i.channel,conversationId:i.conversationId,messageId:"sent-"+i.id};
+  }}]});
+  const app=new CCApplication({...f,ledger,channels});
+  try {
+    channels.receive({channel:"fixture",conversationId:"room",messageId:"exact",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:"Verify the fixture."});
+    await app.poll();await app.waitForWork();
+    assert.ok(f.requests.some(r=>JSON.stringify(r.messages.at(-1)).includes("Wrong draft delivered to the reviewer.")));
+    assert.equal(ledger.tasks()[0]?.work?.result,final);
+    assert.equal(ledger.tasks()[0]?.phase,"running");
+    assert.ok(!sent.includes(final) && !sent.includes("Wrong draft delivered to the reviewer."));
+  } finally {await app.close();store.close();ledger.close();}
+});
