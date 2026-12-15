@@ -1464,3 +1464,32 @@ test("a quoted answer from an assistance recipient continues the original Lead, 
   assert.deepEqual(f.sent.map(x=>x.text),["Confirmed from the supplied record."]);
   assert.equal(f.ledger.receipt(f.sent[0]!.id)?.source.messageId,source.messageId);
 });
+
+test("Thread Review uses the result ownership specialist and can repair wording without rerunning Work", async t => {
+  let executions=0, reviews=0;
+  const f=await fixture(t,async (options,turn)=>{
+    if(options.role==="router"){
+      assert.equal(options.agents?.["result-ownership-reviewer"],undefined);
+      return result("router","",{action:"work",title:"Report verified fixture outcome",instruction:"Read back the fixture"});
+    }
+    if(options.role==="work"){
+      assert.equal(options.agents?.["result-ownership-reviewer"],undefined);
+      executions++;
+      return result("lead","原因无法确定。\n<review-evidence>Two fixture records match; the publish validation rejected the same missing field.</review-evidence>");
+    }
+    assert.equal(options.role,"review");
+    reviews++;
+    assert.deepEqual(options.agents?.["result-ownership-reviewer"]?.tools,["Read","Glob","Grep"]);
+    assert.match(options.guidance ?? "",/invoke the native result-ownership-reviewer/);
+    assert.match(options.guidance ?? "",/fix requesterReply for delivery rather than reopening Work/);
+    assert.ok(turn.evidence?.some(x=>x.includes("Two fixture records match")));
+    return result("review","",{accepted:true,finalApproved:true,reason:"Recorded evidence supports a concrete reply.",requesterReply:"Two publish attempts failed validation because the same required field was missing."});
+  });
+  f.channels.receive(message("ownership-source","Check the synthetic publish validation"));
+  await f.app.poll();await f.app.waitForWork();
+  assert.equal(executions,1);
+  assert.equal(reviews,1);
+  assert.equal(f.ledger.tasks()[0]?.phase,"delivered");
+  assert.deepEqual(f.sent.map(x=>x.text).filter(x=>x.startsWith("Two publish")),["Two publish attempts failed validation because the same required field was missing."]);
+  assert.ok(f.sent.every(x=>!x.text.includes("原因无法确定")&&!x.text.includes("Two fixture records match")));
+});
