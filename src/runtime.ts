@@ -67,6 +67,7 @@ export const workPermissionEvidence =
 
 export interface SessionOptions {
   readOnlyProgress?: boolean;
+  nativeReplyPeer?: boolean;
   replyReview?: boolean;
   reviewScope?: "outward";
   role: Role;
@@ -91,7 +92,7 @@ export interface SessionOptions {
 }
 
 export function buildSessionOptions({
-  role, workspace, dataDir, model, effort, resume, forkSession, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, threadSend, readOnlyProgress, replyReview, reviewScope, resources, hooks, agents, guidance
+  role, workspace, dataDir, model, effort, resume, forkSession, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, threadSend, readOnlyProgress, nativeReplyPeer, replyReview, reviewScope, resources, hooks, agents, guidance
 }: Omit<SessionOptions, "input">): Options {
   if (!isAbsolute(workspace) || !isAbsolute(dataDir)) {
     throw new TypeError("workspace and dataDir must be absolute paths");
@@ -121,8 +122,8 @@ export function buildSessionOptions({
     ] } },
     ...(!outwardOnly && resources && { additionalDirectories: resources.additionalDirectories, plugins: resources.plugins, skills: resources.skills }),
     systemPrompt: { type: "preset", preset: "claude_code", append: instructions },
-    tools: outwardOnly ? ["StructuredOutput"] : relayOnly ? ["SendMessage"] : readOnlyProgress ? ["Agent"] : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
-    allowedTools: outwardOnly ? [] : relayOnly ? ["SendMessage"] : readOnlyProgress ? ["Agent"] : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel),
+    tools: outwardOnly ? (nativeReplyPeer ? ["SendMessage", "StructuredOutput"] : ["StructuredOutput"]) : relayOnly ? ["SendMessage"] : readOnlyProgress ? (nativeReplyPeer ? ["Agent", "SendMessage"] : ["Agent"]) : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
+    allowedTools: outwardOnly ? (nativeReplyPeer ? ["SendMessage"] : []) : relayOnly ? ["SendMessage"] : readOnlyProgress ? (nativeReplyPeer ? ["Agent", "SendMessage"] : ["Agent"]) : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel),
       ...(githubCredential ? githubReadTools.map(tool => `mcp__${githubReadServer}__${tool}`) : [])],
     ...(githubCredential && {
       mcpServersDelivery: "initialize", // Keep HTTP credentials out of argv and the subprocess environment.

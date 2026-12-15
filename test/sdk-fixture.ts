@@ -32,7 +32,7 @@ export async function fixture(t: import("node:test").TestContext, response: (bod
       const incoming = JSON.stringify(body.system);
       const transportOnly = /You are (?:Lead|Review)\x27s internal publisher/.test(incoming);
       const directThread = current.includes("Native Thread handoff to ") || current.includes('toolu_direct_thread');
-      const output = directThread && !options?.skipThreadPublisher ? fixtureDirectThread(body, options?.alterThreadDraft) : transportOnly && !options?.skipThreadPublisher ? fixtureThreadPeer(current) : isReplyReview ? fixtureReplyReview(body) : response(body, n);
+      const output = directThread && !options?.skipThreadPublisher ? fixtureDirectThread(body, options?.alterThreadDraft) : transportOnly && !options?.skipThreadPublisher ? fixtureThreadPeer(current) : isReplyReview && !incoming.includes('reply-verdict:') ? fixtureReplyReview(body) : response(body, n);
       const { inputTokens, hold, wait, ...content } = output;
       if (wait) await wait;
       const textBlock = content.type === "text";
