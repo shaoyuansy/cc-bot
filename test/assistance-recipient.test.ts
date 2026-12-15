@@ -132,3 +132,28 @@ test("DingTalk exact contact discovery cannot acquire a new outbound private rou
   assert.equal(await channel.resolveDirectAssistanceRecipient("Named Contact"),undefined);
   assert.ok(calls.every(args=>args[1]==="+search-user"||args[1]==="+conversation-info"));
 });
+
+test("Lead asks the named person for specific missing evidence, not a general investigation method", async t=>{
+  const ask = "The build log confirms the calculated total is missing. For the same record, please check the calculation output and the frozen publish payload and tell me whether each contains the total. That distinguishes a missing calculation from a value lost during publishing.";
+  const f = await fixture(t,async ({role,readOnlyProgress},turn)=>{
+    if(role==="router") return result({action:"work",title:"Trace a missing value",instruction:"Find where the result went missing",estimateMinutes:3});
+    if(role==="review") return result({accepted:true,finalApproved:false,reason:"The log confirms the validation error; the upstream inputs are missing."});
+    if(!readOnlyProgress) return result(undefined,"The direct error is confirmed; the calculation output and frozen publish payload have not been compared.");
+    assert.match(turn.objective,/smallest specific record, field, value or yes\/no confirmation/);
+    assert.match(turn.objective,/what its answer will distinguish/);
+    assert.match(turn.objective,/not an ask for a general method/);
+    return result({action:"assist",assistance:{recipientName:"Data Owner",text:ask,
+      checkAt:date(60_000),nextStep:"Compare the two observed values."}});
+  },{async resolveDirectAssistanceRecipient(name){
+    assert.equal(name,"Data Owner");
+    return {channel:"fixture",conversationId:"owner-dm",recipientId:"owner"};
+  }});
+  f.channels.receive(incoming("trace-data","Trace a missing value"));
+  await f.app.poll(); await f.app.waitForWork();
+  const asks=f.sends.filter(x=>x.conversationId==="owner-dm");
+  assert.equal(asks.length,1);
+  assert.deepEqual(asks[0]?.mentions,["owner"]);
+  assert.ok(asks[0]?.text.startsWith(ask));
+  assert.ok(!asks[0]?.text.includes("Compare the two observed values"));
+  assert.equal(f.ledger.tasks()[0]?.followUp?.plan.kind,"person");
+});
