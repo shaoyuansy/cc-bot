@@ -107,7 +107,7 @@ for (const scenario of ["private", "unreachable", "expired"] as const) {
 }
 
 for (const presentation of ["private-message", "originating-client"] as const) {
-for (const onTime of [true, false]) test("official user challenge survives the Lead/Review handoff: " + presentation + ", confirmed=" + onTime, { timeout: 5000 }, async t => {
+for (const confirmationResult of ["verified", "not-verified", "no-confirmation"] as const) test("official user challenge survives the Lead/Review handoff: " + presentation + ", confirmed=" + confirmationResult, { timeout: 5000 }, async t => {
   const start = "Start and verify official login using my account.";
   const authorization = {
     verificationUrl:"https://example.test/confirm/?client=cli#approve",userCode:"FIXTURE-A9",
@@ -132,8 +132,9 @@ for (const onTime of [true, false]) test("official user challenge survives the L
     if(turn.objective.includes("interim verdict")) { dispositionTurns++; return result("wrong"); }
     if(turn.message===confirmation) {
       ++verifyCalls;
-      assert.equal(options.resume,"lead");
+      assert.equal(options.resume,undefined,"use a separate SDK verification session, not the running login owner");
       assert.match(turn.objective,/Verify the previously started operation/);
+      if(confirmationResult==="not-verified") return result("verification-lead","The provider has not produced an authenticated client session.");
       observe?.({type:"assistant",message:{content:[{type:"tool_use",id:"verified-client",name:"Bash"}]}} as SDKMessage);
       observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:"verified-client",content:"The account's authenticated read succeeded."}]}} as SDKMessage);
       return result("lead","Login verified.\n<operation-checkpoint>"+JSON.stringify({
@@ -177,7 +178,13 @@ for (const onTime of [true, false]) test("official user challenge survives the L
   await f.app.poll(); await f.app.waitForWork();
   assert.equal(f.ledger.tasks().length,1);
   assert.equal(verifyCalls,1);
-  assert.equal(f.ledger.task(task.id)?.phase,"delivered");
+  if(confirmationResult==="not-verified") {
+    assert.equal(f.ledger.task(task.id)?.followUp?.plan.kind,"person");
+    await f.app.patrol(new Date(Date.parse(authorization.expiresAt)+1_000).toISOString());
+    await f.app.waitForWork();
+    assert.equal(verifyCalls,1,"an unsuccessful explicit confirmation does not start another verification or login at expiry");
+    assert.equal(f.ledger.task(task.id)?.phase,"closed");
+  } else assert.equal(f.ledger.task(task.id)?.phase,"delivered");
   assert.equal(f.sent.filter(x=>x.text.includes(authorization.userCode)).length,1);
 });
 }

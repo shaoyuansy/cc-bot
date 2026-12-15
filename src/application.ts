@@ -1184,7 +1184,8 @@ export class CCApplication {
     const observed = [...candidates.values()]
       .sort((a,b) => Number(localReplyTo(b) === receipt?.messageId) - Number(localReplyTo(a) === receipt?.messageId) || b.occurredAt - a.occurredAt)
       .slice(0, 24);
-    const directConfirmation = !!authorizationRequester && observed.some(row => localReplyTo(row) === receipt?.messageId);
+    const alreadyChecked = !!receipt && task.work?.verificationReceiptId === receipt.id;
+    const directConfirmation = !!authorizationRequester && !alreadyChecked && observed.some(row => localReplyTo(row) === receipt?.messageId);
     if (authorizationRequester && !directConfirmation) {
       const source = request && inConversation(request, authorizationRequester) ? authorizationRequester : task.source;
       await this.#reportAssistanceBlocker(task, "这轮授权已过期，没拿到登录成功的结果。要继续的话，重新发起一次就行。",
@@ -2531,6 +2532,7 @@ export class CCApplication {
       let completed: Task | undefined;
       let operationInputSequence = current.work?.operationInputSequence;
       let executionResume = current.sessions.work;
+      let verificationReceiptId: string | undefined;
       const persistWork = (result: RoleResult, verified = true) => {
         if (completed) return;
         const active = this.ledger.task(task.id);
@@ -2540,7 +2542,7 @@ export class CCApplication {
         completed = this.ledger.record(task.id, {id:workEventId, kind:"work-complete", sessionId:result.sessionId,
           ...candidate, operation:operationCheckpoint(rawOperation,result.toolReceipts ?? []), instruction, memoryEvidence:result.memoryEvidence,
           permissionDenials:result.permissionDenials, toolReceipts:result.toolReceipts, progressRequest,
-          resultRequest: replySelection === "original" ? undefined : resultRequest, responseRequest, operationInputSequence, replySelection, transcriptEntryId:result.transcriptEntryId});
+          resultRequest: replySelection === "original" ? undefined : resultRequest, responseRequest, operationInputSequence, verificationReceiptId, replySelection, transcriptEntryId:result.transcriptEntryId});
         this.#event("work.recorded", "Work result persisted", "work", task.id, undefined, {id:"work:" + workEventId, traceId});
       };
       try {
@@ -2576,6 +2578,13 @@ export class CCApplication {
           (!!this.ledger.receipt(due.plan.receiptId)?.assistance?.authorizationRequester ||
             !!previousChallenge && historicalAttempt?.id + ":assistance" === due.plan.receiptId);
         const continuation = explicitConfirmation || issuedForInput || dueConfirmation;
+        const previousAuthorizationReceipt = historicalAttempt && this.ledger.receipt(historicalAttempt.id + ":assistance");
+        if (continuation && previousAuthorizationReceipt?.outcome === "sent") {
+          // Keep the SDK session that owns the live login subprocess intact.
+          // The same logical Lead verifies using an independent SDK session.
+          verificationReceiptId = previousAuthorizationReceipt.id;
+          executionResume = undefined;
+        }
         const requestPhase = continuation ? "confirmation" : operationInput ? "new-input" : "internal";
         const freshAfterExpiry = !!current.operationGoal && requestPhase === "new-input" && priorAttempt === "expired";
         if (freshAfterExpiry && operationInput && operationInputSequence !== operationInput.sequence) {
@@ -2728,6 +2737,21 @@ export class CCApplication {
       return row;
     };
     if (!currentResult()) return;
+    if (work.verificationReceiptId && work.operation?.stage !== "verified") {
+      const receipt = this.ledger.receipt(work.verificationReceiptId);
+      const attempt = receipt?.assistance;
+      if (receipt?.recipientId && attempt && Date.parse(attempt.checkAt) > Date.now()) {
+        this.ledger.record(task.id, {kind:"follow-up",plan:{kind:"person",receiptId:receipt.id,checkAt:attempt.checkAt,
+          assignee:receipt.recipientId,nextStep:attempt.nextStep}});
+        return;
+      }
+      if (receipt && attempt) {
+        await this.#reportAssistanceBlocker(current, "这次授权没拿到可用的登录结果，客户端仍未验证成功。要重试的话，再明确发起一次就行。",
+          work.eventId, traceId, "The issued authorization did not produce a verified client session.", undefined, undefined,
+          attempt.authorizationRequester ?? receipt.source, true);
+        return;
+      }
+    }
     let judged = current;
     if (!judged.review && work.leadVerification && !judged.operationGoal && !work.operation?.authorization) {
       const verification = { kind: "lead-verified" as const, id: work.eventId + ":lead-verified", sessionId: work.sessionId, workEventId: work.eventId, requirements };
