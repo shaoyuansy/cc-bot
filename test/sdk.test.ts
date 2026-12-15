@@ -621,10 +621,11 @@ test("Router continues an open task through native foreground compaction and ser
   const f = await fixture(t, request => {
     const input = last(request);
     if (isSummary(request)) return { type: "text", text: "<summary>" + handoff + "</summary>" };
-    if (input.includes(retired)) return compose("Old work acknowledged.", "toolu_retired");
-    if (input.includes("Record the current handoff:")) return compose("Handoff noted.", "toolu_handoff", 194000);
-    if (input.includes("Continue after restart.")) return lookup(contactFile, "toolu_latest_contact");
-    if (input.includes("What is the next action?")) return lookup(memoryIndex, "toolu_memory_index");
+    const current = /<message>(.*?)<\/message>/s.exec(input)?.[1] ?? "";
+    if (current.includes(retired)) return compose("Old work acknowledged.", "toolu_retired");
+    if (current.includes("Record the current handoff:")) return compose("Handoff noted.", "toolu_handoff", 194000);
+    if (current.includes("Continue after restart.")) return lookup(contactFile, "toolu_latest_contact");
+    if (current.includes("What is the next action?")) return lookup(memoryIndex, "toolu_memory_index");
     if (input.includes("toolu_latest_contact")) return compose(next + " using fixture-new-contact.", "toolu_restarted");
     if (input.includes("toolu_memory_index")) return compose(next + ".", "toolu_compacted");
     return compose("Unexpected fixture request.", "toolu_unexpected");

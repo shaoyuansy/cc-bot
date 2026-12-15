@@ -1921,6 +1921,41 @@ for (const draftForFollowOn of [false,true]) test("acknowledges a meaningful out
   assert.equal(f.ledger.tasks().length,0);
 });
 
+test("Router and its reply reviewer see relevant participants in the source conversation, not another room", async t => {
+  const earlier = "The release was paused pending finance approval.";
+  const decision = "Finance approved the release this morning.";
+  const note = "The checklist is in the release ticket.";
+  const elsewhere = "Unrelated private conversation detail.";
+  const question = "So can we release now?";
+  let reviewed = false;
+  const assertContext = (history: string[] | undefined) => {
+    const all = (history ?? []).join("\n");
+    assert.ok(all.includes(earlier) && all.includes(decision) && all.includes(note));
+    assert.ok(all.indexOf(earlier) < all.indexOf(decision));
+    assert.ok(all.includes('"speaker":"Finance"') && all.includes('"sameSender":false'));
+    assert.ok(!all.includes(elsewhere));
+  };
+  const f = await fixture(t, async (options,turn) => {
+    assert.equal(options.role,"router");
+    if (turn.message !== question) return result("router","",{action:"ignore"});
+    assertContext(turn.history);
+    assert.match(options.guidance??"", /older missing part of the conversation/);
+    return result("router","",{action:"reply",text:"Yes, finance approved."});
+  },undefined,undefined,undefined,async (_options,turn) => {
+    assertContext(turn.history);
+    reviewed = true;
+    return result("reply-review","",{accepted:true,text:turn.message,reason:"Consistent with the conversation"});
+  });
+  for(const entry of [message("paused",earlier),{...message("private",elsewhere),conversationId:"other-room"},
+    {...message("approval",decision,"paused"),senderId:"finance",senderName:"Finance"},
+    {...message("note",note),senderId:"colleague"},message("ready",question)]) {
+    f.channels.receive(entry);
+    await f.app.poll();
+  }
+  assert.equal(reviewed,true);
+  assert.deepEqual(f.sent.map(({replyTo,text})=>[replyTo,text]),[["ready","Yes, finance approved."]]);
+});
+
 for (const informational of [true,false]) test("reply review separates an environment probe from execution and an unfinished action from delivery: "+informational, async t => {
   const draft = "没开交互终端，所以命令启动不了。请你自己在服务器运行。";
   const approved = "我只检查了终端，没运行命令。还需要一个你能自己完成确认的入口。";

@@ -220,15 +220,16 @@ export class ChannelStore {
     return rows.map(row => entry(row).message);
   }
 
-  recentBefore(current: InboxEntry, limit: number, windowMs: number): InboxEntry[] {
+  recentBefore(current: InboxEntry, limit: number, windowMs: number, scope: "sender" | "conversation" = "sender"): InboxEntry[] {
     const { channel, conversationId, senderId } = current.message;
-    if (!senderId) return [];
+    if (scope === "sender" && !senderId) return [];
+    const senderFilter = scope === "sender" ? "AND json_extract(body, '$.senderId') = ? AND coalesce(json_extract(body, '$.own'), 0) = 0" : "";
     const rows = this.#db.prepare(`SELECT sequence, body, received_at, stored_at, handed_off_at, acknowledged
       FROM channel_inbox AS inbox WHERE channel = ? AND conversation_id = ? AND sequence < ?
       AND received_at >= ? AND kind = 'message' AND acknowledged IN (0, 1)
-      AND json_extract(body, '$.senderId') = ? AND coalesce(json_extract(body, '$.own'), 0) = 0
+      ${senderFilter}
       AND NOT (${superseded("inbox")}) ORDER BY sequence DESC LIMIT ?`)
-      .all(channel, conversationId, current.sequence, current.receivedAt - windowMs, senderId, limit) as Row[];
+      .all(channel, conversationId, current.sequence, current.receivedAt - windowMs, ...(scope === "sender" ? [senderId] : []), limit) as Row[];
     return rows.map(entry).reverse();
   }
 
