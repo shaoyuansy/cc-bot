@@ -3187,17 +3187,6 @@ export class CCApplication {
     const approvedDelivery: Decision | undefined = verdict.finalApproved ? source
       ? { action: "reply", text: verdict.requesterReply ?? work.result.trim(), artifact: verdict.artifact }
       : { action: "close", instruction: "Lead result independently verified." } : undefined;
-    const askDisposition = async (input: Turn, peer?: PeerHandoff): Promise<Decision | undefined> => {
-      if (!currentResult()) return;
-      // An already persisted old-format review can still recover through its original protocol.
-      if (verdict.finalApproved === undefined)
-        return this.#askRouter<Decision>(input, peer, scope);
-      const output = await this.#role("work", {
-        ...input, task: task.id,
-        objective: "As the original task Lead, act on the independent Review's interim verdict. Do not deliver this as final or redo the review. Fix internal evidence transfer yourself; never ask the requester to provide logs or grant access merely because Review could not see evidence from a query the Lead already ran. Ask only for a specific missing external input that is actually needed and cannot be obtained through existing authorized access. Continue the task, request named assistance, wait for a real dependency, or record a truthful blocked closure. If the requester asked to stop and report the gap, choose close and put the exact requester-facing text in text. Use reply for factual interim findings that do not close the task. Base the wording on this round, not an earlier attempt. Use follow_up with optional text for requested interim status. " + diagnosisGuide + " " + input.objective
-      }, { ...scope, resume: work.sessionId, handoff: peer, readOnlyProgress: true, schema: reviewDispositionSchema });
-      return singleRouterDecision(output.output);
-    };
     const saved = judged.reviewDisposition;
     const sameDisposition = saved?.workEventId === work.eventId && saved.reviewId === reviewId;
     if (sameDisposition && saved.requirements !== requirements) { staleReview(); return; }
@@ -3205,6 +3194,22 @@ export class CCApplication {
     const roundOutcomeSent = this.channels.store.receipt(roundOutcomeId)?.state === "sent";
     const needsNextDecision = verdict.finalApproved === false && sameDisposition && saved.decision.action === "reply" && roundOutcomeSent;
     const recordedDecision = sameDisposition && !needsNextDecision ? saved.decision : undefined;
+    const askDisposition = async (input: Turn, peer?: PeerHandoff): Promise<Decision | undefined> => {
+      if (!currentResult()) return;
+      // An already persisted old-format review can still recover through its original protocol.
+      if (verdict.finalApproved === undefined)
+        return this.#askRouter<Decision>(input, peer, scope);
+      const output = await this.#role("work", {
+        ...input, task: task.id,
+        objective: needsNextDecision
+          ? "The status reply was already sent. Choose the task's next lifecycle decision, not another draft: close if there is no concrete unsatisfied step you can take now or wake up for; choose work for a specific remaining action; follow_up for a concrete future dependency; or assist when a named person can deliver what is missing. When closing on the blocker already reported, put the internal reason in instruction and no duplicate text. " + input.objective
+          : "As the original task Lead, act on the independent Review's interim verdict. Do not deliver this as final or redo the review. Fix internal evidence transfer yourself; never ask the requester to provide logs or grant access merely because Review could not see evidence from a query the Lead already ran. Ask only for a specific missing external input that is actually needed and cannot be obtained through existing authorized access. Continue the task, request named assistance, wait for a real dependency, or record a truthful blocked closure. If the requester asked to stop and report the gap, choose close and put the exact requester-facing text in text. Use reply for factual interim findings that do not close the task. Base the wording on this round, not an earlier attempt. Use follow_up with optional text for requested interim status. " + diagnosisGuide + " " + input.objective
+      }, { ...scope, resume: work.sessionId, handoff: peer, readOnlyProgress: true, schema: needsNextDecision ? {
+        ...reviewDispositionSchema,
+        properties: { ...reviewDispositionSchema.properties, action: { enum: ["work", "follow_up", "assist", "close"] } }
+      } : reviewDispositionSchema });
+      return singleRouterDecision(output.output);
+    };
     const decisionTurn = needsNextDecision ? {
       ...deliveryTurn,
       currentFacts: [...deliveryTurn.currentFacts ?? [], "The interim update already reached its recipient. Do not resend it. Decide what happens to the task: continue only with a real next action, wait only with a concrete dependency and check time, otherwise choose close. If that same blocker already reached the intended recipient and there is nothing new to say, close without drafting a duplicate message."]
