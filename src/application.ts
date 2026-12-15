@@ -2924,7 +2924,7 @@ export class CCApplication {
         const memoryBasis = work.memoryEvidence
           ? ["Work-time injected principles and confirmed native memory reads: " + JSON.stringify(work.memoryEvidence)]
           : ["No Work-time memory trace is recorded for this result. Current memory is not proof of what was in effect."];
-        const verificationTrace = current.operationGoal && !work.operation && work.toolReceipts?.some(receipt => receipt.outcome === "tool-returned")
+        const verificationTrace = current.operationGoal && work.toolReceipts?.some(receipt => receipt.outcome === "tool-returned" && !receipt.deviceChallenge && !/^(SendMessage|StructuredOutput|Write|Edit)$/i.test(receipt.tool))
           ? await nativeTranscriptPath(this.#options.dataDir, work.sessionId).catch(() => undefined) : undefined;
         const reviewTurn: Turn = challengeCanBeApproved ? {
           objective: "Review only the pending outward confirmation notice. Check that the requested action, the native observation, and the verified private recipient match. Return a single verdict. This notice is not completion of the operation.",
@@ -2963,7 +2963,7 @@ export class CCApplication {
             "Work result to verify: " + work.result
           ]
         };
-        const reviewOptions = { taskId: task.id, traceId, reviewScope: challengeCanBeApproved ? "outward" as const : undefined, schema: challengeCanBeApproved ? outboundCheckpointSchema : reviewSchema, guidance: challengeCanBeApproved ? "Check whether the supplied official authorization handoff is requested, current and appropriate for its bound private recipient. The host matched the exact provider fields to native output. Return accepted and authorizationHandoffApproved only for a valid handoff; finalApproved is false because sign-in is still pending." : reviewGuide + " For an accepted result, even if the task is still open or the overall attempt failed, consider one optional reusable lesson only from a finding that you independently verified. The task status is not a condition for learning. Propose memoryChanges only if it will change a future action and neither Lead nor Router has already saved it. When the Lead saved the lesson, check it rather than proposing a duplicate. Use the existing index to reuse a correction target. State when it applies and what to do. Capture only shareable operational knowledge, never raw messages, temporary task status, names, private data, credentials, one-off URLs or guesses. Do not delay the verdict or start another role for this. Omit the field when there is nothing new.", resume: challengeCanBeApproved ? undefined : resume, receivedSessionEventId,
+        const reviewOptions = { taskId: task.id, traceId, reviewScope: challengeCanBeApproved ? "outward" as const : undefined, schema: challengeCanBeApproved ? outboundCheckpointSchema : reviewSchema, guidance: challengeCanBeApproved ? "Check whether the supplied official authorization handoff is requested, current and appropriate for its bound private recipient. The host matched the exact provider fields to native output. Return accepted and authorizationHandoffApproved only for a valid handoff; finalApproved is false because sign-in is still pending." : reviewGuide + " For independently verified evidence, preserve a new reusable lesson even if the task is still open and even if you reject the overall outcome. If it changes a future action and neither Lead nor Router has saved it, include memoryChanges. In particular, capture a proven workflow and its configuration location and verification method; never capture live authorization state or credential values. When the Lead saved the lesson, check it rather than proposing a duplicate. Use the existing index to reuse a correction target. State when it applies and what to do. Capture only shareable operational knowledge, never raw messages, temporary task status, names, private data, credentials, one-off URLs or guesses. Do not delay the verdict or start another role for this. Omit the field when there is nothing new.", resume: challengeCanBeApproved ? undefined : resume, receivedSessionEventId,
           handoff: interruptedCandidate ? undefined : { taskId: task.id, sessionId: work.sessionId, from: "work" as const } };
         const review = await this.#role("review", reviewTurn, reviewOptions).catch((error: unknown) => {
           if (interruptedCandidate || !(error instanceof RoleRunError) || error.code !== "peer-not-received" ||
@@ -2988,7 +2988,8 @@ export class CCApplication {
         const settled = dueReview ? this.ledger.recordDueReview(dueReview, reviewed) : this.ledger.record(task.id, reviewed);
         if (!settled) return;
         judged = settled;
-        const lesson = !work.operation?.authorization && reviewed.accepted && currentResult()
+        const evidenceObserved = work.toolReceipts?.some(receipt => receipt.outcome === "tool-returned" && !receipt.deviceChallenge && !/^(SendMessage|StructuredOutput|Write|Edit)$/i.test(receipt.tool));
+        const lesson = !work.operation?.authorization && (reviewed.accepted || evidenceObserved) && currentResult(!reviewed.accepted)
           && Array.isArray(verdict.memoryChanges) && verdict.memoryChanges.length === 1 && verdict.memoryChanges[0];
         if (lesson && typeof lesson.entry === "string" && typeof lesson.text === "string")
           this.#stageLearnedMemory([lesson], "review", task.id, traceId);

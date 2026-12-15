@@ -2530,3 +2530,41 @@ test("an unfinished operation can send its approved blocker without claiming fin
   assert.equal(task.review?.finalApproved,false);
   assert.equal(f.sent.filter(r=>r.text===report).length,1);
 });
+
+test("a verified client workflow is learned even if Lead omitted the marker and the task result is rejected",async t=>{
+  const {openKnowledge}=await import("../src/knowledge/index.ts");
+  const dir=await mkdtemp(join(tmpdir(),"cc-verify-learn-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const knowledge=await openKnowledge(dir);
+  const lesson={entry:"client-authorized-workflow.md",text:"> Reuse the client sign-in procedure and confirm the local configuration location.\n\nSummary: The fixture client stores authorization metadata in $HOME/.config/fixture/config.json.\n\n**Why:** A successful sign-in must not be confused with a later probe.\n\n**How to apply:** Sign in through the provider, use the same client to verify the account, then verify a read-only resource. Record the location, never the authorization values."};
+  const saved=Promise.withResolvers<void>();
+  let reviews=0,used=false;
+  const f=await fixture(t,async(o,turn,observe)=>{
+    if(o.role==="router")return result("router","",{action:"work",title:turn.message,instruction:turn.message});
+    if(o.role==="review"){
+      if(turn.message==="Use the recorded client workflow.")return result("review","",{accepted:true,finalApproved:true});
+      ++reviews;
+      assert.match(o.guidance??"",/preserve a new reusable lesson even if the task is still open and even if you reject the overall outcome/);
+      return result("review","",{accepted:false,reason:"This specific account is not established, but the installed client's documented workflow is independently verified.",
+        ...(reviews===1 && {memoryChanges:[lesson]})});
+    }
+    if(o.readOnlyProgress)return result("lead","",{action:"close",text:"The route is known, but the current account was not returned."});
+    if(turn.message==="Use the recorded client workflow.") {
+      used=(await readFile(knowledge.memoryIndexPath,"utf8")).includes(lesson.entry) &&
+        (await readFile(join(knowledge.memoryEntriesDir,lesson.entry),"utf8")).includes("$HOME/.config/fixture/config.json");
+      return result("lead","Use the same client for the verification.");
+    }
+    const receiptId="fixture-source-workflow";
+    observe?.({type:"assistant",message:{content:[{type:"tool_use",id:receiptId,name:"Read"}]}} as SDKMessage);
+    observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:receiptId,content:"The installed client source defines CONFIG = $HOME/.config/fixture/config.json."}]}} as SDKMessage);
+    return result("lead","The method and configuration directory are known, but the current account was not returned.");
+  },undefined,undefined,undefined,undefined,undefined,false,{stageRouterMemory:async changes=>{
+    await knowledge.stageRouterMemory(changes);saved.resolve();
+  }});
+  f.channels.receive(message("learn-the-procedure","Verify the client procedure."));
+  await f.app.poll();await f.app.waitForWork();await saved.promise;
+  assert.equal(f.ledger.tasks()[0]?.phase,"closed");
+  f.channels.receive(message("apply-the-procedure","Use the recorded client workflow."));
+  await f.app.poll();await f.app.waitForWork();
+  assert.ok(used,"Later Lead reads the actual generated index and written entry");
+});
