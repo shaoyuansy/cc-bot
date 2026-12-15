@@ -841,7 +841,7 @@ export class TaskLedger {
             reviewId !== (task.review.eventId ?? workEventId + ":legacy-review:" + task.review.at) ||
             task.review.requirementEventId !== task.requirementEventId || task.review.requirements && task.review.requirements !== requirements)
           throw new Error("Disposition does not match the current reviewed result");
-        task.reviewDisposition = { workEventId, reviewId, requirements, decision };
+        task.reviewDisposition = { workEventId, reviewId, requirements, decision, ...(event.nativeReviewedText && {nativeReviewedText:event.nativeReviewedText}) };
         return;
       }
       case "interrupted":
