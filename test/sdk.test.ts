@@ -1339,7 +1339,7 @@ test("native outward review cannot approve a different draft than Lead selected"
     const system=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1));
     if(last.includes("Structured output provided successfully"))return {type:"text",text:"Recorded."};
     if(system.includes("You are Work"))return {type:"text",text:final+"\n<lead-verified>Checked the fixture record.</lead-verified>"};
-    if(last.includes("lead-dispatch:"))return {type:"tool_use",id:"toolu_exact_review_nomsg",name:"StructuredOutput",input:{action:"ignore"}};
+    if(last.includes("<cross-session-message")&&last.includes("lead-dispatch:"))return {type:"tool_use",id:"toolu_exact_review_nomsg",name:"StructuredOutput",input:{action:"ignore"}};
     return {type:"tool_use",id:"toolu_exact_review_assign",name:"StructuredOutput",input:{action:"work",title:"Verify fixture",instruction:"Check the fixture record."}};
   },{alterThreadDraft:true});
   const {CCApplication}=await import("../src/application.ts");
@@ -1407,7 +1407,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
       return {type:"tool_use",id:"toolu_native_outward_draft",name:"SendMessage",
         input:{to,message:ref+"\n"+(kind==="task-message"?JSON.stringify({candidate:draft,route:"current"}):draft),summary:"Draft for independent review"}};
     }
-    if(last.includes("lead-dispatch:")) return {type:"tool_use",id:"toolu_native_no_reply",name:"StructuredOutput",input:{action:"ignore"}};
+    if(last.includes("<cross-session-message")&&last.includes("lead-dispatch:")) return {type:"tool_use",id:"toolu_native_no_reply",name:"StructuredOutput",input:{action:"ignore"}};
     if(kind==="native-verification" || verification || kind==="progress" || kind==="task-message"){
       if(all.includes("toolu_orig_router_inquiry")&&last.includes("is reachable"))
         return {type:"tool_use",id:"toolu_router_inquiry_list",name:"ListAgents",input:{}};
@@ -1473,7 +1473,7 @@ for (const [changedAfterReview,blocked] of [[false,false],[true,false],[false,tr
       requested=true;
       return {type:"tool_use",id:"toolu_owned_request",name:"SendMessage",input:{to:route,message:reference+"\n"+JSON.stringify({candidate,evidence:"Signed fixture status output."}),summary:"Review signed fixture status"}};
     }
-    if(last.includes("lead-dispatch:"))return {type:"tool_use",id:"toolu_owned_ignore",name:"StructuredOutput",input:{action:"ignore"}};
+    if(last.includes("<cross-session-message")&&last.includes("lead-dispatch:"))return {type:"tool_use",id:"toolu_owned_ignore",name:"StructuredOutput",input:{action:"ignore"}};
     if(all.includes("toolu_owned_assign")&&last.includes("is reachable"))
       return {type:"tool_use",id:"toolu_owned_list",name:"ListAgents",input:{}};
     const retry=last.includes("toolu_owned_list");
