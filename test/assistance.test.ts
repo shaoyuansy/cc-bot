@@ -316,7 +316,7 @@ test("patrol hands the original Lead the due predecessor facts and continues its
   assert.equal(observed, 3);
 });
 
-test("Router saying checked does not resolve an assistance breakpoint; explicit reporting and closure do", async t => {
+for (const assigned of [true, false]) test("assistance audit goes directly to the existing Lead and requires a real result: " + assigned, async t => {
   const dir=await mkdtemp(join(tmpdir(),"cc-assist-audit-"));
   const ledger=new TaskLedger(join(dir,"tasks.sqlite"));
   const store=new ChannelStore(join(dir,"channels.sqlite"));
@@ -327,11 +327,13 @@ test("Router saying checked does not resolve an assistance breakpoint; explicit 
   }}]});
   t.after(async()=>{store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
   ledger.createTask({id:"assistance-audit",title:"Check receipt",source,at:date(0)});
+  if (assigned) ledger.record("assistance-audit", {kind:"link-session", role:"work", sessionId:"the-original-lead"});
   ledger.recordReceipt({id:"unknown-audit-help",taskId:"assistance-audit",source,purpose:"assistance",outcome:"unknown",recipientId:"helper",
     assistance:{channel:source.channel,conversationId:source.conversationId,nextStep:"Read help",checkAt:date(30),requestedAt:date(1)},at:date(1)});
   let pass=0;
-  const app=new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:withReplyReview(async ({role},turn)=>{
-    assert.equal(role,"router");
+  const app=new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:withReplyReview(async ({role,resume},turn)=>{
+    assert.equal(role,assigned ? "work" : "router");
+    if (assigned) assert.equal(resume,"the-original-lead");
     assert.match(turn.objective,/minute ledger audit/);
     assert.ok(turn.evidence?.some(line=>line.includes("No confirmed delivery")));
     assert.ok(turn.evidence?.some(line=>line.includes("unknown-audit-help")));

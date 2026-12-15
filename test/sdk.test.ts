@@ -472,6 +472,11 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     assert.equal(task!.phase, "delivered");
     assert.ok(task!.sessions.router && task!.sessions.work && task!.sessions.review);
     assert.equal(ledger.receipt(task!.delivery!.receiptId)?.messageId, "native-result");
+    const dispatchEvents = app.snapshot().events ?? [];
+    const received = dispatchEvents.find(event => event.id === "lead-to-router:" + task!.delivery!.receiptId);
+    const sent = dispatchEvents.find(event => event.id === "send:" + task!.delivery!.receiptId);
+    assert.equal(received?.kind, "router.delivery.received");
+    assert.ok(sent && received.at <= sent.at, "Router must receive the exact delivery before external send");
     dashboard = await startConsole({ snapshot: () => app.snapshot(), history: (before, _, trace) => history.page(before, trace) });
     const snapshot = await (await fetch(dashboard.url + "/api/snapshot")).json() as ReturnType<typeof app.snapshot>;
     assert.ok((snapshot.events?.length ?? 0) <= eventPageSize);
@@ -480,6 +485,12 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       ? await (await fetch(dashboard.url + "/api/events?before=" + encodeURIComponent(latest.nextCursor))).json() as ReturnType<typeof history.page>
       : { events: [] };
     const observed = [...latest.events, ...earlier.events];
+    let cursor = "nextCursor" in earlier ? earlier.nextCursor : undefined;
+    while (cursor) {
+      const page = await (await fetch(dashboard.url + "/api/events?before=" + encodeURIComponent(cursor))).json() as ReturnType<typeof history.page>;
+      observed.push(...page.events);
+      cursor = page.nextCursor;
+    }
     const deliveredStage = observed.find(event => event.kind === "channel.delivery");
     assert.ok(deliveredStage?.traceId && deliveredStage.state === "completed");
     const elapsedStages = (await import("../src/console/telemetry.ts")).projectTiming(observed).traces;
@@ -489,7 +500,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       ["channel.received", "channel.inbox", "router.handoff", "router.queue"]);
     assert.ok(deliveryTrace.stages.some(event => event.kind === "review.input.received" && event.role === "review"));
     assert.ok(!deliveryTrace.stages.some(event => event.kind === "review.return.received" && event.role === "router"));
-    assert.ok(!deliveryTrace.stages.some(event => event.kind === "peer.received" && event.role === "router"));
+    assert.ok(deliveryTrace.stages.some(event => event.kind === "router.delivery.received" && event.role === "router"));
     assert.ok(observed.every(event => event.traceId === deliveredStage.traceId));
     const starts = observed.filter(event => event.kind === "model.response");
     assert.equal(starts.filter(event => event.role === "router").length, 1);

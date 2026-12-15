@@ -78,7 +78,7 @@ interface Pending {
   dependencies: Map<string, { runId?: string; parallel: boolean; wakesRole: boolean }>;
   nativeWakePending?: Set<string>;
   supplement?: ActiveSupplement;
-  peer?: { remaining: Set<string>; received: boolean; publisher: AbortController; stopOnReceipt?: symbol; sending?: Promise<void>; timer?: ReturnType<typeof setTimeout> };
+  peer?: { remaining: Set<string>; received: boolean; publisher: AbortController; stopOnReceipt?: symbol; receiptOnly?: boolean; sending?: Promise<void>; timer?: ReturnType<typeof setTimeout> };
   observe?: Observer;
   resolve(result: RoleResult): void;
   reject(error: unknown): void;
@@ -157,6 +157,14 @@ export function openRoleRunner(options: RoleRunOptions) {
               turn.peer.received = true;
               clearTimeout(turn.peer.timer);
               if (turn.peer.stopOnReceipt) turn.peer.publisher.abort(turn.peer.stopOnReceipt);
+              if (turn.peer.receiptOnly) {
+                turn.observe?.(event);
+                take();
+                const receivedSession = event.session_id ?? sessionId;
+                if (receivedSession) turn.resolve({ sessionId: receivedSession, output: undefined, text: "", usage: { inputTokens: 0, outputTokens: 0 }, durationMs: performance.now() - turn.start });
+                else turn.reject(new RoleRunError("peer-not-received"));
+                return;
+              }
             } else {
               turn.observe?.(event);
               continue;
@@ -328,13 +336,13 @@ export function openRoleRunner(options: RoleRunOptions) {
       };
     },
     receivePeer(reference: string | readonly string[], send: (publisher: AbortController, progress: PeerPublisherProgress) => Promise<void>, observe?: Observer,
-      waitMs = nativePeerWaitMs, stopOnReceipt?: symbol): Promise<RoleResult> {
+      waitMs = nativePeerWaitMs, stopOnReceipt?: symbol, receiptOnly = false): Promise<RoleResult> {
       if (closed) return Promise.reject(closed);
       if (pending) return Promise.reject(new Error("A role turn is still running"));
       return new Promise<RoleResult>((resolve, reject) => {
         const peer: NonNullable<Pending["peer"]> = {
           remaining: new Set(typeof reference === "string" ? [reference] : reference),
-          received: false, publisher: new AbortController(), stopOnReceipt
+          received: false, publisher: new AbortController(), stopOnReceipt, receiptOnly
         };
         const turn = pending = { start: performance.now(), peer, dependencies: new Map(), observe, resolve, reject };
         const fail = (error: unknown) => {
