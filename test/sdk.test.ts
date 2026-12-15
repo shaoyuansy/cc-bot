@@ -1357,3 +1357,58 @@ test("native outward review cannot approve a different draft than Lead selected"
     assert.ok(!sent.includes(final) && !sent.includes("Wrong draft delivered to the reviewer."));
   } finally {await app.close();store.close();ledger.close();}
 });
+
+for (const [kind,reviewAccepted] of [["progress",true],["progress",false],["task-message",true]] as const)
+test("native outward review returns directly to the original Lead turn: " + kind + " " + reviewAccepted, {timeout:45000}, async t => {
+  const question="Did the fixture sign in?", draft="The fixture signed in.", approved="The previous attempt signed in; the current account was not checked.";
+  const verdict={accepted:reviewAccepted,text:reviewAccepted?approved:"",reason:"Distinguish the historical attempt from the current account."};
+  let sawDraft=false,sawVerdict=false;
+  const f=await fixture(t,request=>{
+    const sys=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1)),all=JSON.stringify(request.messages);
+    if(last.includes("Structured output provided successfully"))return {type:"text",text:"Recorded."};
+    if(sys.includes("independent outward reply reviewer")){
+      if(all.includes("toolu_native_outward_verdict"))return {type:"tool_use",id:"toolu_native_outward_record",name:"StructuredOutput",input:verdict};
+      const ref=last.match(/reply-draft:([0-9a-f-]+)/)?.[1], lead=sys.match(/SendMessage to (cc-progress-lead-[0-9a-f]+)/)?.[1];
+      assert.ok(ref&&lead&&last.includes(draft),"the reviewer receives the draft as a native peer message");
+      sawDraft=true;
+      return {type:"tool_use",id:"toolu_native_outward_verdict",name:"SendMessage",
+        input:{to:lead,message:"reply-verdict:"+ref+"\n"+JSON.stringify(verdict),summary:"Independent outward review"}};
+    }
+    if(sys.includes("task Lead answering one progress inquiry")&&sys.includes("reply-draft:")){
+      if(last.includes("Distinguish the historical attempt")){
+        sawVerdict=true;
+        assert.ok(all.includes(question),"the original requester input is still in the open turn");
+        if(kind==="task-message")return {type:"tool_use",id:"toolu_native_task_reply",name:"StructuredOutput",
+          input:{kind:"status",action:"reply",replyRoute:"current",text:approved}};
+        return {type:"text",text:reviewAccepted?approved:"No approved reply."};
+      }
+      if(all.includes("toolu_native_outward_draft"))return {type:"text",text:draft};
+      const to=sys.match(/SendMessage to (cc-reply-review-[0-9a-f]+)/)?.[1],ref=sys.match(/Put (reply-draft:[0-9a-f-]+)/)?.[1];
+      assert.ok(to&&ref&&all.includes(question));
+      return {type:"tool_use",id:"toolu_native_outward_draft",name:"SendMessage",
+        input:{to,message:ref+"\n"+JSON.stringify({candidate:draft,route:"current"}),summary:"Draft for independent review"}};
+    }
+    if(last.includes("lead-dispatch:")) return {type:"tool_use",id:"toolu_native_no_reply",name:"StructuredOutput",input:{action:"ignore"}};
+    return {type:"tool_use",id:"toolu_native_progress",name:"StructuredOutput",input:{action:kind==="progress"?"task_progress":"task_message",taskId:"native-progress-original"}};
+  });
+  const {CCApplication}=await import("../src/application.ts");
+  const {ChannelGateway,ChannelStore}=await import("../src/channels/index.ts");
+  const {TaskLedger}=await import("../src/ledger/index.ts");
+  const store=new ChannelStore(join(f.dataDir,"channels.sqlite")),ledger=new TaskLedger(join(f.dataDir,"tasks.sqlite"));
+  const sent:{text:string;replyTo?:string}[]=[];
+  const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(i){
+    sent.push(i);return {id:i.id,state:"sent",channel:i.channel,conversationId:i.conversationId,messageId:"sent-"+i.id};
+  }}]});
+  const app=new CCApplication({...f,channels,ledger});
+  try {
+    const source={channel:"fixture",conversationId:"room",messageId:"original-request"};
+    ledger.createTask({id:"native-progress-original",title:"Fixture sign-in",source});
+    channels.receive({...source,messageId:"progress",replyTo:"original-request",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:question});
+    await app.poll();await app.waitForControl();
+    assert.ok(sawDraft&&sawVerdict);
+    assert.equal(sent.length,reviewAccepted?1:0);
+    if(reviewAccepted)assert.deepEqual({text:sent[0]?.text,replyTo:sent[0]?.replyTo},{text:approved,replyTo:"progress"});
+    assert.equal(ledger.task("native-progress-original")?.phase,"queued");
+    assert.ok(!f.requests.some(r=>JSON.stringify(r.messages).includes("Speak directly to your teammate from this original session.")));
+  } finally {await app.close();store.close();ledger.close();}
+});

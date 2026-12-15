@@ -357,7 +357,7 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
         const waitFor = () => {
           if (pending !== turn || peer.received) return;
           clearTimeout(peer.timer);
-          peer.timer = setTimeout(() => fail(new RoleRunError("peer-not-received", undefined, sessionId)), waitMs);
+          if (waitMs > 0) peer.timer = setTimeout(() => fail(new RoleRunError("peer-not-received", undefined, sessionId)), waitMs);
         };
         waitFor();
         peer.sending = handle.session.initializationResult().then(() => {

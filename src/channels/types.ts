@@ -66,6 +66,7 @@ export interface ControlLookup {
 }
 
 export interface ControlLookupResult {
+  replyReviewed?: boolean;
   outcome?: "checked" | "matched" | "not-found" | "not-executed";
   text: string;
   at: string;
