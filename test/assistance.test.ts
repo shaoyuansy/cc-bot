@@ -207,7 +207,7 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
   ledger.record(task.id,{kind:"add-source",source:ownerRef});
   ledger.record(task.id,{kind:"link-session",role:"work",sessionId:"original-work"});
   ledger.recordReceipt({id:"assist-old",taskId:task.id,source,outcome:"sent",purpose:"assistance",messageId:"assistance-message",recipientId:"helper",at:date(4),
-    assistance:{channel:"fixture",conversationId:crossRef.conversationId,nextStep:"Confirm fixture result",checkAt:deadline,requestedAt:date(3),ownerRef}});
+    assistance:{channel:"fixture",conversationId:crossRef.conversationId,nextStep:"Confirm fixture result",checkAt:deadline,requestedAt:date(3),recipientName:"示例同事",requestText:"核对迁移前的角色，以及当前报表权限。",blockingReason:"只读入口登录未完成，取不到记录。",ownerRef}});
   let checked=0;
   let ran=0;
   const app=new CCApplication({dataDir:dir,workspace:dir,channels,ledger,run:async ({role,resume,readOnlyProgress},turn)=>{
@@ -229,13 +229,18 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
       assert.match(evidence,/Verified fixture evidence/);
       return decision({action:"work",instruction:"Use the verified response"});
     }
-    // Even if Router offers another reminder, this is a single deadline.
-    return decision({action:"follow_up",followUp:{kind:"time",assignee:"Bot",checkAt:date(40),nextStep:"Wait longer"}});
+    assert.match(evidence,/示例同事/);
+    assert.match(evidence,/迁移前的角色.*当前报表权限/);
+    assert.match(evidence,/只读入口登录未完成/);
+    assert.match(turn.objective,/not something they agreed to/);
+    assert.match(turn.objective,/sample was never identified/);
+    assert.match(turn.objective,/say I or 我, not the Bot/);
+    return decision({action:"close",blockedSummary:{blocker:"我请示例同事 18:30 前核对，到点还没收到迁移前的角色和当前报表权限。",ask:""}});
   }});
   assert.equal(await app.patrol(date(29)),undefined);
   assert.equal((await app.patrol(deadline))?.taskId,task.id);
   await app.waitForWork();
-  assert.equal(checked,timely ? 1 : 0);
+  assert.equal(checked,1);
   assert.equal(ledger.task(task.id)?.phase,"closed");
   assert.equal(ledger.task(task.id)?.followUp,undefined);
   assert.equal(await app.patrol(date(45)),undefined);
@@ -248,7 +253,8 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
     assert.equal(sends[0]?.conversationId,ownerRef.conversationId);
     assert.equal(sends[0]?.replyTo,ownerRef.messageId);
     assert.deepEqual(sends[0]?.mentions,["owner"]);
-    assert.match(sends[0]?.text??"",/约好的时间.+到了/);
+    assert.match(sends[0]?.text??"",/示例同事.*迁移前的角色和当前报表权限/);
+    assert.doesNotMatch(sends[0]?.text??"",/约好|北京/);
   }
 });
 

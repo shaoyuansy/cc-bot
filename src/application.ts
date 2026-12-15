@@ -39,6 +39,8 @@ type Assistance = {
   text: string;
   replyTo?: string;
   nextStep: string;
+  expectedReply?: string;
+  blockingReason?: string;
   checkAt: string;
 };
 
@@ -147,7 +149,9 @@ const decisionSchema = {
           properties: { channel: { type: "string" }, conversationId: { type: "string" }, messageId: { type: "string" } }, additionalProperties: false
         },
         text: { type: "string", description: "Recipient-facing request: the exact missing record, field or confirmation, its identifying context and why the answer matters. Do not substitute a broad question about how to investigate." }, replyTo: { type: "string" },
-        nextStep: { type: "string", description: "What the Bot will verify or do with the answer, for the task record." }, checkAt: { type: "string", description: "Estimated deadline for receiving this assistance, as an ISO timestamp with timezone. It is not a recurring check." }
+        nextStep: { type: "string", description: "What the Bot will verify or do with the answer, for the task record." },
+        blockingReason: { type: "string", description: "What actually prevents the Bot from continuing, backed by its checks. State the access or source failure itself, not the downstream fields someone else could look up." },
+        expectedReply: { type: "string", description: "The exact records, field values, or decision the recipient needs to return, naming the object and scope. Not the Bot’s next step." }, checkAt: { type: "string", description: "Estimated deadline for receiving this assistance, as an ISO timestamp with timezone. It is not a recurring check." }
       }, additionalProperties: false
     }
   }, additionalProperties: false
@@ -230,7 +234,7 @@ const reviewSchema = {
 
 const approvalEvidenceGuide = "Separate verified tool permission denials, pending approval requests, and blockers mentioned only in a Work report. A denial is not a pending request. Review acceptance of a partial report is not proof of its unverified claims. If no actual actionable approval link or request ID exists, never ask the requester to look for an approval screen or record. Report the specific blocked scope and any verified findings separately. Continue safe independent read-only checks within the task's authorization; do not repeat a denied action or use another tool to perform that same action. If someone reports that access changed and asks you to check again, compare the current Bot runtime facts with what they changed. A past denial cannot prove present access; verify a distinct, harmless operation relevant to the task with an already authorized native read when available. Continue the same task with independent unblocked steps. If the requested scope still cannot be tested, state exactly which scope is unverified; do not claim it is either fixed or permanently blocked.";
 
-const focusedReplyGuide = "Answer the current question, not the whole thread. If someone asks what is missing, lead with the concrete blocker: distinguish a missing link, a missing identity, a missing permission, and missing data. Say what is already available only when it rules out a misunderstanding. For a confirmation question, answer yes, no, or the exact correction first. When someone can unblock it, name one actionable ask. Usually one or two short sentences are enough for a narrow question. Do not repeat prior findings or list downstream checks, fallback options, or internal process unless asked or needed to act. Do not claim access was denied if the Bot has only been unable to verify its authorization.";
+const focusedReplyGuide = "Use first person for your own actions in outward replies: say I or 我, not the Bot, Bot, or the assistant. Answer the current question, not the whole thread. If someone asks what is missing, lead with the concrete blocker: distinguish a missing link, a missing identity, a missing permission, and missing data. Say what is already available only when it rules out a misunderstanding. For a confirmation question, answer yes, no, or the exact correction first. When someone can unblock it, name one actionable ask. Usually one or two short sentences are enough for a narrow question. Do not repeat prior findings or list downstream checks, fallback options, or internal process unless asked or needed to act. Do not claim access was denied if the Bot has only been unable to verify its authorization.";
 
 const diagnosticReplyGuide = focusedReplyGuide + " For investigation replies, lead with the supported finding, then name the specific evidence still missing and the verified reason it could not be obtained, if known. If the Bot has not checked it, say so. Do not retell the investigation step by step or volunteer internal handoffs, review disagreements, or rework. Describe any real access or evidence limitation in terms of the task, not which internal session lacked it. Ask only for the minimum concrete input the recipient can provide when their help really is needed.";
 
@@ -261,7 +265,7 @@ function formatBlockedReply(decision: Decision | undefined): string | undefined 
   return decision?.blockedReport?.trim() || undefined;
 }
 
-const assistanceContentGuide = "For assistance, first distinguish missing evidence from a missing way to obtain it. If specific evidence is missing, ask for the smallest specific record, field, value or yes/no confirmation that is sufficient. Give the recipient enough context to find the same object or run and explain what its answer will distinguish. If a limitation matters, state only the verified limitation; do not claim denied access merely because a check was not run. This is an ask for the missing evidence, not an ask for a general method, unless the only missing thing is an exact usable route. Keep unrelated checks with the Bot, and avoid asking for whole logs, datasets or credentials.";
+const assistanceContentGuide = "For assistance, first distinguish missing evidence from a missing way to obtain it. If specific evidence is missing, ask for the smallest specific record, field, value or yes/no confirmation that is sufficient. Give the recipient enough context to find the same object or run and explain what its answer will distinguish. If a limitation matters, state only the verified limitation; do not claim denied access merely because a check was not run. This is an ask for the missing evidence, not an ask for a general method, unless the only missing thing is an exact usable route. Identify the specific item or failed sample from existing evidence before requesting field values. If an identifiable sample is the actual missing input, ask for the minimum identifiers that locate it instead of asking someone to determine the root cause or to find any example. If a person is offered before it is clear what can actually unblock the work, first do the remaining authorized investigation to identify the missing input; do not turn that offer into a generic request or person wait. State the actual blocker, the recipient's exact expected reply, and the Bot's next step separately. If the authorized source cannot be reached because sign-in did not finish or the read-only grant is missing, that is the blocker; a colleague looking up data is a workaround, not the root cause. Keep unrelated checks with the Bot, and avoid asking for whole logs, datasets or credentials.";
 
 const externalAssistanceGuide = "Finish any authorized checks that can run now before deciding the disposition. " + assistanceContentGuide + " External help requires an identified, reachable person: use the contact index and linked conversation evidence to find the specific person. Use assist with an observed recipientRef, or recipientName when a named person is requested but no exact message reference is known yet. A team name, role, unidentified owner, or the Bot itself is not a person to wait for. Only a confirmed assistance message allows waiting for that person's answer. If no such person can be identified after checking, choose close with blockedSummary. Leave supporting evidence in the task. The Host notifies the known task owner via blockedOwnerRef or the original requester when no separate owner is known, then closes without claiming the underlying issue was fixed. Do not create a follow-up timer or prerequisite to wait for an unknown person or to repeat the same query later. A separate real prerequisite or actual time condition still uses follow_up. " + blockedReplyGuide;
 
@@ -1092,6 +1096,16 @@ export class CCApplication {
     const followUpId = task.followUp?.eventId;
     const receipt = this.ledger.receipt(notice.plan.receiptId);
     const request = receipt?.assistance;
+    const sent = receipt && this.channels.store.receipt(receipt.id);
+    const recipientName = request?.recipientName ?? (request && receipt?.recipientId
+      ? this.channels.store.conversationMessages(request.channel, request.conversationId, 0, 100).items
+        .find(({message}) => !message.own && message.senderId === receipt.recipientId && message.senderName?.trim())?.message.senderName
+      : undefined);
+    const requestText = request?.requestText ?? sent?.sentText;
+    const deadlineEvidence = requestText && receipt?.outcome === "sent"
+      ? "Confirmed request (internal reference; summarize only what the requester needs): " + JSON.stringify({
+        recipient: recipientName, sentQuestion: requestText.slice(0, 1600), expectedReply: request?.expectedReply, blockingReason: request?.blockingReason, replyBy: notice.plan.checkAt
+      }) : undefined;
     const until = Date.parse(notice.plan.checkAt);
     const from = Math.min(Date.parse(request?.requestedAt ?? receipt?.at ?? notice.plan.checkAt), until);
     const candidates = new Map<string, InboundMessage>();
@@ -1123,28 +1137,35 @@ export class CCApplication {
       text: row.text.slice(0, 1600), attachments: row.attachments?.length ?? 0
     }));
     const owner = !!task.sessions.work;
-    if (observed.length) this.#event("patrol.handoff", owner ? "Assistance evidence handed to the original task Lead" : "Unassigned assistance evidence handed to Router",
+    if (observed.length || deadlineEvidence) this.#event("patrol.handoff", owner ? "Assistance evidence handed to the original task Lead" : "Unassigned assistance evidence handed to Router",
       owner ? "work" : "router", task.id, undefined, { traceId: notice.id });
     const turn: Turn = {
       task: task.id,
-      objective: "The one assistance deadline has arrived. The host checked the named recipient's recorded conversation. Assess whether any candidate actually supplies the requested assistance; unrelated replies, acknowledgments, and promises are not the information. If a useful response was provided by the deadline, return work with a concrete continuation of the original task. Otherwise return close with blockedSummary. " + blockedReplyGuide + " Do not extend the wait or send another reminder. If history was unavailable, say no usable response was verified, not that the person definitely never replied.",
+      objective: "The one assistance deadline has arrived. The host checked the named recipient's recorded conversation. Assess whether any candidate actually supplies the requested assistance; unrelated replies, acknowledgments, and promises are not the information. If a useful response was provided by the deadline, return work with a concrete continuation of the original task. Otherwise return close with blockedSummary. In everyday words name the person from the confirmed send (never their internal ID), say the time was when the Bot asked them to reply, not something they agreed to, and list exactly which facts or records are still missing. Lead with the verified root blocker when known. Distinguish not obtaining production data because sign-in or read-only access failed from the fields a colleague was asked to look up as a workaround. Do not equate the wording of a broad historical request or the Bot’s planned next step with a real missing input. If the record or failed sample was never identified, say what identifier or source is needed to identify it rather than presenting hypothetical checks as results being awaited. Put that in blocker; omit a generic ask if the requester is not the person supplying the data. State what you can do after receiving it only when useful. " + blockedReplyGuide + " Do not extend the wait or send another reminder. If history was unavailable, say no usable response was verified, not that the person definitely never replied.",
       message: JSON.stringify(notice),
-      currentFacts: [coverage, ...facts],
+      currentFacts: [coverage, ...(deadlineEvidence ? [deadlineEvidence] : []), ...facts],
       evidence: [describe(task)]
     };
-    const decision = observed.length ? await (owner ? this.#askTaskLead(task, turn, notice.id)
+    const hasEvidence = observed.length > 0 || !!deadlineEvidence;
+    const decision = hasEvidence ? await (owner ? this.#askTaskLead(task, turn, notice.id)
       : this.#askRouter<Decision>(turn, undefined, { taskId: task.id, traceId: notice.id })) : undefined;
-    if (!this.#available() || (observed.length && !decision)) return;
+    if (!this.#available() || (hasEvidence && !decision)) return;
     const current = this.ledger.task(task.id);
     if (!current || current.followUp?.eventId !== followUpId || this.#inFlight.has(task.id)) return;
     if (observed.length && decision?.action === "work" && decision.instruction?.trim()) {
       this.#startWork(current, decision.instruction, undefined, undefined, notice.id,
         undefined, undefined, [], notice, undefined, facts);
     } else {
-      const when = this.#assistanceDeadlineLabel(notice.plan.checkAt);
-      const baseline = "约好的时间（" + when + "）到了，我还没看到能继续处理的信息。之后拿到所需信息，可以发给我，我再接着处理。";
-      await this.#reportAssistanceBlocker(current, observed.length && formatBlockedReply(decision) || baseline,
-        notice.id, notice.id, "外部协助到期，未确认收到所需信息。", request?.ownerRef, notice);
+      const shortTime = this.#acceptanceTimeLabel(notice.plan.checkAt, Date.now());
+      const root = request?.blockingReason?.trim();
+      const expected = request?.expectedReply?.trim();
+      const baseline = request && receipt?.outcome === "sent"
+        ? (root ? root.replace(/[。！？]+$/u, "") + "。" : "") + "我请" + (recipientName ?? "对方") +
+          "在 " + shortTime + " 前回复。" + (expected ? "到点还没拿到：" + expected.replace(/[。！？]+$/u, "") + "。"
+            : "到点没收到回复，原消息也没有列明要回哪份记录。")
+        : "我没找到这次请谁核对、要核对什么的记录，先不继续等了。";
+      await this.#reportAssistanceBlocker(current, (decision?.action === "close" && formatBlockedReply(decision)) || baseline,
+        notice.id, notice.id, request?.blockingReason ?? "等回复到期，未收到可继续处理的结果。", request?.ownerRef, notice);
     }
   }
 
@@ -1854,12 +1875,12 @@ export class CCApplication {
   }
 
   async #reportAssistanceBlocker(task: Task, text: string, operation: string, traceId?: string, reason?: string, ownerRef?: SourceRef,
-    notice?: Exclude<DueNotice, {kind:"schedule"}>) {
+    notice?: Exclude<DueNotice, {kind:"schedule"}>, requestedSource?: SourceRef) {
     const current = notice ? this.ledger.currentDueTask(notice) : this.ledger.task(task.id) ?? task;
     if (!current || current.phase === "closed" || current.phase === "delivered") return false;
     const owner = ownerRef && current.sources.some(scope => inConversation(scope, ownerRef)) && this.#observedRecipient(ownerRef);
-    const target = owner ? ownerRef : current.source;
-    const reply = target && await this.#reply(target, text, operation + ":blocked-report", current, false, undefined, traceId, owner ? [owner.senderId] : undefined);
+    const target = requestedSource ?? (owner ? ownerRef : current.source);
+    const reply = target && await this.#reply(target, text, operation + ":blocked-report", current, false, undefined, traceId, !requestedSource && owner ? [owner.senderId] : undefined);
     const reportState = target ? "" : "（无原始回复渠道）";
     const close = { id: operation + ":blocked-close", kind: "close", reason: (reason?.trim() || text.trim()) + reportState, ...(reply && { reportReceiptId: reply.id }) } as const;
     if (notice) return this.ledger.applyDueTaskDecision(notice, close);
@@ -1932,9 +1953,9 @@ export class CCApplication {
         if (!this.#available() || !isCurrent() || !latest) return;
         if (authored?.action === "assist" && authored.assistance?.text?.trim() && Number.isFinite(Date.parse(authored.assistance.checkAt))) {
           if (!prior) store.saveControlResult(sequence, {text: JSON.stringify(authored), at: new Date().toISOString()});
-          const { text, nextStep, checkAt } = authored.assistance;
+          const { text, nextStep, expectedReply, blockingReason, checkAt } = authored.assistance;
           // Router supplies only the recipient binding; none of its draft text can reach the channel.
-          await this.#assist(latest, latest.source ?? source, { ...routing, ...(!routing.recipientRef && !routing.recipientName && { recipientRef: authored.assistance.recipientRef, recipientName: authored.assistance.recipientName }), text, nextStep, checkAt }, operation + ":assistance", traceId, source);
+          await this.#assist(latest, latest.source ?? source, { ...routing, ...(!routing.recipientRef && !routing.recipientName && { recipientRef: authored.assistance.recipientRef, recipientName: authored.assistance.recipientName }), text, nextStep, expectedReply, blockingReason, checkAt }, operation + ":assistance", traceId, source);
         } else if (authored?.action === "reply" && authored.text?.trim()) {
           await this.#reply(source, requesterReadyText(authored.text), operation + ":reply", latest, false, undefined, traceId);
         } else {
@@ -1970,7 +1991,10 @@ export class CCApplication {
     const pending = this.ledger.recordReceipt({
       id: operation, taskId: task.id, source, outcome: deadline ? "unknown" : "failed", purpose: "assistance", recipientId,
       assistance: existing?.assistance ?? { channel, conversationId, nextStep: nextStep.trim(), checkAt: deadline,
-        requestedAt: new Date().toISOString(), ...(owner && {ownerRef}) }
+        requestedAt: new Date().toISOString(), requestText: text.trim(),
+        ...(request.expectedReply?.trim() && {expectedReply: request.expectedReply.trim()}),
+        ...(request.blockingReason?.trim() && {blockingReason: request.blockingReason.trim()}),
+        ...(request.recipientName?.trim() && {recipientName: request.recipientName.trim()}), ...(owner && {ownerRef}) }
     });
     if (pending.outcome !== "unknown") return;
     this.#event("channel.send", "Channel assistance send requested", "router", task.id, undefined,
@@ -2177,7 +2201,8 @@ export class CCApplication {
           this.ledger.recordReceipt(delivery, true);
           continue;
         }
-        if (!task.source || !this.channels.hasAdapter(task.source.channel)) continue;
+        const target = task.work?.resultRequest?.source ?? task.source;
+        if (!target || !this.channels.hasAdapter(target.channel)) continue;
       }
       const assistance = this.ledger.receipt(workEventId + ":assistance");
       if (assistance) receipts.push(assistance);
@@ -2207,10 +2232,21 @@ export class CCApplication {
       if (this.#routerId) this.ledger.record(task.id, {kind:"link-session",role:"router",sessionId:this.#routerId});
       onStarted?.();
       let progressRequest = inheritedProgressRequest;
+      let resultRequest = current.work?.resultRequest;
+      let latestRequesterSequence = resultRequest?.sequence ?? 0;
       const noteProgressRequest = (entry: InboxEntry) => {
         const source = sourceOf(entry);
         if (current.source && inConversation(current.source, source) && entry.message.kind === "message" && !entry.message.own &&
           (!progressRequest || entry.sequence > progressRequest.sequence)) progressRequest = { source, sequence: entry.sequence };
+        // A direct continuation by the original requester can occur in another conversation.
+        // An unrelated speaker or a helper cannot redirect final delivery.
+        const original = current.source && this.#observedRecipient(current.source);
+        if (original && current.source && source.channel === current.source.channel && !entry.message.own &&
+            entry.message.kind === "message" && entry.message.senderId === original.senderId && entry.sequence > latestRequesterSequence) {
+          latestRequesterSequence = entry.sequence;
+          if (inConversation(current.source, source)) resultRequest = undefined;
+          else if (current.resultDelivery?.kind !== "artifact") resultRequest = { source, sequence: entry.sequence };
+        }
       };
       let workResult: RoleResult;
       const workEventId = randomUUID();
@@ -2222,7 +2258,7 @@ export class CCApplication {
         this.ledger.record(task.id, {kind:"link-session",role:"work",sessionId:result.sessionId});
         completed = this.ledger.record(task.id, {id:workEventId, kind:"work-complete", sessionId:result.sessionId,
           ...workCompletion(result.text, verified), instruction, memoryEvidence:result.memoryEvidence,
-          permissionDenials:result.permissionDenials, progressRequest, transcriptEntryId:result.transcriptEntryId});
+          permissionDenials:result.permissionDenials, progressRequest, resultRequest, transcriptEntryId:result.transcriptEntryId});
         this.#event("work.recorded", "Work result persisted", "work", task.id, undefined, {id:"work:" + workEventId, traceId});
       };
       try {
@@ -2423,7 +2459,13 @@ export class CCApplication {
         undefined, undefined, [], undefined, work.progressRequest);
       return;
     }
-    const source = judged.source;
+    const bound = work.resultRequest;
+    const directTarget = bound && readSource(bound.source);
+    const source = bound ? directTarget?.sequence === bound.sequence ? bound.source : undefined : judged.source;
+    if (bound && !source) {
+      this.ledger.record(task.id, {kind:"interrupted",reason:"delivery-failed",detail:"The current requester message is unavailable; do not deliver to an older conversation."});
+      return;
+    }
     const progressEntry = (task: Task) => {
       const request = work.progressRequest;
       if (!request || !task.source || !inConversation(task.source, request.source) ||
@@ -2537,7 +2579,7 @@ export class CCApplication {
     if (!approvedDelivery && !recordedDecision) this.ledger.record(task.id, {kind:"review-disposition", workEventId:work.eventId, reviewId, requirements, decision:delivery});
     const mode = latest.resultDelivery?.kind;
     const wantsFile = mode === "artifact" || (!mode && delivery.artifact !== undefined);
-    if (delivery.action === "reply" && task.source && (delivery.text || wantsFile)) {
+    if (delivery.action === "reply" && source && (delivery.text || wantsFile)) {
       const reviewed = latest.review.artifact;
       const currentWorkFile = reviewed && work.artifact?.name === reviewed.name && work.artifact.kind === reviewed.kind;
       const file = wantsFile && reviewed && (!mode || currentWorkFile) ? await this.#artifact(task.id, reviewed) : undefined;
@@ -2550,7 +2592,7 @@ export class CCApplication {
         this.#event("work.artifact", detail, "work", task.id, undefined, { state: "failed", traceId });
         return;
       }
-      if (!this.channels.hasAdapter(task.source.channel)) {
+      if (!this.channels.hasAdapter(source.channel)) {
         const id = unavailableDeliveryChannelEventId(work.eventId);
         const detail = "The original delivery channel is not configured. No send was attempted; the approved result is retained.";
         this.ledger.record(task.id, { id, kind: "interrupted", reason: "delivery-failed", detail });
@@ -2559,7 +2601,7 @@ export class CCApplication {
       }
       const externalText = requesterReadyText(delivery.text ?? "");
       if (!attach && !externalText) return;
-      const receipt = await this.#reply(task.source, externalText, deliveryId, current, true, attach ? file : undefined, traceId);
+      const receipt = await this.#reply(source, externalText, deliveryId, current, true, attach ? file : undefined, traceId);
       const after = this.ledger.task(task.id), confirmed = this.ledger.receipt(receipt.id);
       if (receipt.state === "sent" && after?.phase === "completed" && after.work?.eventId === work.eventId &&
           after.review?.accepted === true && confirmed && deliveryFulfillsRequest(after, confirmed))
@@ -2569,7 +2611,7 @@ export class CCApplication {
         undefined, undefined, [], undefined, work.progressRequest);
     } else if (delivery.action === "close") {
       const blockedReport = formatBlockedReply(delivery);
-      if (blockedReport) await this.#reportAssistanceBlocker(latest, blockedReport, work.eventId, traceId, delivery.instruction, delivery.blockedOwnerRef);
+      if (blockedReport) await this.#reportAssistanceBlocker(latest, blockedReport, work.eventId, traceId, delivery.instruction, delivery.blockedOwnerRef, undefined, bound?.source);
       else this.ledger.record(task.id, {kind:"close",reason:delivery.instruction ?? delivery.text ?? "Internal work complete"});
     } else if (delivery.action === "follow_up" && delivery.followUp) {
       const updated = this.ledger.record(task.id, {kind:"follow-up",plan:this.ledger.resolveFollowUp(task.id, delivery.followUp)});

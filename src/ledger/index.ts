@@ -758,6 +758,7 @@ export class TaskLedger {
           ...(event.memoryEvidence && { memoryEvidence: event.memoryEvidence }),
           ...(event.permissionDenials?.length && { permissionDenials: event.permissionDenials }),
           ...(event.progressRequest && { progressRequest: event.progressRequest }),
+          ...(event.resultRequest && { resultRequest: event.resultRequest }),
           ...(event.transcriptEntryId && { transcriptEntryId: event.transcriptEntryId }), at };
         task.review = undefined;
         task.interruption = undefined;

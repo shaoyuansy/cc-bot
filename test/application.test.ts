@@ -1621,3 +1621,24 @@ test("an account question and context from another sender never auto-start a log
   f.channels.receive(message("no-matching-context","用我的账号试试登录"));await f.app.poll();await f.app.waitForWork();
   assert.equal(questions,1);assert.equal(leads,0);assert.equal(f.ledger.tasks().length,1);
 });
+
+for (const sameSender of [true,false]) test("final delivery follows the original requester's cross-room continuation: "+sameSender,async t=>{
+ const initial=message("original-in-old-room","Start the fixture");
+ const fresh={...message("continue-in-new-room","Continue this fixture"),conversationId:"new-room",senderId:sameSender?initial.senderId:"different-sender"};
+ const f=await fixture(t,async({role,resume},turn)=>{
+   if(role==="router")return result("router","",turn.message===fresh.text?{action:"work",taskId:"continued-task",instruction:fresh.text}:{action:"ignore"});
+   assert.equal(role,"work");assert.equal(resume,"existing-lead");
+   return result("existing-lead","Checked.\n<lead-verified>fixture checked</lead-verified>");
+ });
+ const source={channel:initial.channel,conversationId:initial.conversationId,messageId:initial.messageId};
+ f.channels.receive(initial);await f.app.poll();
+ f.ledger.createTask({id:"continued-task",title:"Fixture",source});
+ f.ledger.record("continued-task",{kind:"link-session",role:"work",sessionId:"existing-lead"});
+ f.ledger.record("continued-task",{kind:"close",reason:"Earlier work done"});
+ f.channels.receive(fresh);await f.app.poll();await f.app.waitForWork();
+ assert.equal(f.sent.length,1);
+ assert.equal(f.sent[0]?.conversationId,sameSender?fresh.conversationId:source.conversationId);
+ assert.equal(f.sent[0]?.replyTo,sameSender?fresh.messageId:source.messageId);
+ assert.deepEqual(f.ledger.task("continued-task")?.source,source,"old source is kept as history, not overwritten");
+ assert.equal(f.ledger.task("continued-task")?.phase,"delivered");
+});
