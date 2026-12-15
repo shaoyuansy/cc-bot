@@ -44,6 +44,10 @@ const materialDir = (dataDir: string) => join(dataDir, "console-materials");
 export function createWebChannel(store: ChannelStore, dataDir: string): ChannelAdapter {
   return {
     id: webChannel,
+    privateRecipient(recipientId, conversationId) {
+      if (recipientId === "console-operator" && conversationId === webRoom)
+        return { channel: webChannel, conversationId, recipientId };
+    },
     receiveResource({ channel, conversationId, messageId, attachment }) {
       const row = store.message(channel, conversationId, messageId, true);
       if (channel !== webChannel || conversationId !== webRoom || !row?.message.attachments?.some(x => x.id === attachment.id))

@@ -118,6 +118,11 @@ export class ChannelGateway {
     return receipt;
   }
 
+  privateRecipient(channel: string, recipientId: string, preferredConversationId: string): AssistanceRecipient | undefined {
+    const target = this.#adapters.get(channel)?.privateRecipient?.(recipientId, preferredConversationId);
+    return target?.channel === channel && target.recipientId === recipientId && target.conversationId ? target : undefined;
+  }
+
   async resolveDirectAssistanceRecipient(channel: string, name: string): Promise<AssistanceRecipient | undefined> {
     const target = await this.#adapters.get(channel)?.resolveDirectAssistanceRecipient?.(name, this.#signal);
     return target?.channel === channel && target.conversationId.trim() && target.recipientId.trim() ? target : undefined;

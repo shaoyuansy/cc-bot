@@ -57,6 +57,7 @@ const providerAvailability = (error: string | undefined, status?: number | null)
 };
 
 const nativePeerWaitMs = 30_000;
+const maxStandaloneDrainMs = 15 * 60_000;
 
 type ActiveSupplement = {
   reference: string;
@@ -89,6 +90,16 @@ export function openRoleRunner(options: RoleRunOptions) {
   let pending: Pending | undefined;
   let closed: RoleRunError | undefined;
   let sessionId = options.resume;
+  const standalone = new Map<string, string | undefined>();
+  let standaloneDrain: ReturnType<typeof setTimeout> | undefined;
+  let completedTurn = false;
+
+  function closeNow() {
+    clearTimeout(standaloneDrain);
+    standaloneDrain = undefined;
+    if (!closed) end(new RoleRunError("session-closed", undefined, sessionId));
+    handle.close();
+  }
 
   function take() {
     const turn = pending;
@@ -125,6 +136,16 @@ export function openRoleRunner(options: RoleRunOptions) {
         if (event.type === "system" && event.subtype === "init") {
           sessionId = event.session_id;
           turn?.nativeWakePending?.clear();
+        }
+        if (event.type === "system" && event.subtype === "task_notification" && standalone.has(event.task_id)) {
+          const runId = standalone.get(event.task_id);
+          if (!runId || !event.run_id || runId === event.run_id) {
+            standalone.delete(event.task_id);
+            if (standaloneDrain && !standalone.size) {
+              closeNow();
+              return;
+            }
+          }
         }
         if (!turn) continue;
         if (turn.peer && !turn.peer.received) {
@@ -197,10 +218,14 @@ export function openRoleRunner(options: RoleRunOptions) {
           if (parallel || event.is_backgrounded !== true) turn.dependencies.set(event.task_id, {
             runId: event.run_id, parallel, wakesRole: parallel && event.is_backgrounded !== false
           });
+          else if (!event.ambient) standalone.set(event.task_id, event.run_id);
         }
         if (event.type === "system" && event.subtype === "task_updated" && event.patch.is_backgrounded === true) {
           const task = turn.dependencies.get(event.task_id);
-          if (task && !task.parallel && (!task.runId || !event.run_id || task.runId === event.run_id)) turn.dependencies.delete(event.task_id);
+          if (task && !task.parallel && (!task.runId || !event.run_id || task.runId === event.run_id)) {
+            turn.dependencies.delete(event.task_id);
+            standalone.set(event.task_id, event.run_id ?? task.runId);
+          }
         }
         if (event.type === "system" && event.subtype === "task_notification") {
           const task = turn.dependencies.get(event.task_id);
@@ -227,6 +252,7 @@ export function openRoleRunner(options: RoleRunOptions) {
         if (turn.dependencies.size || turn.nativeWakePending?.size) continue;
         const deniedTools = new Map<string, number>();
         for (const tool of turn.permissionDenials?.values() ?? []) deniedTools.set(tool, (deniedTools.get(tool) ?? 0) + 1);
+        completedTurn = true;
         const result: RoleResult = {
           ...(deniedTools.size && { permissionDenials: [...deniedTools].map(([tool, count]) => ({ tool, count })) }),
           sessionId: event.session_id, output: event.structured_output, text: event.result,
@@ -255,6 +281,8 @@ export function openRoleRunner(options: RoleRunOptions) {
         options.abortController?.signal.aborted ? "session-cancelled" : "session-disconnected",
         options.abortController?.signal.aborted ? undefined : providerAvailability(pending?.error), sessionId
       ));
+    } finally {
+      clearTimeout(standaloneDrain);
     }
   };
   const done = consume();
@@ -263,6 +291,7 @@ export function openRoleRunner(options: RoleRunOptions) {
     run(turn: Turn, observe?: Observer, inputId?: SDKUserMessage["uuid"]): Promise<RoleResult> {
       if (closed) return Promise.reject(closed);
       if (pending) return Promise.reject(new Error("A role turn is still running"));
+      completedTurn = false;
       return new Promise<RoleResult>((resolve, reject) => {
         pending = { start: performance.now(), dependencies: new Map(), observe, resolve, reject };
         handle.send(formatTurn(turn), false, inputId);
@@ -342,8 +371,26 @@ export function openRoleRunner(options: RoleRunOptions) {
     },
     initialization: () => handle.session.initializationResult(),
     async close() {
-      if (!closed) end(new RoleRunError("session-closed", undefined, sessionId));
-      handle.close();
+      closeNow();
+      await done;
+    },
+    finishStandaloneBy(deadline?: string) {
+      if (!standaloneDrain) return;
+      const remaining = deadline ? Date.parse(deadline) - Date.now() : 0;
+      if (!(remaining > 0)) { closeNow(); return; }
+      clearTimeout(standaloneDrain);
+      standaloneDrain = setTimeout(closeNow, Math.min(remaining, maxStandaloneDrainMs));
+      standaloneDrain.unref();
+    },
+    async closeAfterTurn() {
+      if (options.role === "work" && completedTurn && !closed && standalone.size && !options.abortController?.signal.aborted) {
+        // Keep only the native owner of standalone operations alive, not the caller
+        // that must persist/review the completed turn. Shutdown still aborts the SDK.
+        standaloneDrain ??= setTimeout(closeNow, maxStandaloneDrainMs);
+        standaloneDrain.unref();
+        return;
+      }
+      closeNow();
       await done;
     }
   };
@@ -384,5 +431,5 @@ export async function runRole(options: RoleRunOptions, turn: Turn, onEvent?: Obs
       }
       onEvent?.(event, readContext);
     });
-  }, () => runner.close(), onResult);
+  }, () => runner.closeAfterTurn(), onResult);
 }

@@ -34,13 +34,17 @@ test("official SDK executes the Work Bash call with no interactive approvals", {
 });
 
 test("a completed SDK turn persists its result without joining a background Bash command", { timeout: 25000 }, async (t) => {
+  let signalFile: string;
+  let markerFile: string;
   const f = await fixture(t, (_, n) => n === 1
     ? { type: "tool_use", id: "toolu_background_bash", name: "Bash", input: {
-        command: 'cd ../.. && node -e "setTimeout(() => {}, 12000)"',
+        command: `cd ../.. && node -e "const fs=require('node:fs'), s=Buffer.from('${Buffer.from(signalFile).toString("hex")}','hex').toString(), m=Buffer.from('${Buffer.from(markerFile).toString("hex")}','hex').toString();const t=setInterval(()=>{if(fs.existsSync(s)){fs.writeFileSync(m,'done');clearInterval(t)}},100);setTimeout(()=>clearInterval(t),12000)"`,
         run_in_background: true,
         description: "Run a harmless background fixture"
       } }
     : { type: "text", text: "Background operation started; confirmation is pending." });
+  signalFile = join(f.dataDir, "fixture-confirmed");
+  markerFile = join(f.dataDir, "fixture-finished");
   const { runRole } = await import("../src/role-runner.ts");
   const controller = new AbortController();
   t.after(() => controller.abort());
@@ -61,6 +65,14 @@ test("a completed SDK turn persists its result without joining a background Bash
   });
   assert.equal(result.text, "Background operation started; confirmation is pending.");
   assert.equal(persisted, result.text);
+  await writeFile(signalFile, "approved");
+  const { setTimeout: delay } = await import("node:timers/promises");
+  const until = Date.now() + 2500;
+  while (Date.now() < until) {
+    if (await readFile(markerFile, "utf8").catch(() => "") === "done") return;
+    await delay(50);
+  }
+  assert.fail("A standalone operation with an actionable handoff must still be able to finish after the model result.");
 });
 
 test("Lead can stop its own non-actionable background attempt and report the missing handoff", { timeout: 25000 }, async (t) => {
