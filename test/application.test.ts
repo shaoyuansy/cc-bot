@@ -2514,12 +2514,44 @@ test("two review rejections on unchanged requirements turn into a Lead dispositi
   assert.equal(executions,2);
 });
 
+test("progress review returns its concrete finding to the original Lead instead of dropping the question", async t => {
+  let drafts=0, reviews=0;
+  const f=await fixture(t,async(o,turn)=>{
+    if(o.role==="router") return result("router","",{action:"task_progress",taskId:"progress-retry"});
+    assert.equal(o.role,"work");
+    assert.equal(o.resume,"progress-lead");
+    assert.equal(o.readOnlyProgress,true);
+    if (++drafts === 1) return result("progress-lead","It worked.");
+    assert.ok(turn.currentFacts?.some(fact=>fact.includes("Distinguish the two attempts.")));
+    return result("progress-lead","The first attempt worked. The later check did not identify the current account.");
+  },undefined,undefined,undefined,async(_,turn)=>{
+    assert.ok(turn.currentFacts?.includes("Reply purpose: round-status"));
+    if (++reviews === 1) return result("replies","",{accepted:false,text:"",reason:"Distinguish the two attempts."});
+    return result("replies","",{accepted:true,text:turn.message,reason:"Accurate recorded status."});
+  });
+  const original=message("initial","Verify the client");
+  f.ledger.createTask({id:"progress-retry",title:"Verify client",source:original});
+  f.ledger.record("progress-retry",{kind:"link-session",role:"work",sessionId:"progress-lead"});
+  f.channels.receive(message("question","Did it work?","initial"));
+  await f.app.poll(); await f.app.waitForControl();
+  assert.equal(reviews,2);
+  assert.equal(f.sent.length,1);
+  assert.equal(f.sent[0]?.replyTo,"question");
+  assert.equal(f.ledger.task("progress-retry")?.phase,"queued");
+});
+
 test("an unfinished operation can send its approved blocker without claiming final delivery",async t=>{
+  let executions=0, decisions=0;
   const report = "The client answers, but its output does not identify the signed-in account.";
   const f=await fixture(t,async(o,turn)=>{
     if(o.role==="router")return result("router","",{action:"work",title:"Verify login",instruction:"Verify current account",operationGoal:"verified"});
     if(o.role==="review")return result("review","",{accepted:true,finalApproved:false,reason:"Only an authenticated endpoint was checked."});
-    if(o.readOnlyProgress)return result("lead","",{action:"reply",text:report});
+    if(o.readOnlyProgress) {
+      if (++decisions === 1) return result("lead","",{action:"reply",text:report});
+      assert.ok(turn.currentFacts?.some(fact=>fact.includes("already reached")));
+      return result("lead","",{action:"close",instruction:"Account identity was not observable."});
+    }
+    executions++;
     return result("lead","The endpoint responded; account identity unavailable.");
   },undefined,undefined,undefined,async(_,turn)=>result("reply-review","",{accepted:true,text:turn.message,reason:"Truthful interim reply."}));
   f.channels.receive(message("nonfinal-reply","Verify the current login."));
@@ -2529,6 +2561,12 @@ test("an unfinished operation can send its approved blocker without claiming fin
   assert.equal(task.delivery,undefined);
   assert.equal(task.review?.finalApproved,false);
   assert.equal(f.sent.filter(r=>r.text===report).length,1);
+  assert.equal(task.interruption?.reason,"review-decision-missing");
+  await f.app.patrol(new Date(Date.now()+60_000).toISOString());
+  assert.equal(f.ledger.task(task.id)?.phase,"closed");
+  assert.equal(f.ledger.task(task.id)?.closure?.reason,"Account identity was not observable.");
+  assert.equal(f.sent.filter(r=>r.text===report).length,1);
+  assert.equal(executions,1);
 });
 
 test("a verified client workflow is learned even if Lead omitted the marker and the task result is rejected",async t=>{

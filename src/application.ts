@@ -302,7 +302,7 @@ const replyJudgment = "Read the current message, cited context and prior outcome
 const dispatchGuide = [
   replyJudgment, focusedReplyGuide, userAuthorizationGuide,
   "Use authorized history when an older missing part of the conversation matters. Resolve references across recent messages or attachments. Ask one focused question only when the target remains unclear.",
-  "Assign one whole matter to its original Lead. For an explicit request to execute now, select work with taskId and a concrete outcome. Use task_message for ambiguous updates, and task_progress for progress. When new context resolves an earlier blocker, continue the original task. A changed goal can include updatedTitle for the same task; an update without a changed goal keeps its title.",
+  "Assign one whole matter to its original Lead. For an explicit request to execute now, select work with taskId and a concrete outcome. Use task_message when the Lead needs to decide whether to perform a fresh check of a live state or interpret an ambiguous update; use task_progress only to summarize recorded progress. A request to verify the current state is not a request to repeat the original operation. When new context resolves an earlier blocker, continue the original task. A changed goal can include updatedTitle for the same task; an update without a changed goal keeps its title.",
   "Use Control for missing recorded facts, task discovery, channel history or authorized task administration, not for a decision you can make. Use controlChecks in parallel for independent evidence. Set channelHistory to the requested window and the conversation; use Beijing time unless specified. For an explicit retry after denied access, use control with runtimeAccess true to check current access.",
   "When asked to stop existing work, close the matching tasks without claiming delivery. For correction or recall use the recorded channel receipt. Set resultDelivery only for a direct request to change form; match a task across channels, but use the current authorized audience for replies.",
   "For new tasks give a short, natural acceptance and a rough completion estimate when supported by the scope. For known progress and updates, answer the actual question instead of issuing a new acceptance. Name a person only when useful.",
@@ -350,6 +350,10 @@ const wasRefused = (error: unknown) => error instanceof RoleRunError && error.co
 const requestRejectedCode = "http-400";
 const requestRejected = (error: unknown) => error instanceof RoleRunError && error.code === requestRejectedCode;
 const requestStopped = (error: unknown) => wasRefused(error) || requestRejected(error);
+class ReplyDraftRejected extends RoleRunError {
+  readonly finding: string;
+  constructor(finding: string) { super("reply-review-rejected"); this.finding = finding; }
+}
 const replyReviewRejected = (error: unknown) => error instanceof RoleRunError && error.code === "reply-review-rejected";
 const controlRelayReceived = Symbol("control relay received");
 const inConversation = (a: Pick<SourceRef, "channel" | "conversationId">, b: SourceRef) =>
@@ -595,18 +599,28 @@ export class CCApplication {
             await this.#reply(source, "请引用当前会话中的任务消息，我再帮你核对进度。", operation + ":reply", undefined, false, undefined, traceId);
             return acknowledge();
           }
-          const response = await this.#role("work", {
-            task: task.id,
-            objective: "As the task Lead, answer the current progress question. This is a read-only status turn, not an instruction to execute, review, change or close the task. Return only the requester-facing text for Router to relay. " + progressReplyGuide,
-            message: entry.message.text,
-            currentFacts: this.#progressFacts(task, source),
-            history: this.#sourceHistory(entry),
-            citations: [reference]
-          }, { resume: task.sessions.work, taskId: task.id, traceId, workSource: source, readOnlyProgress: true });
-          const text = requesterReadyText(workCompletion(response.text, false).result);
-          if (!text) throw new Error("The task Lead returned no progress answer.");
-          if (!original()) return acknowledge();
-          await this.#reply(source, text, operation + ":reply", task, false, undefined, traceId, undefined, undefined, false, false, undefined, false, task);
+          const answer = async (revision?: string) => {
+            const response = await this.#role("work", {
+              task: task.id,
+              objective: "As the task Lead, answer the current progress question from recorded facts. This is not execution or final delivery. Distinguish a previously observed outcome, the latest attempt and whether a fresh check actually ran. " + progressReplyGuide,
+              message: entry.message.text,
+              currentFacts: [...this.#progressFacts(task, source), ...(revision ? [revision] : [])],
+              history: this.#sourceHistory(entry),
+              citations: [reference]
+            }, { resume: task.sessions.work, taskId: task.id, traceId, workSource: source, readOnlyProgress: true });
+            const text = requesterReadyText(workCompletion(response.text, false).result);
+            if (!text) throw new Error("The task Lead returned no progress answer.");
+            if (!original()) return;
+            await this.#reply(source, text, operation + ":reply", task, false, undefined, traceId, undefined, undefined, false, false,
+              ["This answers a direct progress question from the recorded facts. It is not final delivery. Preserve the distinction between a historical success, a later attempt and current state; do not reject a truthful status merely because fresh verification would require a separate action."],
+              false, task, true);
+          };
+          try { await answer(); }
+          catch (error) {
+            if (!replyReviewRejected(error) || !original()) throw error;
+            await answer("Reply Review rejected the first draft. Address the specific finding without inventing facts: " +
+              (error instanceof ReplyDraftRejected ? error.finding : "the reviewer could not approve the prior draft"));
+          }
           acknowledge();
         } catch (error) { failure = error; }
       }, true);
@@ -956,7 +970,10 @@ export class CCApplication {
       if (this.#inFlight.has(task.id)) return;
       const pending = task;
       await this.#trackWork(pending.id, async () => {
-        if (this.#available() && this.ledger.currentDueTask(notice)) await this.#finishWork(pending, notice.id);
+        if (this.#available() && this.ledger.currentDueTask(notice)) {
+          await this.#finishWork(pending, notice.id);
+          this.#stopUnchangedPatrol(notice, pending);
+        }
       });
       return notice;
     }
@@ -3184,8 +3201,15 @@ export class CCApplication {
     const saved = judged.reviewDisposition;
     const sameDisposition = saved?.workEventId === work.eventId && saved.reviewId === reviewId;
     if (sameDisposition && saved.requirements !== requirements) { staleReview(); return; }
-    const recordedDecision = sameDisposition ? saved.decision : undefined;
-    const delivery = approvedDelivery ?? recordedDecision ?? await askDisposition(deliveryTurn, handoff).then(async decision => {
+    const roundOutcomeId = work.eventId + ":round-outcome";
+    const roundOutcomeSent = this.channels.store.receipt(roundOutcomeId)?.state === "sent";
+    const needsNextDecision = verdict.finalApproved === false && sameDisposition && saved.decision.action === "reply" && roundOutcomeSent;
+    const recordedDecision = sameDisposition && !needsNextDecision ? saved.decision : undefined;
+    const decisionTurn = needsNextDecision ? {
+      ...deliveryTurn,
+      currentFacts: [...deliveryTurn.currentFacts ?? [], "The interim update already reached its recipient. Do not resend it. Decide what happens to the task: continue only with a real next action, wait only with a concrete dependency and check time, otherwise choose close. If that same blocker already reached the intended recipient and there is nothing new to say, close without drafting a duplicate message."]
+    } : deliveryTurn;
+    const delivery = approvedDelivery ?? recordedDecision ?? await askDisposition(decisionTurn, handoff).then(async decision => {
       // A fresh requirement may arrive while the old disposition model is running.
       // Do not let the superseded result queue another Control or Lead turn ahead of it.
       if (!currentResult()) return;
@@ -3202,7 +3226,7 @@ export class CCApplication {
         handoff: verdict.finalApproved === false ? {taskId:task.id,sessionId:work.sessionId,from:"work"} : undefined });
       if (!currentResult()) return;
       return askDisposition({
-        ...deliveryTurn,
+        ...decisionTurn,
         objective: deliveryTurn.objective + " With Control's lookup complete, decide the final disposition using the recorded delivery state.",
         evidence: [...deliveryTurn.evidence ?? [], "Control lookup: " + checked.text]
       }, {taskId:task.id,sessionId:checked.sessionId,from:"control"});
@@ -3225,7 +3249,7 @@ export class CCApplication {
     });
     const latest = currentResult();
     if (!latest?.review?.accepted || (latest.review.eventId ?? work.eventId + ":legacy-review:" + latest.review.at) !== reviewId) return;
-    if (!delivery || !actionable(delivery)) {
+    if (!delivery || !actionable(delivery) || (needsNextDecision && delivery.action === "reply")) {
       if (!this.#available() || this.#deferredReviews.get(task.id) === work.eventId) return;
       const detail = "No next action was recorded for the reviewed result.";
       this.ledger.record(task.id, { id: work.eventId + ":review-decision-missing", kind: "interrupted", reason: "review-decision-missing", detail });
@@ -3238,8 +3262,12 @@ export class CCApplication {
     if (delivery.action === "reply" && source && verdict.finalApproved === false) {
       const text = requesterReadyText(delivery.text ?? "");
       if (text) {
-        await this.#reply(source,text,work.eventId + ":round-outcome",latest,false,undefined,traceId,undefined,undefined,false,false,
+        await this.#reply(source,text,roundOutcomeId,latest,false,undefined,traceId,undefined,undefined,false,false,
           ["Current independently reviewed round: " + verdict.reason, "The Lead is reporting the current findings, not delivering a completed operation."],false,latest,true);
+        const current = currentResult();
+        if (current && !current.followUp && !current.interruption)
+          this.ledger.record(task.id, { id: work.eventId + ":review-decision-missing", kind:"interrupted",
+            reason:"review-decision-missing", detail:"The Lead reported this round, but the task still needs a next action or closure." });
       }
       return;
     }
@@ -3274,6 +3302,10 @@ export class CCApplication {
       this.#startWork(judged, delivery.instruction, undefined, undefined, traceId,
         undefined, undefined, [], undefined, work.progressRequest, [], {workEventId:work.eventId, requirementEventId: judged.review?.requirementEventId});
     } else if (delivery.action === "close") {
+      if (needsNextDecision && !delivery.text?.trim() && !formatBlockedReply(delivery)) {
+        this.ledger.record(task.id,{kind:"close",reason:delivery.instruction?.trim() || verdict.reason || "Lead closed after reporting the blocker.",reportReceiptId:roundOutcomeId});
+        return;
+      }
       const blockedReport = delivery.text?.trim() || formatBlockedReply(delivery);
       if (blockedReport) await this.#reportAssistanceBlocker(latest, blockedReport, work.eventId, traceId, delivery.instruction, delivery.blockedOwnerRef, undefined, bound?.source, true, ["Current Lead result: " + work.result, "Independent outcome review: " + verdict.reason]);
       else this.ledger.record(task.id, {kind:"close",reason:delivery.instruction ?? delivery.text ?? "Internal work complete"});
@@ -3374,7 +3406,7 @@ export class CCApplication {
       this.#event("reply.review", detail, "review", task?.id, undefined, {state:"failed",traceId});
       if (task && purpose === "delivery" && this.ledger.task(task.id)?.candidateEventId)
         this.ledger.record(task.id,{kind:"interrupted",reason:"reply-review-rejected",detail});
-      throw new RoleRunError("reply-review-rejected");
+      throw new ReplyDraftRejected(detail);
     }
     this.#event("reply.review", "Reply text approved before sending", "review", task?.id, undefined, {state:"completed",traceId});
     return approved;
