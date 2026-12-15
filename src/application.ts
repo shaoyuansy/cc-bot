@@ -2561,16 +2561,29 @@ export class CCApplication {
     const reviewId = verdict.eventId ?? work.eventId + ":legacy-review:" + verdict.at;
     const handoff = { taskId: task.id, sessionId: verdict.sessionId };
     if (!verdict.accepted) {
-      if (judged.operationGoal && work.operation?.stage === "not-started" &&
-        !work.toolReceipts?.some(receipt => receipt.outcome === "tool-returned")) {
+      if (judged.operationGoal && work.operation?.stage === "not-started") {
         const events = this.ledger.events(task.id);
         const stalledRuns = new Set(events.flatMap(e => e.kind === "work-complete" && e.operation?.stage === "not-started" &&
-          !e.toolReceipts?.some(receipt => receipt.outcome === "tool-returned") ? [e.id] : []));
+          e.operation.nextOwner === work.operation?.nextOwner ? [e.id] : []));
+        // Successful diagnostics are not action progress. A new requirement, actual
+        // start, or change of who can advance the operation breaks this sequence.
         const repeated = events.filter(e => e.kind === "review" && !e.accepted && e.requirements === requirements &&
           e.workEventId && stalledRuns.has(e.workEventId)).length;
         if (repeated >= 2) {
           const latest = currentResult(true);
-          if (latest) this.ledger.record(task.id, {kind:"close", reason:work.operation.nextStep});
+          if (latest) {
+            const nextStep = work.operation.nextStep;
+            const lastInput = latest.requirementSources?.at(-1);
+            const boundOperatorInput = lastInput && readSource(lastInput)?.message.operatorTaskInput?.taskId === latest.id;
+            try {
+              await this.#reportAssistanceBlocker(latest,
+                "这一步还没启动。要继续，先解决这个卡点：" + nextStep,
+                work.eventId + ":no-operation-progress", traceId, nextStep, undefined, undefined,
+                boundOperatorInput ? lastInput : undefined);
+            } catch {
+              if (currentResult(true)) this.ledger.record(task.id, {kind:"close", reason:nextStep});
+            }
+          }
           return;
         }
       }

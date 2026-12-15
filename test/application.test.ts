@@ -32,7 +32,7 @@ const message = (messageId: string, text: string, replyTo?: string): InboundMess
 
 async function fixture(t: import("node:test").TestContext, run: ApplicationOptions["run"], readMessage?: ChannelAdapter["readMessage"],
   onSend?: (intent: SendIntent, ledger: TaskLedger) => void, recall?: ChannelAdapter["recall"],
-  replyReview?: NonNullable<ApplicationOptions["run"]>, privateRecipient?: ChannelAdapter["privateRecipient"]) {
+  replyReview?: NonNullable<ApplicationOptions["run"]>, privateRecipient?: ChannelAdapter["privateRecipient"], web = false) {
   const path = await mkdtemp(join(tmpdir(), "cc-app-"));
   const store = new ChannelStore(join(path, "channels.sqlite"));
   const ledger = new TaskLedger(join(path, "tasks.sqlite"));
@@ -56,7 +56,7 @@ async function fixture(t: import("node:test").TestContext, run: ApplicationOptio
       return { ...receipt, state: "sent", messageId: "confirmed-final" };
     }
   };
-  const channels = new ChannelGateway({ store, adapters: [adapter] });
+  const channels = new ChannelGateway({ store, adapters: [adapter, ...(web ? [{...adapter,id:"web"}] : [])] });
   const app = new CCApplication({ workspace: path, dataDir: path, ledger, channels, run: withReplyReview(run, replyReview) });
   t.after(async () => {
     store.close();
@@ -184,14 +184,16 @@ test("official user challenge survives the Lead/Review handoff: " + presentation
 test("a short input on an explicitly selected operation reaches its original Lead, not Router", async t=>{
   let routerCalls=0;
   let workCalls=0;
-  const f=await fixture(t,async(options,turn)=>{
+  const f=await fixture(t,async(options,turn,observe)=>{
     if(options.role==="router"){routerCalls++;return result("router","",{action:"reply",text:"I did not start it."});}
     if(options.role==="review")return result("review","",{accepted:false,reason:"This draft contains no new evidence.",finalApproved:false});
     assert.equal(turn.message,"登录 Example");
     assert.equal(options.resume,"original-lead");
     workCalls++;
+    observe?.({type:"assistant",message:{content:[{type:"tool_use",id:"read-docs",name:"Read"}]}} as SDKMessage);
+    observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:"read-docs",content:"Same documentation; nothing launched."}]}} as SDKMessage);
     return result("original-lead",'Missing the official confirmation route.\n<operation-checkpoint>{"stage":"not-started","nextOwner":"lead","nextStep":"Identify an approved confirmation route."}</operation-checkpoint>');
-  });
+  },undefined,undefined,undefined,undefined,undefined,true);
   const origin=message("operation-original","Use my own account.");
   f.ledger.createTask({id:"selected-operation",title:"Verify Example CLI",source:{channel:origin.channel,conversationId:origin.conversationId,messageId:origin.messageId}});
   f.ledger.record("selected-operation",{kind:"operation-goal",goal:"verified"});
@@ -204,6 +206,8 @@ test("a short input on an explicitly selected operation reaches its original Lea
   assert.equal(f.ledger.tasks().length,1);
   assert.equal(f.ledger.task("selected-operation")?.phase,"closed");
   assert.equal(f.ledger.task("selected-operation")?.closure?.reason,"Identify an approved confirmation route.");
+  assert.equal(f.sent.filter(msg => msg.text.includes("Identify an approved confirmation route.")).length,1);
+  assert.equal(f.sent.find(msg => msg.text.includes("Identify an approved confirmation route."))?.channel,"web");
 });
 
 test("channel → Router → Work → review → original Work → confirmed delivery", async t => {
