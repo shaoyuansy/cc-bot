@@ -1523,12 +1523,12 @@ test("a confirmed newer reply deadline cancels an estimate update already being 
   assert.equal(f.ledger.nextEstimateDue(),undefined);
 });
 
-for (const supported of [true, false]) test("explicit authorization resumes the original task and distinguishes the platform grant: " + supported, async t => {
+for (const supported of [true, false]) test("explicit authorization resumes the original task with the account holder's official sign-in: " + supported, async t => {
   const question="自己的账号能不能给这次查询授权？";
-  const authorize="我同意走官方授权，继续查这次的问题。";
+  const authorize="用我的账号继续这次只读查询，我自己确认登录。";
   const response=supported
-    ? "有正式的只读授权入口，你在平台上确认就行。"
-    : "现在这个登录只会在运行机器留下个人会话，缺的是给 Bot 的只读授权。";
+    ? "用你的账号就行，你在平台上确认登录后，我接着查。"
+    : "你的账号可以用，但这个环境没有你能确认登录的终端。";
   let workRuns=0;
   const f=await fixture(t,async(options,turn)=>{
     if(options.role==="router"){
@@ -1536,13 +1536,16 @@ for (const supported of [true, false]) test("explicit authorization resumes the 
       assert.match(options.guidance??"",/continue the same task and check the provider-supported flow/i);
       if(turn.message===question)return result("router","",{action:"reply",text:"先看平台能不能给这次查询单独授权。"});
       assert.equal(turn.message,authorize);
-      return result("router","",{action:"work",taskId:"existing-authorization",instruction:"Verify whether an official scoped grant exists for this request"});
+      return result("router","",{action:"work",taskId:"existing-authorization",instruction:"Prepare the official sign-in for the verified requester's account"});
     }
     assert.equal(options.role,"work");
     assert.equal(options.resume,"original-lead");
     assert.equal(turn.task,"existing-authorization");
     assert.equal(turn.message,authorize);
-    assert.match(options.guidance??"",/only a platform-approved delegated or Bot identity for automated access/i);
+    assert.match(options.guidance??"",/prefer that identity/i);
+    assert.match(options.guidance??"",/account holder personally complete login and verification/i);
+    assert.match(options.guidance??"",/separate Bot account or delegated grant is not a prerequisite/i);
+    assert.match(options.guidance??"",/do not work around the provider's verification/i);
     assert.match(options.guidance??"",/no local connections or retained production connection configuration/i);
     assert.match(options.guidance??"",/do not invent a link, completed approval, or verified access/i);
     workRuns++;
