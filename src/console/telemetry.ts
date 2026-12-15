@@ -86,7 +86,7 @@ export function projectTiming(events: readonly ConsoleEvent[]) {
     traces: [...traces].map(([traceId, rows]) => {
       const stages = rows.slice().reverse().sort((a, b) => a.at.localeCompare(b.at));
       const inbox = stages.find(event => event.kind === "channel.inbox");
-      const confirmed = stages.findLast(event => ["channel.reply", "channel.delivery"].includes(event.kind) && event.state === "completed");
+      const confirmed = stages.findLast(event => ["channel.reply", "channel.delivery", "channel.assistance"].includes(event.kind) && event.state === "completed");
       const elapsed = confirmed && inbox ? Date.parse(confirmed.at) - Date.parse(inbox.at) : undefined;
       return {
         traceId, confirmedAfterInboxMs: elapsed !== undefined && elapsed >= 0 ? elapsed : undefined,
@@ -99,7 +99,7 @@ export function projectTiming(events: readonly ConsoleEvent[]) {
 
 const traceStages = [
   "channel.received", "channel.inbox", "router.handoff", "router.queue", "router.resources", "role.start", "role.complete",
-  "control.handoff", "work.handoff", "work.recorded", "peer.relay", "peer.received", "peer.complete", "review.input.received", "review.rework.received", "review.return.received",
+  "control.handoff", "work.handoff", "work.recorded", "peer.relay", "peer.received", "peer.complete", "review.input.received", "review.rework.received", "review.return.received", "router.delivery.received",
   "model.request", "model.response", "model.first-content", "model.tool-arguments", "model.end", "channel.send", "channel.ack",
   "channel.reply", "channel.delivery", "channel.assistance"
 ];

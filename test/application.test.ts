@@ -585,7 +585,7 @@ test("review failure preserves the task and notifies the original Lead without d
   assert.equal(await f.app.poll(), 0);
   assert.equal(f.ledger.nextDue()?.id, notice?.id, "Ignoring a missing review must not consume the breakpoint");
   assert.deepEqual(workRuns, [undefined]);
-  assert.equal(reviewRuns, 1);
+  assert.equal(reviewRuns, 2, "retry only the native handoff; never retry execution");
 });
 
 test("missing old Bot quote is read in its original room, used to find the continuation, and never enqueued", async t => {
