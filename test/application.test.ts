@@ -2485,3 +2485,48 @@ test("a recall while Router is deciding does not launch the withdrawn request", 
   assert.equal(works, 0);
   assert.equal(f.ledger.tasks().length, 0);
 });
+
+test("two review rejections on unchanged requirements turn into a Lead disposition, not another execution", async t => {
+  let executions=0,judgments=0,decisions=0;
+  const closeText="The current client answers, but it does not show which account signed in.";
+  const f=await fixture(t,async(o,turn)=>{
+    if(o.role==="router")return result("router","",{action:"work",title:"Verify client",instruction:"Check the account."});
+    if(o.role==="review"){
+      judgments++;
+      return result("review","",{accepted:false,finalApproved:false,reason:"No account identity in the provider output."});
+    }
+    if(o.readOnlyProgress && turn.objective.includes("another automatic retry")){
+      decisions++;
+      return result("lead","",{action:"close",text:closeText});
+    }
+    if(o.role==="work") { executions++;return result("lead","The client responded without an account name."); }
+    throw Error("Unexpected role");
+  },undefined,undefined,undefined,async(_,turn)=>result("reply-review","",{accepted:true,text:turn.message,reason:"Matches the gap."}));
+  f.channels.receive(message("stalled-review","Verify the client account."));
+  await f.app.poll();await f.app.waitForWork();
+  const task=f.ledger.tasks()[0]!;
+  assert.equal(executions,2);
+  assert.equal(judgments,2);
+  assert.equal(decisions,1);
+  assert.equal(task.phase,"closed");
+  assert.ok(f.sent.some(entry=>entry.text===closeText));
+  await f.app.patrol(new Date(Date.now()+60_000).toISOString());await f.app.waitForWork();
+  assert.equal(executions,2);
+});
+
+test("an unfinished operation can send its approved blocker without claiming final delivery",async t=>{
+  const report = "The client answers, but its output does not identify the signed-in account.";
+  const f=await fixture(t,async(o,turn)=>{
+    if(o.role==="router")return result("router","",{action:"work",title:"Verify login",instruction:"Verify current account",operationGoal:"verified"});
+    if(o.role==="review")return result("review","",{accepted:true,finalApproved:false,reason:"Only an authenticated endpoint was checked."});
+    if(o.readOnlyProgress)return result("lead","",{action:"reply",text:report});
+    return result("lead","The endpoint responded; account identity unavailable.");
+  },undefined,undefined,undefined,async(_,turn)=>result("reply-review","",{accepted:true,text:turn.message,reason:"Truthful interim reply."}));
+  f.channels.receive(message("nonfinal-reply","Verify the current login."));
+  await f.app.poll();await f.app.waitForWork();
+  const task=f.ledger.tasks()[0]!;
+  assert.equal(task.phase,"running");
+  assert.equal(task.delivery,undefined);
+  assert.equal(task.review?.finalApproved,false);
+  assert.equal(f.sent.filter(r=>r.text===report).length,1);
+});

@@ -3087,6 +3087,31 @@ export class CCApplication {
           return;
         }
       }
+      const attempts = this.ledger.events(task.id).filter(event => event.kind === "review" && event.requirements === requirements);
+      const latestApproval = attempts.findLastIndex(event => event.kind === "review" && event.accepted);
+      const consecutiveRejections = new Set(attempts.slice(latestApproval + 1).flatMap(event => event.kind === "review" && !event.accepted && event.workEventId ? [event.workEventId] : []));
+      if (consecutiveRejections.size >= 2) {
+        const blocked = currentResult(true);
+        if (!blocked) return;
+        const decision = await this.#role("work", {
+          task:task.id, objective:"Review attempts keep rejecting this unchanged request. Choose the actual next decision, not another automatic retry. If no new evidence is available, give the exact facts known, the specific missing observation and the requester-facing blocker in text. Choose close, or use follow_up only for a real future change with a check time.",
+          message:original?.message.text ?? task.title, currentFacts:["Latest Lead finding: " + work.result, "Latest Review gap: " + (verdict.reason ?? "")]
+        }, {taskId:task.id,traceId,resume:work.sessionId,readOnlyProgress:true,schema:reviewDispositionSchema});
+        const selected = singleRouterDecision(decision.output), latest = currentResult(true);
+        if (!latest || requirementsKey(latest) !== requirements) return;
+        if (selected?.action === "close" && (selected.text?.trim() || formatBlockedReply(selected))) {
+          await this.#reportAssistanceBlocker(latest,selected.text?.trim() || formatBlockedReply(selected)!,work.eventId + ":stalled-review",traceId,selected.instruction,selected.blockedOwnerRef,undefined,work.resultRequest?.source,true,["Latest Review gap: " + (verdict.reason ?? "")]);
+          return;
+        }
+        if (selected?.action === "follow_up" && selected.followUp && selected.text?.trim() && (work.resultRequest?.source ?? latest.source)) {
+          const target=(work.resultRequest?.source ?? latest.source)!;
+          await this.#reply(target,selected.text,work.eventId+":stalled-review-status",latest,false,undefined,traceId,undefined,undefined,false,false,["Latest Review gap: " + (verdict.reason ?? "")],false,latest,true);
+          if (currentResult(true)) this.ledger.record(task.id,{kind:"follow-up",plan:this.ledger.resolveFollowUp(task.id,selected.followUp)});
+          return;
+        }
+        this.ledger.record(task.id,{kind:"interrupted",reason:"review-decision-missing",detail:"Multiple reviews returned the same unresolved requirement. The prior results are preserved; a concrete Lead decision is needed before another round."});
+        return;
+      }
       this.#startWork(judged, "Address this review in the original task Lead. Apply the latest requirements. Fix only the missing condition that still applies and verify it. Keep previously verified work. For missing query evidence, recover the prior tool response or reviewed artifact and hand it over privately. If unavailable, report the supported findings and the gap; do not run the same query without a new reason or ask the requester for access already used. Review finding: " + verdict.reason, handoff, undefined, traceId,
         undefined, undefined, [], undefined, work.progressRequest, [], {workEventId:work.eventId, requirementEventId: judged.review?.requirementEventId});
       return;
@@ -3181,7 +3206,7 @@ export class CCApplication {
     const scope = { taskId: task.id, traceId, reviewDisposition: true };
     const actionable = (decision: Decision | undefined): boolean => {
       if (!decision) return false;
-      if (decision.action === "reply") return canDeliverOperation && verdict.finalApproved !== false && !!source && (!!decision.text?.trim() || judged.resultDelivery?.kind === "artifact" || !!decision.artifact);
+      if (decision.action === "reply") return !!source && (!!decision.text?.trim() || judged.resultDelivery?.kind === "artifact" || !!decision.artifact);
       if (decision.action === "work") return !!decision.instruction?.trim();
       if (decision.action === "follow_up") return !!decision.followUp;
       if (decision.action === "assist") return !!source && !!decision.assistance;
@@ -3197,7 +3222,7 @@ export class CCApplication {
         return this.#askRouter<Decision>(input, peer, scope);
       const output = await this.#role("work", {
         ...input, task: task.id,
-        objective: "As the original task Lead, act on the independent Review's interim verdict. Do not deliver this as final or redo the review. Fix internal evidence transfer yourself; never ask the requester to provide logs or grant access merely because Review could not see evidence from a query the Lead already ran. Ask only for a specific missing external input that is actually needed and cannot be obtained through existing authorized access. Continue the task, request named assistance, wait for a real dependency, or record a truthful blocked closure. For an external blocked closure, supply the exact requester-facing reply in text, based on the current findings, and do not reuse a previous attempt’s outcome. Use follow_up with optional text for requested interim status. " + diagnosisGuide + " " + input.objective
+        objective: "As the original task Lead, act on the independent Review's interim verdict. Do not deliver this as final or redo the review. Fix internal evidence transfer yourself; never ask the requester to provide logs or grant access merely because Review could not see evidence from a query the Lead already ran. Ask only for a specific missing external input that is actually needed and cannot be obtained through existing authorized access. Continue the task, request named assistance, wait for a real dependency, or record a truthful blocked closure. If the requester asked to stop and report the gap, choose close and put the exact requester-facing text in text. Use reply for factual interim findings that do not close the task. Base the wording on this round, not an earlier attempt. Use follow_up with optional text for requested interim status. " + diagnosisGuide + " " + input.objective
       }, { ...scope, resume: work.sessionId, handoff: peer, readOnlyProgress: true, schema: reviewDispositionSchema });
       return singleRouterDecision(output.output);
     };
@@ -3255,6 +3280,14 @@ export class CCApplication {
     if (!approvedDelivery && !recordedDecision) this.ledger.record(task.id, {kind:"review-disposition", workEventId:work.eventId, reviewId, requirements, decision:delivery});
     const mode = latest.resultDelivery?.kind;
     const wantsFile = mode === "artifact" || (!mode && delivery.artifact !== undefined);
+    if (delivery.action === "reply" && source && verdict.finalApproved === false) {
+      const text = requesterReadyText(delivery.text ?? "");
+      if (text) {
+        await this.#reply(source,text,work.eventId + ":round-outcome",latest,false,undefined,traceId,undefined,undefined,false,false,
+          ["Current independently reviewed round: " + verdict.reason, "The Lead is reporting the current findings, not delivering a completed operation."],false,latest,true);
+      }
+      return;
+    }
     if (delivery.action === "reply" && source && (delivery.text || wantsFile)) {
       const reviewed = latest.review.artifact;
       const currentWorkFile = reviewed && work.artifact?.name === reviewed.name && work.artifact.kind === reviewed.kind;
