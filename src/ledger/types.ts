@@ -18,7 +18,10 @@ export type InterruptionReason = "disconnected" | "model-unavailable" | "model-q
 
 export type WorkProgressRequest = { source: SourceRef; sequence: number };
 export type OperationStage = "not-started" | "started" | "verified";
-export type AuthorizationHandoff = { verificationUrl: string; userCode: string; expiresAt: string };
+export type AuthorizationHandoff = {
+  verificationUrl: string; userCode: string; expiresAt: string;
+  presentation?: "private-message" | "originating-client";
+};
 export type OperationCheckpoint = { stage: OperationStage; nextOwner: "lead" | "requester" | "provider" | "none"; nextStep: string; receiptId?: string; authorization?: AuthorizationHandoff };
 export type OperationGoal = Exclude<OperationStage, "not-started">;
 export type WorkArtifact = { name: string; kind: "image" | "file" };

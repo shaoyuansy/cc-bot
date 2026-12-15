@@ -58,7 +58,7 @@ export const operationStageGuide = [
 
 function authorizationHandoff(raw: unknown): AuthorizationHandoff | undefined {
   if (!raw || typeof raw !== "object") return;
-  const { verificationUrl, userCode, expiresAt } = raw as Partial<AuthorizationHandoff>;
+  const { verificationUrl, userCode, expiresAt, presentation } = raw as Partial<AuthorizationHandoff>;
   if (typeof verificationUrl !== "string" || verificationUrl.length > 2048 || /[\s<>]/u.test(verificationUrl)
     || typeof userCode !== "string" || !userCode.trim() || userCode.length > 64 || /[\r\n<>`]/u.test(userCode)
     || typeof expiresAt !== "string" || !/(Z|[+-]\d{2}:\d{2})$/u.test(expiresAt) || !Number.isFinite(Date.parse(expiresAt))) return;
@@ -66,7 +66,8 @@ function authorizationHandoff(raw: unknown): AuthorizationHandoff | undefined {
     const url = new URL(verificationUrl);
     if (url.protocol !== "https:" || url.username || url.password) return;
     // Retain the provider's full URL string, including query and fragment; never recompose it.
-    return { verificationUrl, userCode, expiresAt: new Date(expiresAt).toISOString() };
+    if (presentation !== undefined && presentation !== "originating-client" && presentation !== "private-message") return;
+    return { verificationUrl, userCode, expiresAt: new Date(expiresAt).toISOString(), ...(presentation && {presentation}) };
   } catch { return; }
 }
 
@@ -99,4 +100,4 @@ export function meetsOperationGoal(goal: OperationGoal | undefined, checkpoint: 
   return !goal || checkpoint?.stage === "verified" || goal === "started" && checkpoint?.stage === "started";
 }
 
-export const operationReportGuide = 'End with <operation-checkpoint>{"stage":"not-started|started|verified","nextOwner":"lead|requester|provider|none","nextStep":"the concrete remaining step or completed effect","receiptId":"native tool use id"}</operation-checkpoint>. Include receiptId for a started or verified stage, referring to its actual provider-result tool call from this turn; a diagnostic tool result does not prove initiation or verification. Set nextOwner to none only for verified. Report an unsupported or not-attempted start as not-started, even if prerequisites were checked. A missing or unverified checkpoint does not complete the operation. For official device authorization issued to the requester, include authorization: {verificationUrl, userCode, expiresAt} inside a started/requester checkpoint. Read the native client’s actual output, preserve the complete official HTTPS URL (including query and fragment) and exact provider-displayed user code, and derive expiry from the provider output. Put these only in authorization, not the prose or notes. The host sends the reviewed handoff to the verified requester. Do not pack raw output, passwords, machine-only device codes, access tokens or refresh tokens into any field. Once the person confirms, verify the original attempt using the provider or the authenticated client without initiating another login.';
+export const operationReportGuide = 'End with <operation-checkpoint>{"stage":"not-started|started|verified","nextOwner":"lead|requester|provider|none","nextStep":"the concrete remaining step or completed effect","receiptId":"native tool use id"}</operation-checkpoint>. Include receiptId for a started or verified stage, referring to its actual provider-result tool call from this turn; a diagnostic tool result does not prove initiation or verification. Set nextOwner to none only for verified. Report an unsupported or not-attempted start as not-started, even if prerequisites were checked. A missing or unverified checkpoint does not complete the operation. For official device authorization issued to the requester, include authorization: {verificationUrl, userCode, expiresAt, presentation} inside a started/requester checkpoint. Choose originating-client if the provider directs the person to compare the code at the device that started authorization: the authenticated original task page shows that client output and the private notice carries the official URL only. Otherwise use private-message when appropriate. These are available on the existing task; do not ask the owner to provision another terminal just to view this output. Read the native client’s actual output, preserve the complete official HTTPS URL (including query and fragment) and exact provider-displayed user code, and derive expiry from the provider output. Put these only in authorization, not the prose or notes. The host sends the reviewed handoff to the verified requester. Do not pack raw output, passwords, machine-only device codes, access tokens or refresh tokens into any field. Once the person confirms, verify the original attempt using the provider or the authenticated client without initiating another login.';
