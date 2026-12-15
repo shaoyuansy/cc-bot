@@ -83,6 +83,7 @@ export interface SessionOptions {
   maxTurns?: number;
   outputFormat?: Options["outputFormat"];
   relayOnly?: boolean;
+  threadSend?: boolean;
   resources?: Pick<Options, "additionalDirectories" | "plugins" | "skills">;
   hooks?: Options["hooks"];
   agents?: Options["agents"];
@@ -90,7 +91,7 @@ export interface SessionOptions {
 }
 
 export function buildSessionOptions({
-  role, workspace, dataDir, model, effort, resume, forkSession, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, readOnlyProgress, replyReview, reviewScope, resources, hooks, agents, guidance
+  role, workspace, dataDir, model, effort, resume, forkSession, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, threadSend, readOnlyProgress, replyReview, reviewScope, resources, hooks, agents, guidance
 }: Omit<SessionOptions, "input">): Options {
   if (!isAbsolute(workspace) || !isAbsolute(dataDir)) {
     throw new TypeError("workspace and dataDir must be absolute paths");
@@ -103,7 +104,9 @@ export function buildSessionOptions({
   const secretReadRules = githubReadTokenFile && isAbsolute(githubReadTokenFile)
     ? ["Read", "Edit", "Write", "Grep"].map(tool => tool + "(//" + githubReadTokenFile.replaceAll("\\", "/").replace(/^\/+/, "") + ")")
     : [];
-  const instructions = relayOnly
+  const instructions = threadSend
+    ? "You are the original Thread teammate in a send-only turn. Use your own conversation history to write the peer handoff. Call native SendMessage to the specified teammate. Do not repeat the operation or request tools other than SendMessage."
+    : relayOnly
     ? "You are " + ({work:"Lead",review:"Review",control:"Control",router:"Router"} as const)[role] + "'s internal publisher. The application selected the internal recipient. Call SendMessage with the supplied recipient and handoff reference, then stop after the native tool result."
     : [outwardOnly ? "You are the independent outward reply reviewer. Review only the proposed outward text against the supplied facts. Return your structured verdict. Do not execute work or communicate with the channel." : readOnlyProgress ? "You are the task Lead answering one progress inquiry using the recorded task facts. Do not execute work or communicate externally. Return the reply text." : profile.instructions, githubCredential
       ? "Use the native GitHub tools directly for file, Issue, PR and Actions evidence in the authorized repository. Use them if the local workspace has no checkout or a shell command cannot run. Distinguish an actual GitHub response from a local permission denial. Cite the record; a build alone is not deployment evidence."

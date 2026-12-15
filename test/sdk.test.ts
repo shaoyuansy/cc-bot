@@ -575,7 +575,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       const all = JSON.stringify(request.messages);
       assert.doesNotMatch(all, /Relay the already recorded review verdict/);
       assert.match(current, /work-handoff:[a-f0-9-]+/);
-      assert.match(current, /Please verify the fixture/);
+      assert.match(system, /Please verify the fixture/);
       assert.match(current, /The requested fixture was verified/);
       assert.doesNotMatch(current, /Untrusted sender copy/);
       return { type: "tool_use", id: "toolu_review_001", name: "StructuredOutput",
@@ -637,7 +637,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     await app.waitForWork();
     const [task] = ledger.tasks();
     const acceptance = progressAcceptance(task!.checkInAt);
-    assert.deepEqual(delivered, [acceptance,reviewedReply]);
+    assert.deepEqual(delivered, [acceptance,reviewedReply], JSON.stringify({interruption:task?.interruption, recent:(app.snapshot().events??[]).slice(-14).map(e=>[e.kind,e.role,e.code,e.state]), requests:f.requests.slice(-6).map(r=>JSON.stringify(r.messages.at(-1)).slice(0,360))}));
     assert.equal(task!.phase, "delivered");
     assert.ok(task!.sessions.router && task!.sessions.work && task!.sessions.review);
     assert.equal(ledger.receipt(task!.delivery!.receiptId)?.messageId, "native-result");
@@ -908,21 +908,22 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
   const f = await fixture(t, request => {
     const system = JSON.stringify(request.system);
     const all = JSON.stringify(request.messages);
-    const current = JSON.stringify(request.messages.at(-1));
+    const last = JSON.stringify(request.messages.at(-1));
+    const current = last.includes("(no content)") ? request.messages.slice().reverse().map(m=>JSON.stringify(m)).find(x=>x.includes("<cross-session-message")) ?? last : last;
     if (system.includes("You are Work")) {
       assert.doesNotMatch(current, /Relay the already recorded Work result/);
-      const intent=current.match(/call SendMessage to (cc-[a-f0-9]+) with message (lead-intent:[a-f0-9-]+)/);
-      if (current.includes("Address this review in the original task Lead") && intent && !all.includes("toolu_busy_router_intent")) {
+      const intent=(current+system).match(/call SendMessage to (cc-[a-f0-9]+) with message (lead-intent:[a-f0-9-]+)/);
+      if (current.includes("review-handoff:") && intent && !all.includes("toolu_busy_router_intent")) {
         enteredOriginalWork.resolve();
         return {type:"tool_use",id:"toolu_busy_router_intent",name:"SendMessage",
           input:{to:intent[1],message:intent[2],summary:"Lead delivery intent"},wait:releaseWork.promise};
       }
-      if (current.includes("Address this review in the original task Lead")) {
+      if (current.includes("review-handoff:")) {
         assert.match(current, /review-handoff:[a-f0-9-]+/);
         assert.match(all, /Initial result preserved/);
-        assert.match(current, /Prior Work report[^<]+Initial result preserved/);
-        assert.match(current, /Complete the original task/);
-        assert.match(current, /Recorded requirement update: Keep the original evidence time window/);
+
+        assert.ok((system + all).includes("Complete the original task"), "Original scope is visible in the session.");
+        assert.ok((system + all).includes("Keep the original evidence time window"), "Latest linked scope is visible. Actual peer: " + current.slice(0,450));
         assert.doesNotMatch(current, /Unlinked unrelated text/);
         assert.match(current, /Verify the missing criterion/);
         assert.doesNotMatch(current, /decoy payload/);
@@ -933,9 +934,10 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
       return { type:"text",text:"Initial result preserved" };
     }
     if (system.includes("You are a temporary reviewer")) {
+      if (last.includes("Structured output provided successfully")) return {type:"text",text:"Verdict recorded."};
       assert.doesNotMatch(all, /Relay the already recorded review verdict/);
       assert.match(current, /work-handoff:[a-f0-9-]+/);
-      assert.match(current, /Complete the original task/);
+      assert.ok((system + all).includes("Complete the original task"), "Original scope is visible in Review.");
       assert.doesNotMatch(current, /Untrusted sender copy/);
       const approved=current.includes("Full verified result");
       assert.ok(approved || current.includes("Initial result preserved"));
@@ -1011,6 +1013,13 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
     const task=ledger.tasks()[0]!;
     assert.equal(task.sessions.work,initialId);
     assert.equal(task.sessions.review,deniedReview);
+    for (const [role, finding] of [["work","Initial result preserved"],["review","Verify the missing criterion."]]) {
+      assert.ok(f.requests.some(request => {
+        const current=JSON.stringify(request.messages.at(-1));
+        return current.includes("<role>"+role+"</role>") && current.includes("Native Thread handoff to") && !current.includes(finding)
+          && JSON.stringify(request.messages.slice(0,-1)).includes(finding);
+      }), "The "+role+" handoff retrieves the finding from the original session, not a host-authored message.");
+    }
     assert.equal(task.phase,"delivered");
     assert.deepEqual(sent,[{room:"work-room",original:"original",text:progressAcceptance(ledger.tasks()[0]?.checkInAt)},{room:"work-room",original:"original",text:"Full verified result"},
       {room:"other-room",original:"ordinary",text:"Unrelated answer"}]);
@@ -1195,7 +1204,7 @@ test("native Work can issue a device challenge without a registered command or t
 test("an unsent native Thread handoff preserves the Lead result without approving or replaying it", {timeout:30000}, async t => {
   const f=await fixture(t,request=>{
     const system=JSON.stringify(request.system);
-    if(system.includes("Lead's internal publisher")) return {type:"text",text:"I did not send the handoff."};
+    if(JSON.stringify(request.messages.at(-1)).includes("Native Thread handoff to ")) return {type:"text",text:"I did not send the handoff."};
     if(system.includes("You are Work")) return {type:"text",text:"Durable result pending independent review."};
     if(system.includes("You are a temporary reviewer")) assert.fail("Review must not act without the native peer message.");
     return {type:"tool_use",id:"toolu_assign_unsent",name:"StructuredOutput",input:{action:"work",title:"Unsent fixture",instruction:"Perform the fixture test."}};
@@ -1220,4 +1229,42 @@ test("an unsent native Thread handoff preserves the Lead result without approvin
     assert.equal(sent.includes("Durable result pending independent review."),false);
     assert.ok(app.snapshot().events?.some(e=>e.code==="peer-not-sent"));
   }finally{await app.close();store.close();ledger.close()}
+});
+
+test("the original Lead and Control exchange a scoped question and answer directly", {timeout:45000}, async t => {
+  const question = "Read the signed fixture status";
+  const finding = "Control checked the fixture and found status green.";
+  let controlSawQuestion=false, leadSawFinding=false;
+  const f=await fixture(t,request=>{
+    const system=JSON.stringify(request.system), last=JSON.stringify(request.messages.at(-1));
+    if (last.includes("Structured output provided successfully"))return {type:"text",text:"Decision recorded."};
+    if (system.includes("You are Control")) {
+      assert.ok(last.includes("work-handoff:") && last.includes(question),"Control receives the question from Lead's native message");
+      controlSawQuestion=true;
+      return {type:"text",text:finding};
+    }
+    if (last.includes("control-handoff:") && last.includes(finding)) {
+      leadSawFinding=true;
+      return {type:"tool_use",id:"toolu_direct_control_done",name:"StructuredOutput",input:{action:"close",instruction:"Fixture concluded after checking Control's reply."}};
+    }
+    if (last.includes("review-handoff:") && last.includes("read-only status check"))return {type:"tool_use",id:"toolu_direct_control_question",name:"StructuredOutput",input:{action:"control",instruction:question}};
+    if (system.includes("You are a temporary reviewer"))return {type:"tool_use",id:"toolu_direct_control_review",name:"StructuredOutput",input:{accepted:true,finalApproved:false,reason:"A read-only status check is still needed."}};
+    if (system.includes("You are Work"))return {type:"text",text:"Preliminary fixture findings."};
+    return {type:"tool_use",id:"toolu_direct_control_assign",name:"StructuredOutput",input:{action:"work",title:"Check fixture status",instruction:"Check the fixture."}};
+  });
+  const {CCApplication}=await import("../src/application.ts");
+  const {ChannelGateway,ChannelStore}=await import("../src/channels/index.ts");
+  const {TaskLedger}=await import("../src/ledger/index.ts");
+  const store=new ChannelStore(join(f.dataDir,"channels.sqlite")),ledger=new TaskLedger(join(f.dataDir,"tasks.sqlite"));
+  const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(intent){
+    return {id:intent.id,state:"sent",channel:intent.channel,conversationId:intent.conversationId,messageId:"sent-"+intent.id};
+  }}]});
+  const app=new CCApplication({...f,ledger,channels});
+  try {
+    channels.receive({channel:"fixture",conversationId:"thread",messageId:"scope",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:"Check the fixture status."});
+    await app.poll(); await app.waitForWork();
+    assert.equal(ledger.tasks()[0]?.phase,"closed",ledger.tasks()[0]?.interruption?.detail);
+    assert.ok(controlSawQuestion && leadSawFinding);
+    assert.ok(app.snapshot().events?.some(e=>e.kind==="peer.sender.sent" && e.role==="control"));
+  } finally { await app.close();store.close();ledger.close(); }
 });

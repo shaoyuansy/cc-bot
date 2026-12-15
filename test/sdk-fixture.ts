@@ -30,7 +30,8 @@ export async function fixture(t: import("node:test").TestContext, response: (bod
         current.includes('"tool_use_id":"toolu_reply_review"');
       const incoming = JSON.stringify(body.system);
       const transportOnly = /You are (?:Lead|Review)\x27s internal publisher/.test(incoming);
-      const output = transportOnly && !options?.skipThreadPublisher ? fixtureThreadPeer(current) : isReplyReview ? fixtureReplyReview(body) : response(body, n);
+      const directThread = current.includes("Native Thread handoff to ") || current.includes('toolu_direct_thread');
+      const output = directThread && !options?.skipThreadPublisher ? fixtureDirectThread(body) : transportOnly && !options?.skipThreadPublisher ? fixtureThreadPeer(current) : isReplyReview ? fixtureReplyReview(body) : response(body, n);
       const { inputTokens, hold, wait, ...content } = output;
       if (wait) await wait;
       const textBlock = content.type === "text";
@@ -105,4 +106,19 @@ function fixtureThreadPeer(current: string): Record<string, any> {
   const reference = current.match(/(?:(?:work|review)-handoff|lead-dispatch):[a-f0-9-]+/)?.[0];
   assert.ok(to && reference, "Bound Thread peer route must be present");
   return {type:"tool_use",id:"toolu_thread_peer",name:"SendMessage",input:{to,message:reference,summary:"Thread peer handoff"}};
+}
+
+function fixtureDirectThread(body: any): Record<string, any> {
+  const current = JSON.stringify(body.messages.at(-1));
+  if (current.includes('"tool_use_id":"toolu_direct_thread"')) return {type:"text",text:"Peer handoff sent."};
+  const match = current.match(/Native Thread handoff to (cc-[a-f0-9]+) with reference ((?:work|review|control)-handoff:[a-f0-9-]+)/);
+  assert.ok(match, "A real Thread handoff needs a recipient and reference");
+  const earlier = body.messages.slice(0,-1);
+  const answer = earlier.filter((message: any)=>message.role==="assistant").flatMap((message: any)=>
+    typeof message.content === "string" ? [message.content] : message.content.flatMap((block: any)=>
+      block.type === "text" ? [block.text] : block.name === "StructuredOutput" ? [block.input?.reason ?? block.input?.instruction ?? ""] : []));
+  assert.ok(answer.length, "Direct SendMessage must resume the original role context");
+  assert.ok(!current.includes(answer.filter(Boolean).at(-1) || "[none]"), "Host must not supply the peer result");
+  const requesterQuotes = current.match(/(?:Original task request:|Recorded requirement update:)[^<]+/g) ?? [];
+  return {type:"tool_use",id:"toolu_direct_thread",name:"SendMessage",input:{to:match[1],message:[match[2],...answer.filter(Boolean).slice(-4),...requesterQuotes].join("\n"),summary:"Direct Thread handoff"}};
 }

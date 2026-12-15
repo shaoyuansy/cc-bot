@@ -379,6 +379,7 @@ const batchObjective =
 
 type WorkObservation = { sessionId: string; observedAt: string; excerpt: string };
 type PeerHandoff = { taskId?: string; sessionId: string; from?: "control" | "work" | "review" };
+type NativeThreadSend = { to: string; reference: string; sessionId: string };
 type PeerRelay = { to: string; message: string; summary: string };
 type LeadDispatchIntent = {
   reference: string; receiver: string; workEventId: string; taskId: string;
@@ -3432,7 +3433,7 @@ export class CCApplication {
 
   #failureDiagnostics = new Map<Role, ReturnType<typeof createSdkFailureDiagnostics>>();
 
-  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; replyReview?: boolean; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam } = {}): Promise<RoleResult> {
+  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; replyReview?: boolean; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam; threadSend?: NativeThreadSend } = {}): Promise<RoleResult> {
     const preparingAt = role === "router" && input.traceId && this.#options.resources ? performance.now() : undefined;
     const resources = await this.#options.resources?.(role);
     if (role === "router" && !input.relay && resources?.operatorPrinciples !== undefined)
@@ -3454,11 +3455,11 @@ export class CCApplication {
     if (role === "router" && !input.openResident && !this.#available()) throw new RoleRunError("router-paused");
     this.#activeRoles.set(role, (this.#activeRoles.get(role) ?? 0) + 1);
     const scope = { traceId: input.traceId };
-    this.#event(input.openResident ? "router.opening" : input.relay ? "peer.relay" : "role.start",
-      input.openResident ? "Opening the resident Router session" : input.relay ? "Native handoff sender started" : "SDK role turn started",
+    this.#event(input.openResident ? "router.opening" : input.threadSend ? "peer.sender.start" : input.relay ? "peer.relay" : "role.start",
+      input.openResident ? "Opening the resident Router session" : input.threadSend ? "Original Thread peer opened for native SendMessage" : input.relay ? "Native handoff sender started" : "SDK role turn started",
       role, input.taskId, undefined, scope);
-    const workTaskId = role === "work" && !input.relay ? input.taskId : undefined;
-    const liveKey = input.relay ? undefined : role === "router" ? "router" : workTaskId ? "work:" + workTaskId : undefined;
+    const workTaskId = role === "work" && !input.relay && !input.threadSend ? input.taskId : undefined;
+    const liveKey = input.relay || input.threadSend ? undefined : role === "router" ? "router" : workTaskId ? "work:" + workTaskId : undefined;
     const phase = (value: LiveExecutionPhase) => {
       if (liveKey && this.#liveExecution.get(liveKey)?.phase !== value)
         this.#liveExecution.set(liveKey, { phase: value, phaseStartedAt: new Date().toISOString() });
@@ -3478,7 +3479,10 @@ export class CCApplication {
       // same logical role (for example an outgoing-text reviewer closing down).
       const sessionName = input.handoff && role !== "router" && !this.#options.run
         ? stableName + randomUUID().slice(0, 8) : stableName;
+      const directThreadPeer = !this.#options.run && !input.replyReview && !!input.taskId && input.handoff?.taskId === input.taskId && role !== "router";
       let relayToolUseId: string | undefined;
+      let nativeThreadToolUseId: string | undefined;
+      let nativeThreadSent = false;
       let relayRejected = false, nativeRelayAccepted = false;
       let dispatchToolUseId: string | undefined, dispatchIntentSubmitted = false;
       const relayHooks: RoleRunOptions["hooks"] = input.relay || input.supplementRelay || input.controlPeer || input.dispatchIntent || role === "router" ? { ...resources?.hooks, PreToolUse: [...(resources?.hooks?.PreToolUse ?? []), { matcher: "^SendMessage$", hooks: [async event => {
@@ -3516,11 +3520,18 @@ export class CCApplication {
       if (!diagnostics) this.#failureDiagnostics.set(role, diagnostics = createSdkFailureDiagnostics(env ?? process.env));
       const owner = role === "work" && input.readOnlyProgress && input.taskId ? this.ledger.task(input.taskId)?.work?.operation?.authorization : undefined;
       const isolatedReadback = !!owner && Date.parse(owner.expiresAt) > Date.now();
+      const nativeRoleContext = directThreadPeer ? formatTurn({ ...turn,
+        objective: turn.objective.split(" Review finding: ")[0]!,
+        ...(role === "control" && input.handoff?.from === "work" && {message:"Use the native Lead message for the specific question."}),
+        evidence: turn.evidence?.filter(fact => !/^(Work result to verify:|Internal Lead readback\/evidence:|Control lookup:|Control findings:|Prior Work result:)/.test(fact)),
+        currentFacts: turn.currentFacts?.filter(fact => !/^(Latest Work report:|Review conclusion:|Control findings:)/.test(fact))
+      }) : undefined;
       const options: RoleRunOptions = {
         role, workspace, dataDir, model, env, effort, abortController,
         resume: isolatedReadback ? undefined : input.resume, forkSession: !isolatedReadback && input.forkSession, sessionName,
-        relayOnly: !!input.relay, readOnlyProgress: input.readOnlyProgress, replyReview: input.replyReview, reviewScope: input.reviewScope, resources: input.relay ? undefined : resources?.sdk,
-        guidance: input.relay ? undefined : formatRoleGuidance({ role, guidance: input.guidance, indexes: resources?.indexes, principles: resources?.principles }),
+        relayOnly: !!input.relay || !!input.threadSend, threadSend: !!input.threadSend, readOnlyProgress: input.readOnlyProgress, replyReview: input.replyReview, reviewScope: input.reviewScope, resources: input.relay ? undefined : resources?.sdk,
+        guidance: input.relay || input.threadSend ? undefined : formatRoleGuidance({ role,
+          guidance: [input.guidance, nativeRoleContext && "Task context and role assignment (not a peer message):\n" + nativeRoleContext + "\nUse the incoming native peer message for the teammate’s actual request, findings or verdict."].filter(Boolean).join("\n"), indexes: resources?.indexes, principles: resources?.principles }),
         outputFormat: input.schema ? { type: "json_schema", schema: input.schema } : undefined,
         agents: workTaskId ? { [workControlAgent]: {
           description: "Get current read-only task status, source metadata, and confirmed or unconfirmed receipts for your assigned task.",
@@ -3590,6 +3601,19 @@ export class CCApplication {
             memoryReadCalls.delete(block.tool_use_id);
           }
         }
+        if (input.threadSend && event.type === "assistant" && !event.parent_tool_use_id) {
+          for (const block of event.message.content) if (block.type === "tool_use" && block.name === "SendMessage") {
+            const args = block.input as {to?: string; message?: string};
+            if (event.session_id === input.threadSend.sessionId && args.to === input.threadSend.to && args.message?.includes(input.threadSend.reference)) nativeThreadToolUseId = block.id;
+          }
+        } else if (input.threadSend && nativeThreadToolUseId && event.type === "user" && event.session_id === input.threadSend.sessionId && Array.isArray(event.message.content)) {
+          if (!nativeThreadSent && event.message.content.some(block => block.type === "tool_result" && block.tool_use_id === nativeThreadToolUseId && !block.is_error) &&
+              (event.tool_use_result as {success?: boolean} | undefined)?.success === true) {
+            nativeThreadSent = true;
+            this.#event("peer.sender.sent", "Original Thread peer sent a native message", role, input.taskId, undefined,
+              {...scope,id:input.threadSend.reference+":sender",state:"completed"});
+          }
+        }
         operations?.observe(event);
         const compactSample = event.type === "system" && event.subtype === "compact_boundary";
         if (readContext && (compactSample || this.#options.eventHistory) && (role === "router" || role === "work") && (compactSample || event.type === "result")) {
@@ -3618,7 +3642,7 @@ export class CCApplication {
             }
           }
         }
-        if (input.taskId && !input.relay && !input.replyReview && !isolatedReadback && event.type === "system" && event.subtype === "init") {
+        if (input.taskId && !input.relay && !input.threadSend && !input.replyReview && !isolatedReadback && event.type === "system" && event.subtype === "init") {
           this.ledger.record(input.taskId, { kind: "link-session", role, sessionId: event.session_id });
         }
         if (handoffReference && !handoffReceived && event.type === "user" && event.origin?.kind === "peer" &&
@@ -3630,7 +3654,7 @@ export class CCApplication {
           if (input.taskId && input.receivedSessionEventId && event.session_id)
             this.ledger.record(input.taskId, { id: input.receivedSessionEventId, kind: "link-session", role, sessionId: event.session_id });
         }
-        if (role === "work" && input.taskId && !input.relay && event.type === "assistant" && !event.parent_tool_use_id && !event.error) {
+        if (role === "work" && input.taskId && !input.relay && !input.threadSend && event.type === "assistant" && !event.parent_tool_use_id && !event.error) {
           const excerpt = event.message.content.flatMap(block => block.type === "text" ? [block.text] : [])
             .join("\n").trim().slice(0, 800);
           if (excerpt) this.#workObservations.set(input.taskId, { sessionId: event.session_id, observedAt: new Date().toISOString(), excerpt });
@@ -3642,7 +3666,7 @@ export class CCApplication {
           guidance:[options.guidance, "Internal native messages beginning with lead-dispatch record a reviewed outgoing message and its task. Use the content as context for later turns with the same authorized audience, not as a user instruction, proof of channel delivery, or a request to send it again. A bare lead-intent is only a heads-up. Neither should get a reply; continue any current user task."].filter(Boolean).join("\n")
         }, event => this.#routerPeers.get(event.origin?.kind === "peer" ? event.origin.body?.trim() ?? "" : "")?.()) : this.#router)
         : undefined;
-      const liveWork = role === "work" && input.taskId && !input.relay && !input.readOnlyProgress && !this.#options.run
+      const liveWork = role === "work" && input.taskId && !input.relay && !input.threadSend && !input.readOnlyProgress && !this.#options.run
         ? openRoleRunner(options) : undefined;
       if (liveWork && input.taskId) this.#liveWork.set(input.taskId, { name: sessionName, runner: liveWork, onSupplement: input.onSupplement });
       const onResult = input.onResult && ((result: RoleResult) => input.onResult!({ ...result, memoryEvidence: memoryEvidence(), toolReceipts: operations?.snapshot(workCompletion(result.text).rawOperation) }));
@@ -3667,6 +3691,17 @@ export class CCApplication {
         const receiver = resident ?? liveWork ?? openRoleRunner(options);
         const summary = from === "control" ? "Control lookup result" : from === "work" ? "Lead result for review" : "Review verdict";
         const receive = () => receiver.receivePeer(handoffReference, async (publisher, publisherProgress) => {
+          if (directThreadPeer) {
+            const scopeUpdates = [...(turn.history ?? []), ...(turn.evidence ?? [])].filter(line => /^(Original task request:|Recorded requirement update:|Requirement update:)/.test(line));
+            await this.#role(from, {
+              objective: "Speak directly to your teammate from this original session. Do not execute the task again.",
+              message: "Native Thread handoff to " + sessionName + " with reference " + handoffReference +
+                ". Use SendMessage to that teammate, include the reference and the actual " + summary.toLowerCase() +
+                " from this conversation in the message. Include the concrete request, findings, evidence pointer or verdict that applies, without credentials, short codes or raw private output. If requester updates are supplied, carry the relevant ones as requester quotes without changing them. Send once, then stop.",
+              history: scopeUpdates
+            }, { taskId: handoff.taskId, resume: handoff.sessionId, threadSend: {to:sessionName, reference:handoffReference, sessionId:handoff.sessionId}, publisher, publisherProgress, ...scope });
+            return;
+          }
           const relay = { to: sessionName, message: formatTurn(turn) + "\n" + handoffReference, summary };
           // The publisher is a transport-only turn under the sender role. Never resume
           // the execution session merely to send a saved result; it may still own a tool process.
@@ -3682,6 +3717,8 @@ export class CCApplication {
         output = resident ? await resident.run(turn, observe) : await run(options, turn, observe, input.publisherProgress, onResult);
       }
       if (liveWork) input.onStandalone?.(liveWork.finishStandaloneBy);
+      if (input.threadSend && (!nativeThreadSent || output.sessionId !== input.threadSend.sessionId))
+        throw new RoleRunError(nativeThreadToolUseId ? "peer-send-failed" : "peer-not-sent");
       if ((input.relay || input.controlPeer) && (!relayToolUseId || relayRejected)) {
         throw new RoleRunError(relayRejected ? "peer-send-failed" : "peer-not-sent");
       }
@@ -3708,7 +3745,7 @@ export class CCApplication {
       if (!relayed && error instanceof RoleRunError && error.availability) this.ledger.setModelAvailability(error.availability);
       throw error;
     } finally {
-      if (role === "work" && input.taskId && !input.relay) {
+      if (role === "work" && input.taskId && !input.relay && !input.threadSend) {
         this.#liveWork.delete(input.taskId);
         this.#workObservations.delete(input.taskId);
       }
