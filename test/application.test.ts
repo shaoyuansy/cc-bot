@@ -1569,3 +1569,55 @@ for (const supported of [true, false]) test("explicit authorization resumes the 
   assert.equal(f.ledger.task("existing-authorization")?.sessions.work,"original-lead");
   assert.ok(f.sent.some(s=>s.text===response));
 });
+
+test("a short unquoted account instruction resumes the uniquely matched login task", async t => {
+  const history=[
+    "如果使用我的账号，是否可以使用 Example CLI 查询只读数据",
+    "Example 平台使用自己的身份登录就行"
+  ];
+  const ask="用我的账号试试登录";
+  let lead=0, refusal=0;
+  const f=await fixture(t,async(o,turn)=>{
+    if(o.role==="router"){
+      if(turn.message===ask){refusal++;return result("router","",{action:"reply",text:"不能使用你的个人账号"});}
+      return result("router","",{action:"ignore"});
+    }
+    assert.equal(o.role,"work");assert.equal(o.resume,"existing-cli-lead");assert.equal(turn.task,"old-cli");assert.equal(turn.message,ask);
+    assert.match(turn.objective,/prepare the service's official sign-in/);
+    assert.match(turn.objective,/do not sign in for the user/i);
+    assert.match((turn.history??[]).join(" "),/Example CLI/);
+    lead++;
+    return result("existing-cli-lead","请在官方页面确认登录。\n<lead-verified>Fixture official login path only.</lead-verified>");
+  });
+  const origin={channel:"fixture",conversationId:"another-room",messageId:"initial-cli"};
+  for(const [id,title] of [["old-cli","接入并验证 Example CLI"],["old-web","排查 Example 平台无法登录"]]){
+    f.ledger.createTask({id,title,source:{...origin,messageId:"initial-"+id}});
+    f.ledger.record(id,{kind:"link-session",role:"work",sessionId:id==="old-cli"?"existing-cli-lead":"existing-web"});
+    f.ledger.record(id,{kind:"close",reason:"Ended earlier"});
+  }
+  for(const [i,text] of history.entries()){f.channels.receive(message("context-"+i,text));await f.app.poll();}
+  f.channels.receive(message("authorization-confirmation",ask));
+  await f.app.poll();await f.app.waitForWork();
+  assert.equal(lead,1);assert.equal(refusal,0);
+  assert.equal(f.ledger.tasks().length,2);
+  assert.equal(f.ledger.task("old-web")?.phase,"closed");
+  assert.ok(f.sent.some(x=>x.text==="请在官方页面确认登录。"));
+});
+
+test("an account question and context from another sender never auto-start a login", async t => {
+  let leads=0,questions=0;
+  const f=await fixture(t,async(o,turn)=>{
+    if(o.role!=="router")leads++;
+    if(turn.message==="用我的账号试试登录"){
+      assert.doesNotMatch((turn.history??[]).join(" "),/Example CLI/);
+      questions++;
+    }
+    return result("router","",{action:"ignore"});
+  });
+  f.ledger.createTask({id:"unrelated-cli",title:"Example CLI",source:{channel:"fixture",conversationId:"test-room",messageId:"existing"}});
+  f.ledger.record("unrelated-cli",{kind:"link-session",role:"work",sessionId:"existing-lead"});
+  f.channels.receive({...message("third-party","Example CLI 可以用自己的账号登录"),senderId:"another-person"});await f.app.poll();
+  f.channels.receive(message("hypothetical","用我的账号能登录吗？"));await f.app.poll();
+  f.channels.receive(message("no-matching-context","用我的账号试试登录"));await f.app.poll();await f.app.waitForWork();
+  assert.equal(questions,1);assert.equal(leads,0);assert.equal(f.ledger.tasks().length,1);
+});
