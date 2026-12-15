@@ -773,6 +773,7 @@ export class TaskLedger {
           ...(event.resultRequest && { resultRequest: event.resultRequest }),
           ...(event.responseRequest && { responseRequest: event.responseRequest }),
           ...(event.operationInputSequence !== undefined && { operationInputSequence: event.operationInputSequence }),
+          ...(event.verificationReceiptId && { verificationReceiptId: event.verificationReceiptId }),
           ...(event.replySelection && { replySelection: event.replySelection }),
           ...(event.transcriptEntryId && { transcriptEntryId: event.transcriptEntryId }), at };
         task.review = undefined;
@@ -799,6 +800,7 @@ export class TaskLedger {
         task.review = { eventId: event.id, requirements: event.requirements, requirementEventId: task.requirementEventId, sessionId: event.sessionId, accepted: event.accepted, reason: event.reason,
           ...(event.accepted && event.artifact && { artifact: event.artifact }),
           ...(event.accepted && finalApproved !== undefined && { finalApproved }),
+          ...(event.accepted && event.authorizationHandoffApproved !== undefined && { authorizationHandoffApproved: event.authorizationHandoffApproved }),
           ...(event.accepted && finalApproved && event.requesterReply && { requesterReply: event.requesterReply }), at };
         if (task.interruption?.reason === "unreviewed-result") task.interruption = undefined;
         return;
