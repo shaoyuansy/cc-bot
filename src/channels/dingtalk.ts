@@ -170,6 +170,33 @@ function messageBody(input: unknown): string {
   try { return messageBody(JSON.parse(input)); } catch { return input; }
 }
 
+function forwardedChatBody(m: Record<string, unknown>): { text: string; count: number } | undefined {
+  let raw = m.content;
+  if (typeof raw === "string" && raw.startsWith("{")) {
+    try { raw = JSON.parse(raw); } catch {}
+  }
+  const content = fields(raw);
+  const forwarded = m.forwarded ?? content.forwarded;
+  const type = text(m.messageType, m.msgType, m.msg_type, m.message_type, content.messageType, content.msgType, content.type);
+  if (type !== "chatRecord" && !Array.isArray(forwarded)) return;
+  const title = messageBody(m.text ?? m.content).trim();
+  const items = Array.isArray(forwarded) ? forwarded : [];
+  let result = title ? "【合并转发】" + title.slice(0, 512) : "【合并转发】";
+  for (const [index, item] of items.entries()) {
+    const row = fields(item);
+    const sender = text(row.senderName, row.sender)?.replace(/\s+/g, " ").slice(0, 96);
+    const body = messageBody(row.content ?? row.text).trim() || "[非文本消息]";
+    const line = "\n" + (index + 1) + ". " + (sender ? sender + "：" : "") + body;
+    if (result.length + line.length > 24_000) {
+      result += "\n" + line.slice(0, Math.max(0, 24_000 - result.length - 1)) +
+        "\n[转发内容较长，以上仅展示部分]";
+      break;
+    }
+    result += line;
+  }
+  return { text: result, count: items.length };
+}
+
 function delivery(data: Record<string, unknown>, base: DeliveryReceipt): DeliveryReceipt {
   const send = fields(data.sendReceipt);
   data = { ...fields(data.result), ...send, ...data };
@@ -238,12 +265,13 @@ function projectScopedFallback(envelope: Record<string, unknown>, subscription: 
   const payload = fields(data.payload), body = fields(payload.body);
   const messageId = text(body.openMessageId), senderId = text(body.senderOpenDingTalkId);
   if (!messageId?.trim() || !senderId?.trim() || body.openConversationId !== subscription.conversationId ||
-      typeof body.content !== "string") return;
+      typeof body.content !== "string" && !record(body.content) && !Array.isArray(body.forwarded)) return;
   if (subscription.kind === "direct" && senderId !== self && senderId !== subscription.peerId) return;
 
   return {
     type, conversation_id: body.openConversationId, message_id: messageId, sender_open_dingtalk_id: senderId,
     sender: body.sender, content: body.content, create_time: body.createTime, event_time: payload.event_time, quotedMessage: body.quotedMessage,
+    messageType: body.messageType ?? body.msgType, forwarded: body.forwarded,
     timestamp: typeof data.occurredAtMs === "number" && data.occurredAtMs > 0 ? data.occurredAtMs : envelope.event_born_time,
     messageAiSendFlag: body.messageAiSendFlag === "DWS" ? "DWS" : undefined
   };
@@ -342,6 +370,7 @@ export class DingTalkChannel implements ChannelAdapter {
     const replyTo = text(quoted.message_id, quoted.messageId, quoted.openMessageId, m.replyToMessageId);
     const replyToConversationId = text(quoted.conversation_id, quoted.conversationId, quoted.openConversationId);
     const attachments = attachmentData(m, conversationId, messageId);
+    const forward = kind === "message" ? forwardedChatBody(m) : undefined;
     const tagged = m.mentions ?? m.at_users ?? m.atUsers ?? data.at_users;
     const mentions = (Array.isArray(tagged) ? tagged : []).flatMap(tag => {
       const v = fields(tag);
@@ -354,7 +383,8 @@ export class DingTalkChannel implements ChannelAdapter {
     return {
       channel: this.id, conversationId, messageId, senderId, kind, revision,
       ...(senderName && senderName !== "null" && senderName !== senderId ? { senderName } : {}),
-      text: messageBody(m.content ?? m.text ?? data.content),
+      text: forward?.text ?? messageBody(m.content ?? m.text ?? data.content),
+      ...(forward === undefined ? {} : { forwardedChat: true, forwardedChatCount: forward.count }),
       occurredAt: dingTalkTimestamp(m.create_time, m.createTime, m.recall_time, m.operation_time, m.event_time, m.timestamp),
       ...(replyTo ? { replyTo, ...(replyToConversationId ? { replyToConversationId } : {}) } : {}),
       ...(attachments.length ? { attachments } : {}),
@@ -496,11 +526,11 @@ export class DingTalkChannel implements ChannelAdapter {
     return result.success ? { ...receipt, state: "recalled" } : { ...receipt, state: "recall-unknown" };
   }
 
-  async history(conversationId: string, from: number, to: number): Promise<InboundMessage[]> {
+  async history(conversationId: string, from: number, to: number, signal?: AbortSignal): Promise<InboundMessage[]> {
     const start = new Date(Math.floor(from / 1000) * 1000).toISOString();
     const end = new Date(Math.ceil(to / 1000) * 1000).toISOString();
     const response = fields(await this.#transport.run(["chat", "+chat-messages", ...this.#recipient(conversationId),
-      "--start", start, "--end", end, "--order", "asc", "--page-all"]));
+      "--start", start, "--end", end, "--order", "asc", "--page-all"], undefined, signal ?? AbortSignal.timeout(12_000)));
     const result = outcome(response);
     const list = result.data.messages ?? fields(result.data.result).messages;
     const completeList = response.contractVersion === "im.message-list.v1" && response.complete === true

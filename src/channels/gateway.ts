@@ -144,6 +144,23 @@ export class ChannelGateway {
     return added;
   }
 
+  // Some provider message types can appear in chat history without a push event.
+  // Insert the original card through normal ingress without moving the general recovery cursor.
+  async recoverForwarded({ channel, conversationId }: Destination, from: number, through: number, signal?: AbortSignal): Promise<number> {
+    const adapter = this.#adapters.get(channel);
+    if (!adapter?.history || through <= from || signal?.aborted) return 0;
+    const messages = await adapter.history(conversationId, from, through, signal);
+    if (signal?.aborted) return 0;
+    let added = 0;
+    for (const message of messages) {
+      if (!message.forwardedChat || message.channel !== channel || message.conversationId !== conversationId ||
+          message.occurredAt < from || message.occurredAt >= through) continue;
+      if (this.receive(message)) added++;
+      else this.store.enrichForwardedChat(message);
+    }
+    return added;
+  }
+
   async resumeIntake(channel: string, rooms: readonly string[], through = Date.now()) {
     const configured = [...new Set(rooms)];
     const intake = this.store.resumeIntake(channel, configured);
