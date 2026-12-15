@@ -1364,6 +1364,8 @@ test("a late blocked-report receipt updates the task detail without re-opening o
     }
     assert.match(turn.objective, /specific missing record or upstream step/);
     assert.match(turn.objective, /not attempted, returned no match, or was unavailable/);
+    assert.match(turn.objective, /lead with the supported finding/);
+    assert.match(turn.objective, /Do not retell the investigation step by step/);
     return result("lead","",{action:"close",blockedSummary:{blocker:"Fixture blocked: the producer output wasn’t checked, so we cannot tell whether the value was generated."}});
   });
   f.channels.receive(message("fixture-readonly-source","Check the agreed interval"));
