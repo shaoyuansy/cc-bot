@@ -102,7 +102,7 @@ function fixtureReplyReview(body: any): Record<string, any> {
 function fixtureThreadPeer(current: string): Record<string, any> {
   if (current.includes('"tool_use_id":"toolu_thread_peer"')) return { type:"text", text:"Peer handoff sent." };
   const to = current.match(/Send to (cc-[a-f0-9]+)\./)?.[1];
-  const reference = current.match(/(?:work|review)-handoff:[a-f0-9-]+/)?.[0];
+  const reference = current.match(/(?:(?:work|review)-handoff|lead-dispatch):[a-f0-9-]+/)?.[0];
   assert.ok(to && reference, "Bound Thread peer route must be present");
   return {type:"tool_use",id:"toolu_thread_peer",name:"SendMessage",input:{to,message:reference,summary:"Thread peer handoff"}};
 }

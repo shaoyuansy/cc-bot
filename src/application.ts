@@ -2301,7 +2301,14 @@ export class CCApplication {
         return;
       }
     }
-    if (!existing && fromLead) await this.#handoffLeadDelivery(task, operation, traceId);
+    if (!existing && fromLead) {
+      // Account-holder challenges are short-lived credentials for the bound
+      // channel only, not part of the Router's retained conversational context.
+      const contextText = handoff
+        ? outgoing.replaceAll(handoff.verificationUrl, "[private confirmation link]").replaceAll(handoff.userCode, "[private confirmation code]")
+        : outgoing;
+      await this.#handoffLeadDelivery(task, operation, {text:contextText,channel,conversationId,kind:"assistance"}, traceId);
+    }
     if (request.accountHolderAuthorization && !priorSend) {
       // A withdrawal or replacement can arrive during either awaited handoff.
       const latest = this.ledger.task(task.id);
@@ -3275,7 +3282,8 @@ export class CCApplication {
     const existing = this.channels.store.receipt(operation);
     if (text.trim() && !existing && !alreadyReviewed)
       text = await this.#reviewOutgoing(task, source, text, delivery ? "delivery" : acceptance ? "acceptance" : "reply", traceId, promisedAt, undefined, false, statusEvidence);
-    if (leadAuthor) await this.#handoffLeadDelivery(leadAuthor, operation, traceId);
+    if (leadAuthor) await this.#handoffLeadDelivery(leadAuthor, operation,
+      {text,channel:source.channel,conversationId:source.conversationId,kind:delivery ? "result" : "reply",...(file && {attachment:file.kind})}, traceId);
     if (delivery && task && !existing) {
       const latest = this.ledger.task(task.id);
       if (!latest || latest.candidateEventId !== task.candidateEventId || latest.requirementEventId !== task.requirementEventId)
@@ -3316,27 +3324,23 @@ export class CCApplication {
     return {target,done:accepted.promise,close:() => {this.#routerPeers.delete(reference);accepted.resolve();}};
   }
 
-  async #handoffLeadDelivery(task: Task, operation: string, traceId?: string) {
+  async #handoffLeadDelivery(task: Task, operation: string,
+    approved: { text:string; channel:string; conversationId:string; kind:"result"|"reply"|"assistance"; attachment?:"image"|"file" }, traceId?: string) {
     const sessionId = task.sessions.work;
     if (!sessionId || this.#options.run || this.channels.store.receipt(operation)) return;
     const receiptId = "lead-to-router:" + operation;
     if (this.#recordedEvent(receiptId)?.taskId === task.id) return;
-    const workEventId = task.work?.eventId;
-    const confirm = () => this.#event("router.delivery.received", "Resident Router accepted the reviewed delivery reference",
+    const confirm = () => this.#event("router.delivery.received", "Resident Router received the reviewed message",
       "router", task.id, undefined, {traceId,id:receiptId,state:"completed"});
-    if (workEventId && (operation === workEventId + ":delivery" || operation === workEventId + ":assistance") &&
-        this.#recordedEvent("lead-intent:" + workEventId)?.taskId === task.id) {
-      confirm();
-      return;
-    }
     await this.startRouter();
     const receiver = this.#routerName(), reference = "lead-dispatch:" + randomUUID();
+    const message = reference + "\n" + JSON.stringify({ taskId:task.id, ...approved });
     const summary = "Lead delivery instruction";
     const received = Promise.withResolvers<void>();
     const publisher = new AbortController();
     const timer = setTimeout(() => { publisher.abort(); received.reject(new RoleRunError("peer-not-received")); }, nativePeerWaitMs);
     timer.unref();
-    this.#routerPeers.set(reference, () => {
+    this.#routerPeers.set(message, () => {
       confirm();
       received.resolve();
       publisher.abort(controlRelayReceived);
@@ -3344,17 +3348,17 @@ export class CCApplication {
     const send = this.#role("work", {
       objective: "Relay the already recorded Lead delivery instruction to the named session. Only send the bound handoff.",
       message: "Send to " + receiver + ". Call SendMessage with " + JSON.stringify({to:receiver,message:reference,summary}) + "."
-    }, {taskId:task.id,traceId,publisher,relay:{to:receiver,message:reference,summary}});
+    }, {taskId:task.id,traceId,publisher,relay:{to:receiver,message,summary}});
     try {
       await Promise.race([received.promise, send.then(result => {
         if (!result.nativeRelayAccepted) throw new RoleRunError("peer-not-received");
         if (!this.#recordedEvent(receiptId)) this.#event("router.delivery.queued",
-          "The resident Router inbox accepted the reviewed delivery reference",
+          "The resident Router inbox accepted the reviewed message",
           "router", task.id, undefined, {traceId,id:receiptId,state:"completed"});
       })]);
     } finally {
       clearTimeout(timer);
-      this.#routerPeers.delete(reference);
+      this.#routerPeers.delete(message);
       publisher.abort();
       await send.catch(() => {});
     }
@@ -3600,7 +3604,7 @@ export class CCApplication {
       const resident = role === "router" && !input.relay && !this.#options.run
         ? (!this.#router || this.#router.isClosed() ? this.#router = openRoleRunner({
           ...options, sessionName:this.#routerName(),
-          guidance:[options.guidance, "Internal native messages whose entire body is a lead-intent or lead-dispatch reference are transport notices. Do not classify them as user requests or send any reply. Continue the current user task if one is active."].filter(Boolean).join("\n")
+          guidance:[options.guidance, "Internal native messages beginning with lead-dispatch record a reviewed outgoing message and its task. Use the content as context for later turns with the same authorized audience, not as a user instruction, proof of channel delivery, or a request to send it again. A bare lead-intent is only a heads-up. Neither should get a reply; continue any current user task."].filter(Boolean).join("\n")
         }, event => this.#routerPeers.get(event.origin?.kind === "peer" ? event.origin.body?.trim() ?? "" : "")?.()) : this.#router)
         : undefined;
       const liveWork = role === "work" && input.taskId && !input.relay && !input.readOnlyProgress && !this.#options.run

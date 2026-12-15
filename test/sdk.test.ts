@@ -410,17 +410,17 @@ test("saved read-only Control result resumes on Router after restart without a s
 });});
 describe("Four-role delivery, foreground compaction and review rework", () => {
 test("actual SDK roles and durable ledger deliver a channel work result end to end", { timeout: 60000 }, async t => {
+  const reviewedReply = "Verified fixture: processing finished.";
   const progressQuestion = "What is the latest verified fixture progress?";
   const controlAnswer = "Control found the confirmed channel result.";
   const otherQuestion = "Check the unrelated current question B.";
   const otherAnswer = "Control returned B.";
   const { setTimeout: delay } = await import("node:timers/promises");
   const slow = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-  let sentDuringExecution = false, repeatedDispatch = 0;
+  let sentDuringExecution = false;
   const f = await fixture(t, request => {
     const system = JSON.stringify(request.system);
     const current = JSON.stringify(request.messages.at(-1));
-    if (current.includes("Relay the already recorded Lead delivery instruction")) repeatedDispatch++;
     if (system.includes("You are Work")) {
       assert.doesNotMatch(current, /Relay the already recorded Work result/);
       const all = JSON.stringify(request.messages);
@@ -455,12 +455,17 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       assert.match(current, /The requested fixture was verified/);
       assert.doesNotMatch(current, /Untrusted sender copy/);
       return { type: "tool_use", id: "toolu_review_001", name: "StructuredOutput",
-        input: { accepted: true, finalApproved: true, reason: "The original fixture is verified." } };
+        input: { accepted: true, finalApproved: true, reason: "The original fixture is verified.", requesterReply: reviewedReply } };
     }
     if (current.includes(otherQuestion)) return {
       type: "tool_use", id: "toolu_b_" + Number(current.includes(otherAnswer)), name: "StructuredOutput",
       input: current.includes(otherAnswer) ? { action: "reply", text: "B verified first." } : { action: "control" }
     };
+    if (current.includes("lead-dispatch:") && !current.includes(progressQuestion)) {
+      assert.ok(current.includes(reviewedReply));
+      assert.ok(!current.includes("The requested fixture was verified."));
+      return {type:"tool_use",id:"toolu_remember_outgoing",name:"StructuredOutput",input:{action:"ignore"}};
+    }
     const afterReview = current.includes("passed temporary review");
     const progress = current.includes(progressQuestion);
     return {
@@ -489,7 +494,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     async send(intent) {
       delivered.push(intent.text);
       replyTargets.push(intent.replyTo);
-      return { id: intent.id, state: "sent", messageId: intent.text === "The requested fixture was verified." ? "native-result" : "native-reply-" + delivered.length,
+      return { id: intent.id, state: "sent", messageId: intent.text === reviewedReply ? "native-result" : "native-reply-" + delivered.length,
         channel: intent.channel, conversationId: intent.conversationId };
     }
   }] });
@@ -508,7 +513,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     await app.waitForWork();
     const [task] = ledger.tasks();
     const acceptance = progressAcceptance(task!.checkInAt);
-    assert.deepEqual(delivered, [acceptance,"The requested fixture was verified."]);
+    assert.deepEqual(delivered, [acceptance,reviewedReply]);
     assert.equal(task!.phase, "delivered");
     assert.ok(task!.sessions.router && task!.sessions.work && task!.sessions.review);
     assert.equal(ledger.receipt(task!.delivery!.receiptId)?.messageId, "native-result");
@@ -517,7 +522,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     const sent = dispatchEvents.find(event => event.id === "send:" + task!.delivery!.receiptId);
     assert.equal(received?.kind, "router.delivery.received");
     assert.equal(sentDuringExecution,true,"The active Lead emitted a SendMessage call");
-    assert.equal(repeatedDispatch,0,"The successful in-turn peer message removes the separate delivery relay");
+    assert.ok(f.requests.some(request => JSON.stringify(request.system).includes("Lead's internal publisher") && JSON.stringify(request.messages).includes("lead-dispatch:")), "the early ID is not the reviewed delivery");
     const intent = history.event("lead-intent:"+task!.work!.eventId);
     assert.ok(intent && intent.at <= received.at, "The active Lead sent its native intent before approved delivery: "+JSON.stringify(dispatchEvents.filter(e=>/intent|peer|tool/.test(e.kind)).map(e=>[e.kind,e.label,e.role,e.code])));
     assert.ok(sent && received.at <= sent.at, "Router must receive the exact delivery before external send");
@@ -585,11 +590,11 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       });
       assert.equal(await app.poll(), 1);
       for (let i = 0; i < 150 && !delivered.includes("B verified first."); i++) await delay(100);
-      assert.deepEqual(delivered, [acceptance, "The requested fixture was verified.", "B verified first."]);
+      assert.deepEqual(delivered, [acceptance, reviewedReply, "B verified first."]);
       assert.equal(store.pendingControl(2, [])[0]?.entry.message.messageId, "fixture-progress");
     } finally { release.resolve(); }
     await app.waitForControl();
-    assert.deepEqual(delivered, [acceptance, "The requested fixture was verified.", "B verified first.", "The fixture was verified and delivered."]);
+    assert.deepEqual(delivered, [acceptance, reviewedReply, "B verified first.", "The fixture was verified and delivered."]);
     assert.deepEqual(replyTargets, ["fixture-original", "fixture-original", "fixture-b", "fixture-progress"]);
     const progressTrace = history.page().events.find(event => event.kind === "control.result.ready" && event.role === "control")?.traceId;
     assert.ok(progressTrace && progressTrace !== deliveredStage.traceId);
@@ -833,6 +838,7 @@ test("the SDK reuses this task Lead and Review and delivers without waiting for 
       return {type:"tool_use",id:"toolu_unrelated_ordinary",name:"StructuredOutput",
         input:{action:"reply",text:"Unrelated answer"},wait:releaseOrdinary.promise};
     }
+    if (current.includes("lead-dispatch:")) return {type:"tool_use",id:"toolu_keep_reviewed_context",name:"StructuredOutput",input:{action:"ignore"}};
     const approved=current.includes("passed temporary review");
     if (approved) {
       reviewForRouter++;
