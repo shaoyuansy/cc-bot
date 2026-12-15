@@ -499,6 +499,16 @@ export class ChannelStore {
       .run(id, JSON.stringify(receipt));
   }
 
+  enrichForwardedChat(message: InboundMessage): void {
+    const count = message.forwardedChatCount ?? 0;
+    if (!message.forwardedChat || !count) return;
+    this.#db.prepare(`UPDATE channel_inbox
+      SET body = json_set(body, '$.text', ?, '$.forwardedChat', json('true'), '$.forwardedChatCount', ?)
+      WHERE channel = ? AND conversation_id = ? AND message_id = ? AND kind = 'message' AND revision = ?
+        AND coalesce(json_extract(body, '$.forwardedChatCount'), 0) < ?`)
+      .run(message.text, count, message.channel, message.conversationId, message.messageId, message.revision, count);
+  }
+
   recoveredThrough(channel: string, conversationId: string): number | undefined {
     const row = this.#db.prepare(`SELECT recovered_through FROM channel_cursor
       WHERE channel = ? AND conversation_id = ?`).get(channel, conversationId) as { recovered_through: number } | undefined;

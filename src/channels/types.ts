@@ -26,6 +26,8 @@ export interface InboundMessage extends Destination {
   replyToConversationId?: string;
   operatorTaskInput?: { taskId: string; sessionId: string };
   origin?: "live" | "history";
+  forwardedChat?: true;
+  forwardedChatCount?: number;
   mentions?: string[];
   attachments?: Attachment[];
   reaction?: { name: string; operation: string };
@@ -131,7 +133,7 @@ export interface ChannelAdapter {
   recall?(receipt: DeliveryReceipt): Promise<DeliveryReceipt>;
   readMessage?(source: Omit<ReceiveResource, "attachment">): Promise<InboundMessage | undefined>;
   resolveDirectAssistanceRecipient?(name: string, signal?: AbortSignal): Promise<AssistanceRecipient | undefined>;
-  history?(conversationId: string, from: number, to: number): Promise<InboundMessage[]>;
+  history?(conversationId: string, from: number, to: number, signal?: AbortSignal): Promise<InboundMessage[]>;
   verifyOwnMessage?(message: InboundMessage, signal?: AbortSignal): Promise<boolean>;
   discoverResources?(source: Omit<ReceiveResource, "attachment">): Promise<Attachment[]>;
   receiveResource?(resource: ReceiveResource): Promise<Uint8Array>;

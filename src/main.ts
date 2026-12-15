@@ -101,7 +101,32 @@ function startDingTalkListener(subscription: DingTalkSubscription, recoverFrom?:
     },
     onRecoveryError: () => console.error("DingTalk history recovery failed")
   }).catch(() => { if (!service.signal.aborted) console.error("DingTalk stream stopped"); });
-  if ("conversationId" in subscription) loadDingTalkName(subscription.conversationId);
+  if ("conversationId" in subscription) {
+    loadDingTalkName(subscription.conversationId);
+    const adapter = ding.adapter;
+    const target = { channel: adapter.id, conversationId: subscription.conversationId };
+    const pollEvery = 15_000;
+    const started = Date.now();
+    let checkedThrough = started;
+    let failed = false;
+    // Independent of Router, and independent of pushes: a standalone card must also be received.
+    // Stagger rooms and keep at most one history request in flight per subscription.
+    const schedule = (delay: number) => {
+      if (service.signal.aborted) return;
+      setTimeout(() => {
+        if (service.signal.aborted) return;
+        const through = Date.now();
+        const signal = AbortSignal.any([service.signal, AbortSignal.timeout(12_000)]);
+        void service.channels.recoverForwarded(target, Math.max(started, checkedThrough - 30_000), through, signal)
+          .then(() => { checkedThrough = through; failed = false; })
+          .catch(() => {
+            if (!service.signal.aborted && !failed) console.error("DingTalk forwarded chat recovery failed");
+            failed = true;
+          }).finally(() => schedule(pollEvery));
+      }, delay).unref();
+    };
+    schedule(3_000 + Math.floor(Math.random() * (pollEvery - 3_000)));
+  }
 }
 
 if (ding) for (const subscription of ding.subscriptions)
