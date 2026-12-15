@@ -102,3 +102,26 @@ for (const changed of [false,true]) test("restart replays only the saved disposi
   assert.equal(ledger.events("task").filter(e=>e.kind==="start").length,1);
   assert.equal(ledger.events("task").filter(e=>e.kind==="review").length,1);
 });
+
+
+test("an approval that arrives after a requirement update cannot send the former result", async t => {
+  const dir = await mkdtemp(join(tmpdir(),"cc-review-change-"));
+  const ledger = new TaskLedger(":memory:");
+  const store = new ChannelStore(":memory:");
+  const channels = new ChannelGateway({store,adapters:[]});
+  const app = new CCApplication({workspace:dir,dataDir:dir,channels,ledger,run:async options => {
+    assert.equal(options.role,"review");
+    ledger.record("task",{kind:"add-source",source:{...source,messageId:"changed"},requirement:true});
+    return role("review","",{accepted:true,finalApproved:true,reason:"old result only"});
+  }});
+  t.after(async () => {await app.close();ledger.close();store.close();await rm(dir,{recursive:true,force:true});});
+  ledger.createTask({id:"task",title:"Existing task",at:old});
+  ledger.record("task",{kind:"start",at:old});
+  ledger.record("task",{kind:"work-complete",id:"work-a",sessionId:"original-lead",result:"Previous finding",at:old});
+  await app.poll();
+  await app.waitForWork();
+  assert.equal(ledger.task("task")?.interruption?.reason,"review-requirements-changed");
+  assert.equal(ledger.task("task")?.review,undefined);
+  assert.equal(ledger.task("task")?.work?.eventId,"work-a");
+  assert.deepEqual(ledger.finalReceiptsForWork("work-a"),[]);
+});

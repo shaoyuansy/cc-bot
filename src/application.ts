@@ -2192,11 +2192,12 @@ export class CCApplication {
       this.ledger.record(task.id, { kind:"interrupted", reason:"review-requirements-changed",
         detail:"Task requirements changed. The original Lead must apply the new input; the prior Review does not authorize delivery." });
     };
-    const currentResult = () => {
+    const currentResult = (reworkOnly = false) => {
       const row = this.ledger.task(task.id);
       if (row?.phase !== "completed" || row.work?.eventId !== work.eventId || row.followUp) return;
-      if (requirementsKey(row) !== requirements || row.review && row.review.requirementEventId !== row.requirementEventId ||
-          row.review?.requirements && row.review.requirements !== requirements) {
+      if (!reworkOnly && row.review?.accepted !== false && (requirementsKey(row) !== requirements ||
+          row.review && row.review.requirementEventId !== row.requirementEventId ||
+          row.review?.requirements && row.review.requirements !== requirements)) {
         staleReview();
         return;
       }
@@ -2212,15 +2213,15 @@ export class CCApplication {
       this.#event("lead.verified", "Lead recorded verification of the task result", "work", task.id, undefined, { traceId });
     }
     if (!judged.review) {
-      const requirements = [...(original ? [original] : []), ...updates];
-      const receivedSessionEventId = work.eventId + ":review-received";
+      const requestRecords = [...(original ? [original] : []), ...updates];
+      const receivedSessionEventId = work.eventId + ":review-received:" + requirements;
       const receivedSession = this.ledger.event(receivedSessionEventId);
       const interruptedCandidate = receivedSession?.kind === "link-session";
       const resume = interruptedCandidate ? receivedSession.sessionId : current.sessions.review;
       try {
         const directory = join(this.#taskWorkspace(task.id), "inputs");
         const attachments = interruptedCandidate ? undefined : [...new Set(await Promise.all(
-          requirements.flatMap(entry => this.channels.resourcesFor(sourceOf(entry))).map(async ({ source, attachment }) => {
+          requestRecords.flatMap(entry => this.channels.resourcesFor(sourceOf(entry))).map(async ({ source, attachment }) => {
             const receipt = await this.channels.resourceReceipt(source, directory);
             const file = receipt?.state === "downloaded" && await this.#artifact(task.id, { name: receipt.path, kind: "file" });
             const label = attachment.name ?? attachment.kind;
@@ -2245,7 +2246,7 @@ export class CCApplication {
           message: original ? original.message.text || (original.message.attachments?.length
             ? "The original request is in the attached material." : "The original request has no text.")
             : current.source ? "The original message text is unavailable." : current.title,
-          attachments, history: [...new Set(requirements.flatMap(entry => this.#sourceHistory(entry)))],
+          attachments, history: [...new Set(requestRecords.flatMap(entry => this.#sourceHistory(entry)))],
           evidence: [
             ...(original ? [requestReference(original)] : []),
             ...updates.map(entry => "Requirement update: " + JSON.stringify({
@@ -2259,11 +2260,13 @@ export class CCApplication {
         }, { taskId: task.id, traceId, schema: reviewSchema, guidance: reviewGuide, resume, receivedSessionEventId,
           handoff: interruptedCandidate ? undefined : { taskId: task.id, sessionId: work.sessionId, from: "work" } });
         const verdict = review.output as { accepted: boolean; reason: string; artifact?: WorkArtifact; finalApproved?: boolean; requesterReply?: string };
-        if (!currentResult() || dueReview && !this.ledger.currentDueTask(dueReview)) return;
+        // A rejection can only trigger rework, which reads the latest request. An approval
+        // never applies to requirements that arrived after this review was started.
+        if (!currentResult(!verdict.accepted) || dueReview && !this.ledger.currentDueTask(dueReview)) return;
         this.ledger.record(task.id, {kind:"link-session",role:"review",sessionId:review.sessionId});
         const reviewed = { kind: "review" as const, sessionId: review.sessionId, accepted: verdict.accepted,
           reason: verdict.reason, artifact: verdict.accepted ? verdict.artifact : undefined, workEventId: work.eventId,
-          requirements: requirementsKey(current),
+          requirements,
           finalApproved: verdict.accepted ? verdict.finalApproved : undefined,
           requesterReply: verdict.accepted && verdict.finalApproved && typeof verdict.requesterReply === "string"
             ? requesterReadyText(verdict.requesterReply) || undefined : undefined };
@@ -2291,7 +2294,7 @@ export class CCApplication {
     const reviewId = verdict.eventId ?? work.eventId + ":legacy-review:" + verdict.at;
     const handoff = { taskId: task.id, sessionId: verdict.sessionId };
     if (!verdict.accepted) {
-      this.#startWork(judged, "Address this review in the original task Lead. Fix only the missing condition and verify it; keep previously verified work. For missing query evidence, recover the prior tool response or reviewed artifact and hand it over privately. If unavailable, report the supported findings and the gap; do not run the same query without a new reason or ask the requester for access already used. Review finding: " + verdict.reason, handoff, undefined, traceId,
+      this.#startWork(judged, "Address this review in the original task Lead. Apply the latest requirements; fix only the missing condition that still applies and verify it. Keep previously verified work. For missing query evidence, recover the prior tool response or reviewed artifact and hand it over privately. If unavailable, report the supported findings and the gap; do not run the same query without a new reason or ask the requester for access already used. Review finding: " + verdict.reason, handoff, undefined, traceId,
         undefined, undefined, [], undefined, work.progressRequest);
       return;
     }
