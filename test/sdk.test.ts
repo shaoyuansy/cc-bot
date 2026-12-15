@@ -33,7 +33,7 @@ test("official SDK executes the Work Bash call with no interactive approvals", {
   assert.match(JSON.stringify(f.requests[1].messages), /cc-bot-work-bash-ok/);
 });
 
-test("a completed SDK turn persists its result without joining a background Bash command", { timeout: 25000 }, async (t) => {
+test("a pending channel receipt preserves the original native operation owner", { timeout: 25000 }, async (t) => {
   let signalFile: string;
   let markerFile: string;
   const f = await fixture(t, (_, n) => n === 1
@@ -45,26 +45,37 @@ test("a completed SDK turn persists its result without joining a background Bash
     : { type: "text", text: "Background operation started; confirmation is pending." });
   signalFile = join(f.dataDir, "fixture-confirmed");
   markerFile = join(f.dataDir, "fixture-finished");
-  const { runRole } = await import("../src/role-runner.ts");
+  const { openRoleRunner, finishRoleRun } = await import("../src/role-runner.ts");
+  const { retainedOperationDeadline } = await import("../src/operation-lifetime.ts");
   const controller = new AbortController();
   t.after(() => controller.abort());
   let shellId: string | undefined;
   let shellFinished = false;
   let persisted: string | undefined;
-  const result = await runRole({ ...f, role: "work", abortController: controller }, {
+  const runner = openRoleRunner({ ...f, role: "work", abortController: controller });
+  const result = await finishRoleRun(() => runner.run({
     objective: "Start the operation and report its handoff", message: "Do not wait for the command to finish"
   }, event => {
     if (event.type !== "system") return;
     if (event.subtype === "task_started" && event.task_type === "local_bash" && event.is_backgrounded)
       shellId = event.task_id;
     if (event.subtype === "task_notification" && event.task_id === shellId) shellFinished = true;
-  }, undefined, result => {
+  }), () => runner.closeAfterTurn(), result => {
     assert.ok(shellId, "the real SDK did start a background shell");
     assert.equal(shellFinished, false, "report the model turn before shell completion");
     persisted = result.text;
   });
   assert.equal(result.text, "Background operation started; confirmation is pending.");
   assert.equal(persisted, result.text);
+  const expiresAt = new Date(Date.now() + 10000).toISOString();
+  const source = {channel:"fixture",conversationId:"private",messageId:"request"};
+  const task = {id:"attempt", phase:"running", candidateEventId:"candidate",
+    work:{eventId:"candidate",operation:{authorization:{expiresAt}}}} as import("../src/ledger/types.ts").Task;
+  const pending = {id:"candidate:assistance",taskId:"attempt",source,outcome:"unknown",
+    assistance:{...source,authorizationRequester:source,checkAt:expiresAt}} as import("../src/ledger/types.ts").Receipt;
+  assert.equal(retainedOperationDeadline(task,"candidate",{...pending,outcome:"failed"}),undefined);
+  assert.equal(retainedOperationDeadline({...task,candidateEventId:"replacement"},"candidate",pending),undefined);
+  runner.finishStandaloneBy(retainedOperationDeadline(task,"candidate",pending));
   await writeFile(signalFile, "approved");
   const { setTimeout: delay } = await import("node:timers/promises");
   const until = Date.now() + 2500;

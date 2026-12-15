@@ -1,3 +1,4 @@
+import { retainedOperationDeadline } from "./operation-lifetime.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, lstat, realpath } from "node:fs/promises";
@@ -2754,12 +2755,10 @@ export class CCApplication {
         }
         if (!hasLaterWork() && !recorded.followUp) await this.#finishWork(recorded, traceId);
       } finally {
-        const wait = this.ledger.task(task.id)?.followUp?.plan;
         if (finishStandalone) {
           const latest = this.ledger.task(task.id);
-          const authorization = latest?.candidateEventId === workEventId && latest.phase === "running" &&
-            latest.interruption?.reason === "disconnected" ? latest.work?.operation?.authorization : undefined;
-          finishStandalone(wait?.kind === "person" ? wait.checkAt : authorization?.expiresAt);
+          finishStandalone(retainedOperationDeadline(latest, workEventId,
+            this.ledger.receipt(workEventId + ":assistance")));
         }
       }
     }, !!basedOn);
