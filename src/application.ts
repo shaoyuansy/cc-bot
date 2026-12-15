@@ -2452,9 +2452,7 @@ export class CCApplication {
             scope?.batchDecision ? routerBatchSchema : routerSingleSchema, guidance: dispatchGuide, handoff
         });
         const changes = (result.output as RouterMemory | undefined)?.memoryChanges;
-        if (Array.isArray(changes) && changes.length) {
-          await this.#options.stageRouterMemory?.(changes).catch(() => console.error("Could not stage Router memory"));
-        }
+        if (Array.isArray(changes) && changes.length) this.#stageLearnedMemory(changes, "router", scope?.taskId, scope?.traceId);
         this.#routerId = result.sessionId;
         writeFileSync(join(this.#options.dataDir, "router-session"), this.#routerId);
         return (scope?.batchDecision ? result.output : singleRouterDecision(result.output)) as T;
@@ -2610,12 +2608,21 @@ export class CCApplication {
         const active = this.ledger.task(task.id);
         if (active?.phase !== "running" || active.candidateEventId && active.candidateEventId !== workEventId) return;
         this.ledger.record(task.id, {kind:"link-session",role:"work",sessionId:result.sessionId});
-        const {rawOperation,replySelection,...candidate}=workCompletion(result.text, verified && !current.operationGoal);
+        const {rawOperation,roundMemory,replySelection,...candidate}=workCompletion(result.text, verified && !current.operationGoal);
         completed = this.ledger.record(task.id, {id:workEventId, kind:"work-complete", sessionId:result.sessionId,
           ...candidate, operation:operationCheckpoint(rawOperation,result.toolReceipts ?? []), instruction, memoryEvidence:result.memoryEvidence,
           permissionDenials:result.permissionDenials, toolReceipts:result.toolReceipts, progressRequest,
           resultRequest: replySelection === "original" ? undefined : resultRequest, responseRequest, operationInputSequence, verificationReceiptId, replySelection, transcriptEntryId:result.transcriptEntryId});
         this.#event("work.recorded", "Work result persisted", "work", task.id, undefined, {id:"work:" + workEventId, traceId});
+        const lesson = roundMemory as (Partial<RouterMemoryChange> & {receiptId?:unknown}) | undefined;
+        if (verified && lesson && typeof lesson.entry === "string" && typeof lesson.text === "string" &&
+            (lesson.replace === undefined || typeof lesson.replace === "string") &&
+            typeof lesson.receiptId === "string" && result.toolReceipts?.some(receipt =>
+              receipt.id === lesson.receiptId && receipt.outcome === "tool-returned" && !receipt.deviceChallenge &&
+              !/^(SendMessage|StructuredOutput|Write|Edit)$/i.test(receipt.tool))) {
+          const {entry,text,replace} = lesson;
+          this.#stageLearnedMemory([{entry,text,...(replace && {replace})}], "work", task.id, traceId);
+        }
       };
       try {
         if (current.source && !this.#options.run) dispatchIntent = this.#prepareDispatchIntent(task.id, workEventId, traceId);
@@ -2939,12 +2946,8 @@ export class CCApplication {
         judged = settled;
         const lesson = !work.operation?.authorization && reviewed.accepted && currentResult()
           && Array.isArray(verdict.memoryChanges) && verdict.memoryChanges.length === 1 && verdict.memoryChanges[0];
-        if (lesson && typeof lesson.entry === "string" && typeof lesson.text === "string" && this.#options.stageRouterMemory) {
-          await this.#options.stageRouterMemory([lesson]).catch(() => {
-            this.#event("memory.learning.failed", "The verified lesson could not be staged", "review", task.id, undefined,
-              {traceId,state:"failed"});
-          });
-        }
+        if (lesson && typeof lesson.entry === "string" && typeof lesson.text === "string")
+          this.#stageLearnedMemory([lesson], "review", task.id, traceId);
       } catch (error) {
         if (error instanceof RoleRunError && error.availability) {
           this.#deferredReviews.set(task.id, work.eventId);
@@ -3199,6 +3202,15 @@ export class CCApplication {
     } else if (delivery.action === "assist" && task.source && delivery.assistance) {
       await this.#assist(judged, task.source, delivery.assistance, work.eventId + ":assistance", traceId, undefined, undefined, true);
     }
+  }
+
+  #stageLearnedMemory(changes: readonly RouterMemoryChange[], role: Role, taskId?: string, traceId?: string) {
+    if (!changes.length || !this.#options.stageRouterMemory) return;
+    // A knowledge write never holds a task result, review or outgoing reply.
+    void Promise.resolve().then(() => this.#options.stageRouterMemory!(changes)).catch(() => {
+      this.#event("memory.learning.failed", "The verified lesson could not be staged", role, taskId, undefined,
+        {traceId,state:"failed"});
+    });
   }
 
   #trackWork(taskId: string, run: (hasLaterWork: () => boolean) => Promise<void>, progressOnly = false) {

@@ -912,6 +912,7 @@ for(const finalApproved of [true,false]) test("an accepted independent finding s
   const first="Verify the source comparison", second="Check another source comparison";
   const lesson={entry:"comparison-source-key.md",text:"> Match both records by a stable ID before comparing fields.\n\nSummary: Match immutable IDs.\n\n**Why:** Names can repeat.\n\n**How to apply:** Join by stable ID."};
   const staged:unknown[]=[];
+  const written=Promise.withResolvers<void>();
   const directory=await mkdtemp(join(tmpdir(),"cc-learned-memory-"));
   t.after(()=>rm(directory,{recursive:true,force:true}));
   const knowledge=await (await import("../src/knowledge/index.ts")).openKnowledge(directory);
@@ -936,9 +937,11 @@ for(const finalApproved of [true,false]) test("an accepted independent finding s
   },undefined,undefined,undefined,undefined,undefined,false,{stageRouterMemory:async changes=>{
     await knowledge.stageRouterMemory(changes);
     staged.push(...changes);
+    written.resolve();
   }});
   f.channels.receive(message("learn-original",first));
   await f.app.poll();await f.app.waitForWork();
+  await written.promise;
   assert.deepEqual(staged,[lesson]);
   if(!finalApproved) assert.equal(f.ledger.tasks()[0]?.followUp?.plan.kind,"time");
   f.channels.receive(message("learn-following",second));
@@ -946,6 +949,43 @@ for(const finalApproved of [true,false]) test("an accepted independent finding s
   assert.equal(used,true);
   assert.equal(reviews,2);
   assert.deepEqual(staged,[lesson]);
+});
+
+test("a pending Lead memory write cannot delay its result and an unobserved lesson is ignored", async t => {
+  const writeEntered=Promise.withResolvers<void>(), releaseWrite=Promise.withResolvers<void>(), wrote=Promise.withResolvers<void>();
+  const changes:unknown[]=[];
+  const first="Verify the process status and report", second="Check a different verified result";
+  const lesson={entry:"verified-status.md",text:"> Verify the client status before recording a result.\n\nSummary: Check client status.\n\n**Why:** Dispatch does not prove completion.\n\n**How to apply:** Read the original client state."};
+  const f=await fixture(t,async(options,turn,observe)=>{
+    if(options.role==="router") return result("router","",{action:"work",title:turn.message,instruction:turn.message});
+    if(options.role==="review") {
+      assert.ok(!(turn.evidence??[]).join(" ").includes("<round-memory>"));
+      return result("review","",{accepted:true,finalApproved:true,reason:"Verified fixture."});
+    }
+    const receiptId = "current-native-evidence";
+    observe?.({type:"assistant",message:{content:[{type:"tool_use",id:receiptId,name:"Read"}]}} as SDKMessage);
+    observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:receiptId,content:"Persisted native client status"}]}} as SDKMessage);
+    return result("lead-"+turn.message, "Checked the client.\n<round-memory>"+JSON.stringify({...lesson,receiptId:turn.message===first?receiptId:"missing-observation"})+"</round-memory>");
+  },undefined,undefined,undefined,undefined,undefined,false,{stageRouterMemory:async input=>{
+    writeEntered.resolve();
+    await releaseWrite.promise;
+    changes.push(...input);
+    wrote.resolve();
+  }});
+  f.channels.receive(message("nonblocking-memory",first));
+  try {
+    await f.app.poll();
+    await writeEntered.promise;
+    await f.app.waitForWork();
+    assert.deepEqual(changes,[]);
+    assert.equal(f.ledger.tasks()[0]?.phase,"delivered");
+    assert.ok(f.sent.some(x=>x.text==="Checked the client."));
+    assert.ok(f.sent.every(x=>!x.text.includes(lesson.entry)));
+  } finally { releaseWrite.resolve(); }
+  await wrote.promise;
+  f.channels.receive(message("missing-evidence-memory",second));
+  await f.app.poll();await f.app.waitForWork();
+  assert.deepEqual(changes,[lesson]);
 });
 
 for (const verdict of ["empty", "reply-rejected"] as const)
