@@ -288,6 +288,7 @@ const blockedReplyGuide = "Write blockedSummary in the recipient's language: giv
 
 function formatBlockedReply(decision: Decision | undefined): string | undefined {
   const oneLine = (value: unknown) => typeof value === "string" ? value.replace(/\s+/gu, " ").trim() : "";
+  if (decision?.nativeReviewedReply) return decision.text?.trim() || undefined;
   const summary = decision?.blockedSummary;
   if (summary) {
     const blocker = oneLine(summary.blocker);
@@ -883,7 +884,7 @@ export class CCApplication {
         if (!current || (!current.sessions.work && !initializeLead)) return;
         const schema = { ...reviewDispositionSchema, properties:{...reviewDispositionSchema.properties,
           action:{enum:this.#options.run ? (savedResultNeedsReview ? ["review","control","close","follow_up","assist"] : ["work","control","close","follow_up","assist"]) : ["close","follow_up"]}}};
-        const guidance="This is the original ledger breakpoint reminder. Use the original request, subsequent task messages, and the verified results. Resolve it in this turn with a real next condition or close. If notifying the requester, draft the accurate status in text; that text must pass reply review before sending. Ask your existing evidence tool for recorded facts if needed. Do not wait simply because you checked. " + blockedReplyGuide;
+        const guidance="This is the original ledger breakpoint reminder. Use the original request, subsequent task messages, and the verified results. Resolve it in this turn with a real next condition or close. If notifying the requester, draft the exact accurate status in text and send it to the reviewer address provided for this turn before returning the decision. Do not use a previous reviewer address. Ask your existing evidence tool for recorded facts if needed. Do not wait simply because you checked. " + blockedReplyGuide;
         const checked = !this.#options.run && current.source ? await this.#leadWithOutwardReview(current,current.source,traceId,{...turn,task:task.id},{
           purpose:"task-reply",schema,guidance,ledgerReminder:true,
           extract:lead=>{
@@ -2238,14 +2239,11 @@ export class CCApplication {
     const review=this.#role("review", {objective:"Await the Lead's draft.",message:"No draft received yet."}, {
       taskId:task.id,traceId,sessionName:team.receiver,publisher:abort,replyReview:true,nativeReplyPeer:true,liveVerification:config.purpose!=="task-reply",
       passivePeer:{reference:team.request,ready:ready.resolve,onReceived:body=>{team.received=body;}},
-      schema:{type:"object",properties:{accepted:{type:"boolean"},text:{type:"string"},reason:{type:"string"},
-        ...(config.purpose==="verification" && {memoryChanges:{...memoryChangeListSchema,maxItems:1}})},
-        required:["accepted","text","reason"],additionalProperties:false},
       guidance:contract + " Review the exact candidate and its intended reply route received from the Lead. Edit out unsupported claims and approve the remaining useful message if it answers what is known and what is missing. A supported blocked result is an answer; reject only if the proposed communication cannot safely be repaired in this review. " +
         (config.purpose!=="task-reply" ? "If the native Lead provides a specific read-only check and its reported response, independently verify the smallest necessary observation using the available read-only source. Do not request a Host relay, repeat the original action, inspect credentials, or infer identity from a successful read. Approve a narrowly accurate result after checking it and keep evidence out of the user-facing text. " : "") +
         "Requester question and authorized evidence: " + JSON.stringify({question:turn.message,history:turn.history,facts:turn.currentFacts}) +
         (config.purpose==="verification" ? "\nIf a confirmed new reusable procedure is absent from the remembered guidance, add one minimal memoryChanges entry in your structured verdict. Do not record the current login state, credentials, short codes, transient output or chat text." : "") +
-        "\nSendMessage to " + team.lead + " with " + team.response + " on the first line, then JSON with accepted, text (exact approved reply; empty if rejected) and reason. Record the same verdict with StructuredOutput."
+        "\nSendMessage to " + team.lead + " with " + team.response + " on the first line, then JSON with accepted, text (exact approved reply; empty if rejected) and reason. Send the verdict even when rejected; this native message is the only verdict. Finish after SendMessage succeeds."
     }).catch(()=>undefined).finally(ready.resolve);
     try {
       await ready.promise;
@@ -2262,7 +2260,7 @@ export class CCApplication {
           " on the first line, then JSON with taskId, full approved text and the approved route, without internal evidence or credentials. Then return the exact approved text and route. If rejected, do not present the unapproved draft as ready."].filter(Boolean).join(" ")});
       const proposed=config.extract(lead);
       if (!proposed) return {lead,approvedText:undefined};
-      let verdict: {accepted?:boolean;text?:string;reason?:string}|undefined, received: {candidate?:string;route?:string}|undefined;
+      let verdict: ({accepted?:boolean;text?:string;reason?:string}&RouterMemory)|undefined, received: {candidate?:string;route?:string}|undefined;
       try {
         if(team.peerVerdict)verdict=JSON.parse(team.peerVerdict.slice(team.response.length+1));
         if(team.received)received=outwardDraft(team.received.slice(team.request.length+1),config.purpose!=="task-reply");
@@ -2270,12 +2268,11 @@ export class CCApplication {
       if (!team.candidate || received?.candidate!==team.candidate || (received.route ?? "current")!==proposed.route ||
           !team.returned || !verdict?.accepted || !verdict.text?.trim())
         throw new ReplyDraftRejected(verdict?.reason?.trim() || "The original Lead did not receive an approved native reply verdict for this route.");
-      const verified = (await review)?.output as (typeof verdict & RouterMemory) | undefined;
       const text=requesterReadyText(verdict.text);
       const packet=dispatch.payload();
       let handedOff: {taskId?:string;text?:string;route?:string} | undefined;
       try {if(packet)handedOff=JSON.parse(packet.slice(dispatch.target.reference.length+1));} catch {}
-      if (!text || !verified?.accepted || verified.text?.trim()!==verdict.text.trim() ||
+      if (!text ||
           handedOff?.taskId!==task.id || handedOff.route!==proposed.route || requesterReadyText(handedOff.text??"")!==text)
         throw new ReplyDraftRejected("The Lead's native delivery packet did not match the independently approved reply.");
       if (!lead.dispatchIntentSubmitted)
@@ -2285,9 +2282,9 @@ export class CCApplication {
         const arrived=await Promise.race([dispatch.done.then(()=>true),new Promise<boolean>(resolve=>{timer=setTimeout(()=>resolve(false),nativePeerWaitMs);})]);
         if(!arrived)throw new RoleRunError("native-lead-router-handoff-not-received");
       } finally {clearTimeout(timer);}
-      if(config.purpose==="verification" && verified.memoryChanges?.length===1 &&
+      if(config.purpose==="verification" && verdict.memoryChanges?.length===1 &&
           lead.toolReceipts?.some(receipt=>receipt.outcome==="tool-returned" && !/^(SendMessage|StructuredOutput)$/i.test(receipt.tool)))
-        this.#stageLearnedMemory(verified.memoryChanges,"review",task.id,traceId);
+        this.#stageLearnedMemory(verdict.memoryChanges,"review",task.id,traceId);
       this.#event("reply.review","Original Lead received the approved reply directly", "review",task.id, undefined,{traceId,state:"completed"});
       return {lead,approvedText:text};
     } finally { abort.abort();dispatch.close(); }
@@ -3029,10 +3026,10 @@ export class CCApplication {
           reviewAbort=new AbortController();
           reviewResult=this.#role("review", {objective:"Wait for the Lead to ask for review through native SendMessage.",message:"No task assignment has been made."}, {
             taskId: task.id, traceId, resume:current.sessions.review, sessionName:team.receiver, publisher:reviewAbort,
-            schema:reviewSchema, passivePeer:{reference:team.request,ready:ready.resolve,onReceived:body=>{team.received=body;}},
+            passivePeer:{reference:team.request,ready:ready.resolve,onReceived:body=>{team.received=body;}},
             guidance: reviewGuide + " The Lead chooses when to ask. Review the exact candidate in the native request, not an earlier result. Task requirement: " + carriedRequirements.join("\n") +
               " Verify the concrete tool output and the outward wording; a successful invocation alone proves neither. Return finalApproved only when the proposed result can be sent as written. If the result reveals a verified workflow or reusable configuration location that is not already remembered, propose one minimal memoryChanges entry with the method and when it applies, not a credential value or a claim that a login stays active. Before ending your turn, call SendMessage to " + team.lead +
-              " with " + team.response + " on the first line and your actual verdict, evidence gap, and useful next step below it. Then record the same verdict using StructuredOutput."
+              " with " + team.response + " on the first line, then a JSON verdict with accepted, finalApproved, reason and optional requesterReply, verifiedOperation or memoryChanges. finalApproved is true only when the whole task and outward reply are ready. Send the verdict even when rejected; this native message is the only verdict. Finish after SendMessage succeeds."
           }).catch(()=>undefined).finally(ready.resolve);
           await ready.promise;
         }
@@ -3119,7 +3116,8 @@ export class CCApplication {
           if (peerReview?.candidate && peerReview.candidate === receivedCandidate && peerReview.returned && recorded.work?.result.trim() === peerReview.candidate.trim() &&
               recorded.requirementEventId === current.requirementEventId) {
             const result = await reviewResult;
-            const verdict = result?.output as (RouterMemory & {accepted?:boolean; reason?:string; finalApproved?:boolean; requesterReply?:string; verifiedOperation?:{receiptId:string;nextStep:string}}) | undefined;
+            let verdict: (RouterMemory & {accepted?:boolean; reason?:string; finalApproved?:boolean; requesterReply?:string; verifiedOperation?:{receiptId:string;nextStep:string}}) | undefined;
+            try { if (peerReview.peerVerdict) verdict=JSON.parse(peerReview.peerVerdict.slice(peerReview.response.length+1)); } catch {}
             const latest = this.ledger.task(task.id);
             if (latest?.candidateEventId === workEventId && latest.requirementEventId === current.requirementEventId && result && verdict?.accepted === true && typeof verdict.finalApproved === "boolean") {
               const requirements=id([latest.requirementEventId ?? "", ...[...(latest.source ? [latest.source] : []), ...(latest.requirementSources ?? [])].map(ref=>JSON.stringify([ref,
@@ -4045,7 +4043,7 @@ export class CCApplication {
           }
         }
         const inTurnReview=input.inTurnReview;
-        if (inTurnReview?.replyOnly && event.type==="user" && event.origin?.kind==="peer" &&
+        if (inTurnReview && event.type==="user" && event.origin?.kind==="peer" &&
             event.origin.body?.startsWith(inTurnReview.response+"\n")) inTurnReview.peerVerdict=event.origin.body;
         if (input.passivePeer && event.type === "user" && event.origin?.kind === "peer" && event.origin.body?.startsWith(input.passivePeer.reference+"\n")) {
           input.passivePeer.onReceived(event.origin.body);

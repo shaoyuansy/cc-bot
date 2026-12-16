@@ -1372,7 +1372,8 @@ test("native outward review returns directly to the original Lead turn: " + kind
     const sys=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1)),all=JSON.stringify(request.messages);
     if(last.includes("Structured output provided successfully"))return {type:"text",text:"Recorded."};
     if(sys.includes("independent outward reply reviewer")){
-      if(all.includes("toolu_native_outward_verdict"))return {type:"tool_use",id:"toolu_native_outward_record",name:"StructuredOutput",input:verdict};
+      if(all.includes("toolu_native_outward_verdict"))return {type:"text",text:"Verdict sent."};
+      assert.ok(!request.tools?.some(tool=>tool.name==="StructuredOutput"),"native review must not finish via a separate output tool");
       const ref=all.match(/reply-draft:([0-9a-f-]+)/)?.[1], lead=sys.match(/SendMessage to (cc-(?:progress-lead|inquiry)-[0-9a-f]+)/)?.[1];
       assert.ok(ref&&lead&&all.includes(draft),"the reviewer receives the draft as a native peer message");
       sawDraft=true;
@@ -1463,13 +1464,13 @@ for (const [changedAfterReview,blocked] of [[false,false],[true,false],[false,tr
     const sys=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1)),all=JSON.stringify(request.messages);
     if(last.includes("Structured output provided successfully"))return {type:"text",text:"Verdict recorded."};
     if(sys.includes("You are a temporary reviewer")){
-      if(last.includes("toolu_owned_verdict"))return {type:"tool_use",id:"toolu_owned_structured",name:"StructuredOutput",
-        input:{accepted:true,finalApproved:!blocked,reason:"Checked the scope and evidence.",requesterReply:candidate}};
+      if(last.includes("toolu_owned_verdict"))return {type:"text",text:"Verdict sent."};
+      assert.ok(!request.tools?.some(tool=>tool.name==="StructuredOutput"));
       const reference=last.match(/review-request:([0-9a-f-]+)/)?.[1];
       const lead=sys.match(/SendMessage to (cc-(?:lead|inquiry)-[0-9a-f]+)/)?.[1];
       assert.ok(reference && lead && last.includes(candidate),"Review receives the original Lead's candidate through the SDK");
       reviewed=true;
-      return {type:"tool_use",id:"toolu_owned_verdict",name:"SendMessage",input:{to:lead,message:"review-verdict:"+reference+"\nAccepted: scope and evidence match.",summary:"Independent verdict"}};
+      return {type:"tool_use",id:"toolu_owned_verdict",name:"SendMessage",input:{to:lead,message:"review-verdict:"+reference+"\n"+JSON.stringify({accepted:true,finalApproved:!blocked,reason:"Accepted: scope and evidence match.",requesterReply:candidate}),summary:"Independent verdict"}};
     }
     if(sys.includes("You are Work")){
       const route=(sys+all).match(/Your Thread Review is available at (cc-review-[0-9a-f]+)/)?.[1];
