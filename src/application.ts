@@ -4337,8 +4337,20 @@ export class CCApplication {
           } } };
         }] }] } : relayHooks
       };
+      let reviewPromptAt:number|undefined;
       options.hooks = {
         ...options.hooks,
+        ...(role==="review" && input.replyReview && input.passivePeer && {UserPromptSubmit:[
+          ...(options.hooks?.UserPromptSubmit??[]),
+          {hooks:[async event=>{
+            if(event.hook_event_name==="UserPromptSubmit" && (event.source===undefined || event.source==="system")) {
+              const peer=/^<cross-session-message(?:\s[^>]+)?>\r?\n/u.exec(event.prompt);
+              const line=(peer ? event.prompt.slice(peer[0].length) : event.prompt).split(/\r?\n/,1)[0];
+              if(line===input.passivePeer?.reference) reviewPromptAt??=Date.now();
+            }
+            return {}; // Observation only; no prompt changes or extra model turn.
+          }]}
+        ]}),
         ...(role === "router" && { PreToolUse: [
           ...(options.hooks?.PreToolUse ?? []),
           {matcher:"^StructuredOutput$",hooks:[async event => {
@@ -4448,8 +4460,12 @@ export class CCApplication {
             event.origin.body?.startsWith(inTurnReview.response+"\n")) inTurnReview.peerVerdict=event.origin.body;
         if (input.passivePeer && event.type === "user" && event.origin?.kind === "peer" && event.origin.body?.startsWith(input.passivePeer.reference+"\n")) {
           input.passivePeer.onReceived(event.origin.body,event.session_id ?? observedSessionId);
-          if(role==="review")this.#event("review.input.received","Reviewer received the actual native request",role,input.taskId,undefined,
-            {...scope,id:input.passivePeer.reference+":received",state:"completed"});
+          if(role==="review") {
+            if(reviewPromptAt!==undefined) this.#event("review.input.accepted","Native review draft entered the SDK",role,input.taskId,undefined,
+              {...scope,id:input.passivePeer.reference+":accepted",at:reviewPromptAt,state:"completed"});
+            this.#event("review.input.received","Application observed the SDK review handoff",role,input.taskId,undefined,
+              {...scope,id:input.passivePeer.reference+":received",state:"completed"});
+          }
         }
         operations?.observe(event);
         const compactSample = event.type === "system" && event.subtype === "compact_boundary";

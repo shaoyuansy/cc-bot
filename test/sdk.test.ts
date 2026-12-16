@@ -1563,7 +1563,16 @@ test("native outward review returns directly to the original Lead turn: " + kind
       assert.ok(!sent.some(item=>item.text.includes("round-memory")));
     }
     assert.ok(sawOriginalRouter,"the original Router turn sends the actual new question to the Lead via SDK");
-    if (inlineVerification) assert.deepEqual([inlineCalls,publicationTurns],[1,0],"no second Router publication turn");
+    if (inlineVerification) {
+      assert.deepEqual([inlineCalls,publicationTurns],[1,0],"no second Router publication turn");
+      const events=app.snapshot().events;
+      const submitted=events.find(x=>x.kind==="review.input.accepted");
+      const observed=events.find(x=>x.kind==="review.input.received");
+      const response=events.filter(x=>x.kind==="model.response"&&x.role==="review").at(-1);
+      assert.ok(submitted&&observed&&response,JSON.stringify(events.filter(x=>x.role==="review").map(x=>[x.kind,x.at])));
+      assert.ok(Date.parse(observed.at)-Date.parse(submitted.at)>=70,"native input timestamp excludes the deliberately delayed first model response");
+      assert.ok(Date.parse(response.at)>=Date.parse(observed.at));
+    }
     assert.ok(!f.requests.some(r=>JSON.stringify(r.messages).includes("Speak directly to your teammate from this original session.")));
   } finally {await app.close();store.close();ledger.close();}
 });
