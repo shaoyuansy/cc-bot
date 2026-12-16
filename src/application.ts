@@ -1049,6 +1049,14 @@ export class CCApplication {
     const originalQueueRequest = originalQueueSource && this.channels.store.message(
       originalQueueSource.channel, originalQueueSource.conversationId, originalQueueSource.messageId, true);
     const taskHistory = task ? this.#linkedTaskHistory(task) : [];
+    const lastRequesterReply = task?.work?.responseRequest;
+    const lastRequesterMessage = lastRequesterReply && this.channels.store.message(lastRequesterReply.source.channel,
+      lastRequesterReply.source.conversationId,lastRequesterReply.source.messageId,true);
+    const lastRequesterReceipt = lastRequesterMessage?.sequence === lastRequesterReply?.sequence && lastRequesterMessage &&
+      this.channels.store.receipt(operationOf(lastRequesterMessage) + ":reply");
+    const verifiedRequesterReply = lastRequesterReceipt && lastRequesterReceipt.state === "sent" && lastRequesterReceipt.messageId &&
+      lastRequesterReceipt.channel === lastRequesterReply?.source.channel && lastRequesterReceipt.conversationId === lastRequesterReply.source.conversationId
+      ? lastRequesterReceipt : undefined;
     const turn: Turn = {
       objective: savedResultNeedsReview
         ? "There is an existing Work result with no independent Review verdict. Choose review to give that exact result to Review. Do not rerun Work, repeat prior effects, or deliver it on your own. If evidence is missing, ask Control, record a real dependency, or close with a truthful reason."
@@ -1078,6 +1086,9 @@ export class CCApplication {
           ? ["Observed interruption: " + task.interruption.detail] : []),
         ...(assistanceGap?.detail ? ["Assistance audit finding: " + assistanceGap.detail] : []),
         ...(assistanceReceipt ? ["Recorded assistance receipt: " + JSON.stringify(this.#receiptEvidence(assistanceReceipt))] : []),
+        ...(verifiedRequesterReply ? ["The latest requester follow-up already received its confirmed, reviewed reply: " +
+          JSON.stringify({question:lastRequesterMessage?.message.text,reply:verifiedRequesterReply.sentText}) +
+          ". Do not send this reply again. It only settles that follow-up, not unrelated work or the original operation. If no concrete remaining action or wait can advance this task and the requester has already been told the outcome, close with an internal instruction, not another reply."] : []),
         ...(task?.work ? ["Latest Work findings: " + task.work.result] : []),
         ...(task?.review?.reason ? [task.review.verifiedBy === "lead" ? "Lead verification: " + task.review.reason : "Latest Review scope: " + task.review.reason] : []),
         ...(prerequisite ? ["Prerequisite: " + describe(prerequisite)] : [])]
