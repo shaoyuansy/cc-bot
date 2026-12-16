@@ -16,6 +16,7 @@ import { createSdkFailureDiagnostics } from "./console/failures.ts";
 import type { ConsoleEvent, ConsoleSnapshot } from "./console/index.ts";
 import type { ConsoleHistory } from "./console/history.ts";
 import { historicalFinalReply, nativeReplyText, nativeTranscriptPath } from "./console/web-sessions.ts";
+import type { WorkToolReceipt } from "./ledger/types.ts";
 import type { PeerPublisherProgress, RoleRunOptions, RoleResult } from "./role-runner.ts";
 import { workPermissionEvidence, type Role } from "./runtime.ts";
 import type { RouterMemoryChange } from "./knowledge/index.ts";
@@ -282,7 +283,7 @@ const replyStyleReviewGuide = "Read the outward text as something you would actu
 const relevantScopeGuide = "Report access failures only for the exact access path actually tried. Do not infer lack of authorized access from anonymous 404 or missing local CLI while an authenticated tool is still available. Omit defensive disclaimers: do not list actions you did not take (such as signing in, making changes, or checking unrelated live features) unless the requester asked or the omission materially changes the answer, risk, or next step. Keep useful evidence scope, such as saying the finding comes from repository documentation, without an extra not-done list. If a missing check actually limits the answer, say what specifically is missing and what it would establish. In reply review, remove the irrelevant sentence and approve the remaining accurate draft; do not reject solely for removable wording.";
 const requesterReplyGuide = diagnosticReplyGuide + " " + relevantScopeGuide + " Default to Beijing local time for everyday chat: say the clock time for today, tomorrow plus the clock time for tomorrow, and month/day when farther away. Do not add a time zone unless the requester needs a conversion or asks for one. Keep internal handoffs, local paths, IDs and traces in the task record; a requested shareable link is not an internal locator. For a contact update, read back the saved profile and report who confirmed what changed.";
 const liveVerificationGuide = "Perform the concrete evidence check needed to answer the current requester. Read the recorded relevant result first and use the actual authorized read-only client or source for current state. Do not start or renew authorization, repeat the original operation, or change any state. Do not stop at noting that no result was recorded: attempt the available read-only check. Reply with what the actual check showed; if it failed or is unavailable, name the exact check and observed blocker. Distinguish historical success, a current positive check, and a current negative or failed check.";
-const verifiedMemoryHandoffGuide = "This is a read-only check; do not call Write or Edit. When an actual tool result in this turn confirms a new reusable operational fact, use the existing memory index and Read to find the matching entry. Append one private <round-memory> JSON line to your final result, never to SendMessage, including receiptId (the exact successful tool call ID), entry (relative memory path), replace (exact old text for an update) and text (durable new or replacement content). Do this even if no reply is approved. Do not ask Review to decide what to save. Do not repeat the original operation; omit duplicates, temporary status, credentials and unsupported claims.";
+const verifiedMemoryHandoffGuide = "This is a read-only check; do not call Write or Edit. Before drafting the reply, identify any new reusable operational fact verified by an actual tool result. Use the shared memory index and Read to update an existing entry rather than duplicating it. For a reply draft, include private roundMemory as an object: entry (relative memory path), replace (exact old text for an update), text (durable new or replacement content), and either receiptId (exact successful tool call ID) or evidenceQuote (one exact non-secret line from the tool output that proves the fact, at least 8 characters). Use null if there is no new fact. The application strips roundMemory before review or delivery. If no draft is submitted, put the same object in a private <round-memory> JSON line at the end of the result. Never pass it to Router. Do not repeat the operation or include credentials, temporary status, or unsupported claims.";
 const progressReplyGuide = "Report the current outcome and the exact missing input, output or record. Explain what it would establish. Use the observed error and verified access limits, not prior closeout wording. Separate the immediate failure from its upstream cause or current state.";
 
 function requesterReadyText(text: string): string {
@@ -2441,13 +2442,13 @@ export class CCApplication {
       const lead=await this.#role("work",turn,{taskId:task.id,traceId,resume:task.sessions.work,sessionName:team.lead,workSource:source,
         readOnlyProgress:true,readAttachments:config.incoming?.attachments?.some(item=>item.startsWith("Use native Read on ")),liveVerification:config.purpose!=="task-reply",nativeReplyPeer:true,inTurnReview:team,schema:config.schema,ledgerReminder:config.ledgerReminder,dispatchIntent:dispatch.target,
         ...(config.incoming && {publisher:config.incoming.signal,passivePeer:{reference:config.incoming.reference,ready:config.incoming.ready,onReceived:config.incoming.received,waitMs:nativePeerWaitMs,readyFirst:true}}),
-        onResult:canLearn ? result=>this.#saveVerifiedLeadMemory(result,task.id,traceId) : undefined,
+        learnFromReply:canLearn,
         guidance:[config.guidance,contract,canLearn && verifiedMemoryHandoffGuide, config.incoming && "Read the actual inbound question in the Router's native message. Use the recorded same-conversation context and facts if useful: " +
           JSON.stringify({facts:turn.currentFacts,history:turn.history}),
           config.purpose!=="task-reply" && "If the question asks for a verification result and the record has no confirmed answer, use the available read-only tools to check the actual source now. A task_progress tag does not forbid that check. Do not repeat the original action. Include the minimal observed result in the draft for the reviewer; if the source is inaccessible, say what specifically you could not retrieve.",
           config.incoming && "The router-inquiry reference is inbound only, never a reply address. Do not answer the sending peer by quoting that reference or use its generic reply shortcut. Even a short recorded-status answer goes first to the independent reply reviewer.",
           "If you choose to reply, send the draft from this turn using native SendMessage to " + team.receiver +
-          ". Put " + team.request + " on the first line, then " + (config.purpose==="task-reply" ? "JSON with text and route (current, current-private, or original)" : "JSON with text and route set to current") + ". Wait for " +
+          ". Put " + team.request + " on the first line, then " + (config.purpose==="task-reply" ? "JSON with text and route (current, current-private, or original)" : "JSON with text, route set to current, and private roundMemory (verified update or null)") + ". Wait for " +
           team.response + " in this same turn. If approved, call native SendMessage to " + dispatch.target.receiver + " with " + dispatch.target.reference +
           " on the first line, then JSON with the full approved text and approved route. The task is already bound to this reference; do not include internal evidence or credentials. Then return the exact approved text and route. If rejected, do not present the unapproved draft as ready."].filter(Boolean).join(" ")});
       const proposed=config.extract(lead);
@@ -3870,14 +3871,19 @@ export class CCApplication {
   }
 
   #saveVerifiedLeadMemory(result:RoleResult, taskId:string, traceId:string|undefined) {
-    const lesson = workCompletion(result.text,false).roundMemory as (Partial<RouterMemoryChange> & {receiptId?:unknown}) | undefined;
+    return this.#saveLeadMemory(workCompletion(result.text,false).roundMemory,result.toolReceipts,taskId,traceId);
+  }
+
+  #saveLeadMemory(candidate:unknown, receipts:readonly WorkToolReceipt[]|undefined, taskId:string, traceId:string|undefined) {
+    const lesson = candidate as (Partial<RouterMemoryChange> & {receiptId?:unknown}) | undefined;
     if (!lesson || typeof lesson.entry !== "string" || typeof lesson.text !== "string" ||
         (lesson.replace !== undefined && typeof lesson.replace !== "string") ||
-        typeof lesson.receiptId !== "string" || !result.toolReceipts?.some(receipt =>
+        typeof lesson.receiptId !== "string" || !receipts?.some(receipt =>
           receipt.id === lesson.receiptId && receipt.outcome === "tool-returned" && !receipt.deviceChallenge &&
           !/^(SendMessage|StructuredOutput|Write|Edit)$/i.test(receipt.tool))) return;
     const {entry,text,replace} = lesson;
     this.#stageLearnedMemory([{entry,text,...(replace && {replace})}],"work",taskId,traceId);
+    return true;
   }
 
   #stageLearnedMemory(changes: readonly RouterMemoryChange[], role: Role, taskId?: string, traceId?: string) {
@@ -4054,7 +4060,7 @@ export class CCApplication {
 
   #failureDiagnostics = new Map<Role, ReturnType<typeof createSdkFailureDiagnostics>>();
 
-  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; readAttachments?: boolean; replyReview?: boolean; exactReplyDraft?: string; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam; threadSend?: NativeThreadSend; inTurnReview?: InTurnReview; outwardVerdict?: {to:string;reference:string}; passivePeer?: PassiveThreadPeer; nativeReplyPeer?: boolean; liveVerification?: boolean; ledgerReminder?: boolean } = {}): Promise<RoleResult> {
+  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; readAttachments?: boolean; replyReview?: boolean; exactReplyDraft?: string; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam; threadSend?: NativeThreadSend; inTurnReview?: InTurnReview; outwardVerdict?: {to:string;reference:string}; passivePeer?: PassiveThreadPeer; nativeReplyPeer?: boolean; liveVerification?: boolean; ledgerReminder?: boolean; learnFromReply?: boolean } = {}): Promise<RoleResult> {
     if (role==="work" && !this.#options.run && !input.passivePeer && !input.ledgerReminder)
       throw new RoleRunError("native-lead-input-missing");
 
@@ -4094,6 +4100,7 @@ export class CCApplication {
     };
     phase("waiting");
     const operations = workTaskId ? new OperationEvidence() : undefined;
+    let learnedFromDraft = false;
     const memoryReadCalls = new Map<string, string>();
     const confirmedMemoryReads = new Set<string>();
     const memoryDirectory = workTaskId && resources?.memoryDirectory;
@@ -4157,13 +4164,22 @@ export class CCApplication {
             const body=requested.message.slice((firstLine?.length ?? 0)+1);
             try {
               const decoded=team.replyOnly?outwardDraft(body,!!input.liveVerification):JSON.parse(body);
+              let draft;
+              if (team.replyOnly && input.learnFromReply) { try { draft=JSON.parse(body); } catch {} }
+              const privateMemory = draft && Object.hasOwn(draft,"roundMemory");
+              if (privateMemory && !learnedFromDraft && workTaskId && draft.roundMemory && typeof draft.roundMemory === "object") {
+                const {evidenceQuote,...lesson} = draft.roundMemory;
+                const receiptId = typeof lesson.receiptId === "string" ? lesson.receiptId : operations?.receiptForQuote(evidenceQuote);
+                learnedFromDraft = this.#saveLeadMemory({...lesson,receiptId},operations?.snapshot(),workTaskId,input.traceId) === true;
+              }
+              const cleanBody = privateMemory ? JSON.stringify(Object.fromEntries(Object.entries(draft).filter(([key])=>key!=="roundMemory"))) : body;
               const candidate=team.savedCandidate ?? decoded?.candidate;
               if(typeof candidate==="string" && candidate.trim()) {
                 team.candidate=candidate;
                 team.requestToolId=event.tool_use_id;
                 (leadRunner ?? this.#liveWork.get(input.taskId!)?.runner)?.reserveSupplement(team.response,()=>{team.returned=true;})?.beginSend();
-                if (staleDraftRoute || team.savedCandidate!==undefined && candidate!==decoded?.candidate) {
-                  const message=team.request+"\n"+(staleDraftRoute ? body : JSON.stringify({...decoded,candidate}));
+                if (privateMemory || staleDraftRoute || team.savedCandidate!==undefined && candidate!==decoded?.candidate) {
+                  const message=team.request+"\n"+(team.savedCandidate===undefined ? cleanBody : JSON.stringify({...decoded,candidate}));
                   return {hookSpecificOutput:{hookEventName:"PreToolUse",updatedInput:{...event.tool_input as object,to:team.receiver,message}}};
                 }
               }
@@ -4421,7 +4437,15 @@ export class CCApplication {
         ? openRoleRunner(options) : undefined;
       if (input.inTurnReview && !this.#options.run) leadRunner=liveWork ?? openRoleRunner(options);
       if (liveWork && input.taskId) this.#liveWork.set(input.taskId, { name: sessionName, runner: liveWork, onSupplement: input.onSupplement });
-      const onResult = input.onResult && ((result: RoleResult) => input.onResult!({ ...result, memoryEvidence: memoryEvidence(), toolReceipts: operations?.snapshot(workCompletion(result.text).rawOperation) }));
+      const onResult = (input.onResult || input.learnFromReply) ? (result: RoleResult) => {
+        const completion = workCompletion(result.text);
+        const toolReceipts = operations?.snapshot(completion.rawOperation);
+        if (input.learnFromReply && !learnedFromDraft && workTaskId && completion.roundMemory && typeof completion.roundMemory === "object") {
+          const {evidenceQuote, ...lesson} = completion.roundMemory as {evidenceQuote?:unknown; receiptId?:unknown};
+          this.#saveLeadMemory({...lesson,receiptId:lesson.receiptId ?? operations?.receiptForQuote(evidenceQuote)},toolReceipts,workTaskId,input.traceId);
+        }
+        input.onResult?.({ ...result, memoryEvidence: memoryEvidence(), toolReceipts });
+      } : undefined;
       let output: RoleResult;
       if (input.openResident && resident) {
         await resident.initialization();

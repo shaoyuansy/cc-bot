@@ -1389,7 +1389,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
   const verification=kind==="verification"||kind==="native-verification";
   const deliverable=reviewAccepted && kind!=="wrong-task-reply" && kind!=="changed-reply";
   const lessonText="> Fixture CLI setup and verification.\n\nSummary: The fixture has a verified read-only status command.";
-  const memoryTail="\n<round-memory>"+JSON.stringify({receiptId:"toolu_fixture_current_status",entry:"fixture-cli.md",text:lessonText})+"</round-memory>";
+  const lesson={evidenceQuote:"fixture-current-status",entry:"fixture-cli.md",text:lessonText};
   let sawDraft=false,sawVerdict=false,sawFreshEvidence=false,sawOriginalRouter=false,sawIndependentProof=false;
   const f=await fixture(t,request=>{
     const publication=preparedRouterSend(request, "toolu_orig_router_inquiry");
@@ -1411,6 +1411,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
       const ref=all.match(/reply-draft:([0-9a-f-]+)/)?.[1], lead=sys.match(/SendMessage to (cc-(?:progress-lead|inquiry)-[0-9a-f]+)/)?.[1];
       assert.ok(ref&&lead&&all.includes(draft),"the reviewer receives the draft as a native peer message");
       sawDraft=true;
+      assert.ok(!all.includes("roundMemory"), "private memory is not delivered to Review");
       if(kind==="native-verification"){
         assert.ok(request.tools?.some(tool=>tool.name==="Bash"),"verification reviewer can verify evidence independently");
         if(!all.includes("toolu_fixture_review_proof"))return {type:"tool_use",id:"toolu_fixture_review_proof",name:"Bash",
@@ -1441,13 +1442,13 @@ test("native outward review returns directly to the original Lead turn: " + kind
         }
         if(kind==="task-message")return {type:"tool_use",id:"toolu_native_task_reply",name:"StructuredOutput",
           input:{kind:"status",action:"reply",replyRoute:"current",text:draft}};
-        return {type:"text",text:(reviewAccepted?approved:"No approved reply.")+(kind==="native-verification"?memoryTail:"")};
+        return {type:"text",text:reviewAccepted?approved:"No approved reply."};
       }
       if(all.includes("toolu_native_outward_draft"))return {type:"text",text:draft};
       const to=sys.match(/SendMessage to (cc-reply-review-[0-9a-f]+)/)?.[1],ref=sys.match(/Put (reply-draft:[0-9a-f-]+)/)?.[1];
       assert.ok(to&&ref&&all.includes(question));
       return {type:"tool_use",id:"toolu_native_outward_draft",name:"SendMessage",
-        input:{to:kind==="task-message"?"cc-reply-review-deadbeef":to,message:(kind==="task-message"?"reply-draft:deadbeef":ref)+"\n"+JSON.stringify({text:draft,route:"current",evidence:"Scoped evidence for the reply."}),summary:"Draft for independent review"}};
+        input:{to:kind==="task-message"?"cc-reply-review-deadbeef":to,message:(kind==="task-message"?"reply-draft:deadbeef":ref)+"\n"+JSON.stringify({text:draft,route:"current",evidence:"Scoped evidence for the reply.",...(kind==="native-verification" && {roundMemory:lesson})}),summary:"Draft for independent review"}};
     }
     if(last.includes("<cross-session-message")&&last.includes("lead-dispatch:")) return {type:"tool_use",id:"toolu_native_no_reply",name:"StructuredOutput",input:{action:"ignore"}};
     const prepared=preparedRouterSend(request,"toolu_orig_router_inquiry");
