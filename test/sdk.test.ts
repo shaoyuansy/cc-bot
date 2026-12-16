@@ -1387,6 +1387,8 @@ test("native outward review returns directly to the original Lead turn: " + kind
   const question=kind==="native-verification"?"核实的结果呢":"Did the fixture sign in?", draft="The fixture signed in.", approved="The previous attempt signed in; the current account was not checked.";
   const verdict={accepted:reviewAccepted,text:reviewAccepted?approved:"",reason:"Distinguish the historical attempt from the current account."};
   const verification=kind==="verification"||kind==="native-verification";
+  const inlineVerification=kind==="native-verification" && reviewAccepted;
+  let inlineCalls=0, publicationTurns=0;
   const deliverable=reviewAccepted && kind!=="wrong-task-reply" && kind!=="changed-reply";
   const lessonText="> Fixture CLI setup and verification.\n\nSummary: The fixture has a verified read-only status command.";
   const lesson={evidenceQuote:"fixture-current-status",entry:"fixture-cli.md",text:lessonText};
@@ -1394,6 +1396,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
   const f=await fixture(t,request=>{
     const publication=preparedRouterSend(request, "toolu_orig_router_inquiry");
     if(publication){
+      publicationTurns++;
       assert.match(JSON.stringify(request.system), /direct replies, acknowledgments and status updates as ready-to-send chat/);
       const ref=publication.input.message.split("\n")[0];
       if(kind==="task-message") {
@@ -1451,6 +1454,15 @@ test("native outward review returns directly to the original Lead turn: " + kind
         input:{to:kind==="task-message"?"cc-reply-review-deadbeef":to,message:(kind==="task-message"?"reply-draft:deadbeef":ref)+"\n"+JSON.stringify({text:draft,route:"current",evidence:"Scoped evidence for the reply.",...(kind==="native-verification" && {roundMemory:lesson})}),summary:"Draft for independent review"}};
     }
     if(last.includes("<cross-session-message")&&last.includes("lead-dispatch:")) return {type:"tool_use",id:"toolu_native_no_reply",name:"StructuredOutput",input:{action:"ignore"}};
+    if (inlineVerification && !all.includes("toolu_inline_router_inquiry")) {
+      const to=last.match(/cc-inquiry-[a-f0-9]{32}/)?.[0],reference=last.match(/router-decision:[a-f0-9-]+/)?.[0];
+      assert.ok(to&&reference,"the actual routing turn advertises a one-turn native path");
+      inlineCalls++;
+      return {type:"tool_use",id:"toolu_inline_router_inquiry",name:"SendMessage",input:{to,message:reference+"\n"+JSON.stringify({
+        action:"task_verify",taskId:"native-progress-original"}),summary:"Ask the original Lead"}};
+    }
+    if (inlineVerification && all.includes("toolu_inline_router_inquiry"))
+      return {type:"tool_use",id:"toolu_inline_router_done",name:"StructuredOutput",input:{action:"ignore"}};
     const prepared=preparedRouterSend(request,"toolu_orig_router_inquiry");
     if(prepared)return prepared;
     if(last.includes("toolu_orig_router_inquiry"))return {type:"tool_use",id:"toolu_native_inquiry_consumed",name:"StructuredOutput",input:{action:"ignore"}};
@@ -1506,7 +1518,15 @@ test("native outward review returns directly to the original Lead turn: " + kind
     // The inbox is continuously polled in UAT while the original Lead waits for review.
     for(let i=0;i<5;i++){ assert.equal(await app.poll(),0,"a claimed source must not be handed to Router again"); await new Promise(resolve=>setTimeout(resolve,25)); }
     await app.waitForControl();await app.waitForWork();
-    assert.equal(store.message(source.channel,source.conversationId,"progress")?.disposition,deliverable?undefined:"failed");
+    assert.equal(store.message(source.channel,source.conversationId,"progress")?.disposition,deliverable?undefined:"failed",JSON.stringify({
+      inlineCalls,publicationTurns,sawDraft,sawVerdict,sawOriginalRouter,
+      events:app.snapshot().events?.slice(0,29).map(x=>[x.role,x.kind,x.state,x.code]),
+      requests:f.requests.slice(-12).map(r=>{
+        const s=JSON.stringify(r.system),last=JSON.stringify(r.messages.at(-1));
+        return {role:s.includes("task Lead checking")?"lead":s.includes("outward reply reviewer")?"review":"router",
+          native:last.includes("cross-session-message"),decision:last.includes("router-decision:"),toolResult:last.includes("tool_result")?last.slice(0,750):false};
+      })
+    }));
     assert.ok(sawDraft&&sawVerdict);
     if (measureOverlap) assert.ok(leadOverlappedReview,"Lead prepares while independent Review is still starting");
     assert.equal(await app.poll(),0,"the answered or retained source is not re-routed");
@@ -1527,6 +1547,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
       assert.ok(!sent.some(item=>item.text.includes("round-memory")));
     }
     assert.ok(sawOriginalRouter,"the original Router turn sends the actual new question to the Lead via SDK");
+    if (inlineVerification) assert.deepEqual([inlineCalls,publicationTurns],[1,0],"no second Router publication turn");
     assert.ok(!f.requests.some(r=>JSON.stringify(r.messages).includes("Speak directly to your teammate from this original session.")));
   } finally {await app.close();store.close();ledger.close();}
 });

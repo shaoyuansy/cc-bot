@@ -319,7 +319,7 @@ const dispatchGuide = [
   replyJudgment, focusedReplyGuide, userAuthorizationGuide,
   "Use authorized history when an older missing part of the conversation matters. Resolve references across recent messages or attachments. Ask one focused question only when the target remains unclear.",
   "Assign one whole matter to its original Lead. For an explicit request to execute now, select work with taskId and a concrete outcome. Recording, updating, or correcting reusable memory is an action, not a progress inquiry; assign the original Lead to read back and verify the saved entry and report what it records. If it is already correctly saved, verify it without writing a duplicate. Do not rerun the operation being remembered. Use task_verify when a matched task needs actual evidence to answer whether something succeeded or is true now, including a pointed follow-up asking why you have not checked it. For learning a named platform, open the given repository and documentation using the configured authenticated GitHub read capability when needed. A public or anonymous 404 is not evidence that authenticated access is unavailable. Do not answer directly from missing evidence or merely acknowledge a requester-supplied claim; the original Lead should verify before replying. A query-only check may use task_verify even if the previous task is closed; it does not reopen or repeat the original action. When someone follows up asking for a verification result, use task_progress only if a reliable completed check already answers that question. Otherwise use task_verify, even if the earlier task was closed. Use task_message for ambiguous updates. Do not send a direct Router reply as a substitute for the Lead checking the facts of an identified task. This distinction depends on the question and facts, not keywords. When new context resolves an earlier blocker, continue the original task. A changed goal can include updatedTitle for the same task; an update without a changed goal keeps its title.",
-  "Return a structured routing decision first. Do not attempt SendMessage to start a Lead: the service will bring the selected Lead online and provide the exact native handoff in a separate publish turn. Use the supplied task and channel facts directly. If a matched task needs checks or history, assign its Lead; it may use its own Control. If there is no matching task and a concrete investigation is needed, assign one whole task, not a temporary Router Control.",
+  "When the current input provides a native inquiry route for task_progress or task_verify, use it in this routing turn for that decision. Otherwise return a structured routing decision first; do not guess a Lead address. Use the supplied task and channel facts directly. If a matched task needs checks or history, assign its Lead; it may use its own Control. If there is no matching task and a concrete investigation is needed, assign one whole task, not a temporary Router Control.",
   "When asked to stop existing work, close the matching tasks without claiming delivery. For correction or recall use the recorded channel receipt. Set resultDelivery only for a direct request to change form; match a task across channels, but use the current authorized audience for replies.",
   "For new tasks give a short, natural acceptance. Supply any supported completion estimate in expectedAt or estimateMinutes, not as prose in text; the service adds the local time. For known progress and updates, answer the actual question instead of issuing a new acceptance. Name a person only when useful.",
   "Update confirmed durable facts or corrections during the turn with native memory tools or memoryChanges. Reuse the existing entry; omit guesses and transient status.",
@@ -417,6 +417,12 @@ const handoffQuestionGuide = "A native message starting with lead-question is a 
 const nativeLeadActions = ["work","task_message","task_verify","task_progress"] as const;
 type RouterPublication = { attempted: () => boolean; reminded: boolean; structured: boolean; taskId?: string; traceId: string };
 type RouterIntake = {reference:string; packet:object; accepting:()=>Promise<boolean>};
+type ReadyLeadPublisher = (recipient:string, reference:string)=>Promise<void>;
+const unusedNativeInquiry=Symbol("unused-prepared-native-inquiry");
+type InlineInquiry = {
+  address:string; reference:string; taskId:string; end:()=>Promise<void>; sent?:Promise<boolean>;
+  prepare:(body:string)=>Promise<{recipient:string; reference:string}|undefined>;
+};
 
 type NativeThreadSend = { to: string; reference: string; sessionId: string; beginSend?: () => boolean };
 type PeerRelay = { to: string; message: string; summary: string };
@@ -456,6 +462,7 @@ export class CCApplication {
   #routerIntakes = new Map<string, RouterIntake>();
   #residentRelay?: ResidentRelay;
   #residentPublication?: RouterPublication;
+  #residentInquiry?: InlineInquiry;
   readonly #receipts: NonNullable<ConsoleSnapshot["receipts"]>[number][] = [];
   #routerId?: string;
   #router?: ReturnType<typeof openRoleRunner>;
@@ -1764,7 +1771,7 @@ export class CCApplication {
     return planned;
   }
 
-  async #dispatchLead(entry:InboxEntry, candidates:readonly Task[], decision:Decision, traceId:string) {
+  async #dispatchLead(entry:InboxEntry, candidates:readonly Task[], decision:Decision, traceId:string, publishInTurn?:ReadyLeadPublisher) {
     const source = sourceOf(entry), operation = operationOf(entry);
     const task = decision.taskId ? this.ledger.task(decision.taskId) : this.ledger.task(operation);
     if (decision.taskId && decision.taskId !== operation && !candidates.some(item=>item.id===decision.taskId)) return false;
@@ -1810,8 +1817,10 @@ export class CCApplication {
           if (sent || this.#liveWork.get(task.id)!==live || !reservation.beginSend()) return false;
           sent=true;return true;
         }});
-        try { await this.#publishReadyLead(recipient,reference,packet,traceId,()=>sent,task.id); }
-        finally {if(!sent)reservation.releaseUnsent();}
+        try {
+          if (publishInTurn) await publishInTurn(recipient,reference);
+          else await this.#publishReadyLead(recipient,reference,packet,traceId,()=>sent,task.id);
+        } finally {if(!sent)reservation.releaseUnsent();}
         if (sent && !received) {
           const settle=()=>{ if(!received && this.#available() && this.channels.store.currentControlSource(entry.sequence)) {
             this.ledger.record(task.id,{kind:"interrupted",reason:"unknown-effect",detail:"Native task supplement was sent but not received."});
@@ -1832,23 +1841,29 @@ export class CCApplication {
           if (!this.channels.store.currentControlSource(entry.sequence)) return;
           await this.#reply(source,reply,operation+":reply",task,false,undefined,traceId,undefined,undefined,false,true);
           this.channels.acknowledge([entry.sequence]);
-        } catch(error) {if(this.#available())this.#recordSourceFailure([entry],error,"work");}
+        } catch(error) {if(this.#available() && signal.signal.reason!==unusedNativeInquiry)this.#recordSourceFailure([entry],error,"work");}
       },true);
       if(!running) return false;
-      running=running.catch(error=>{if(this.#available())this.#recordSourceFailure([entry],error,"work");}).finally(released);
+      running=running.catch(error=>{if(this.#available() && signal.signal.reason!==unusedNativeInquiry)this.#recordSourceFailure([entry],error,"work");}).finally(released);
       if (!await this.#waitLeadReady(ready.promise)) return false;
       this.#routerIntakes.set(key,{reference,packet,accepting:async ()=>{
         if(sent || finished || this.channels.store.message(source.channel,source.conversationId,source.messageId,true)?.sequence!==entry.sequence)return false;
         onSending?.();sent=true;return true;
       }});
       this.#event("lead.ready","Original Lead is ready for native SendMessage","work",task?.id??operation,undefined,{traceId});
-      try { await this.#publishReadyLead(recipient,reference,packet,traceId,()=>sent,task?.id); }
-      finally { senderFinished = true; }
+      try {
+        if (publishInTurn) await publishInTurn(recipient,reference);
+        else await this.#publishReadyLead(recipient,reference,packet,traceId,()=>sent,task?.id);
+      } finally { senderFinished = true; }
       return sent;
     } finally {
       this.#routerIntakes.delete(key);
       if (!sent) {
-        if (senderFinished && onWait) {
+        if (publishInTurn) {
+          signal.abort(unusedNativeInquiry);
+          await running;
+        }
+        else if (senderFinished && onWait) {
           const active = decision.action === "work" && this.ledger.task(task?.id??operation);
           if (active && active.phase==="running" && !active.candidateEventId) {
             this.ledger.record(active.id,{kind:"interrupted",reason:"handoff-not-sent",detail:"router-handoff-not-sent",
@@ -1859,6 +1874,31 @@ export class CCApplication {
       }
       if(!running)this.#nativeInquiries.delete(entry.sequence);
     }
+  }
+
+  async #inlineInquiry(entry:InboxEntry, candidate:Task, traceId:string):Promise<InlineInquiry|undefined> {
+    const ready=Promise.withResolvers<{recipient:string;reference:string}>(), ended=Promise.withResolvers<void>();
+    const settled=this.#dispatchLead(entry,[candidate],{action:"task_progress",taskId:candidate.id},traceId,async(recipient,reference)=>{
+      ready.resolve({recipient,reference});
+      await ended.promise;
+    });
+    const bound=await Promise.race([ready.promise,settled.then(()=>undefined,()=>undefined)]);
+    if(!bound) {ended.resolve();await settled.catch(()=>false);return;}
+    const inline:InlineInquiry={
+      address:bound.recipient,reference:"router-decision:"+randomUUID(),taskId:candidate.id,end:async()=>{ended.resolve();await settled.catch(()=>false);},
+      prepare:async body=>{
+        if(inline.sent)return;
+        let value:unknown;
+        try{value=JSON.parse(body);}catch{return;}
+        if(!isRouterDecision(value) || (value.action!=="task_progress" && value.action!=="task_verify") || value.taskId!==candidate.id)return;
+        const intake=this.#routerIntakes.get(bound.recipient+"\u0000"+bound.reference);
+        if(!intake)return;
+        Object.assign(intake.packet,{action:value.action});
+        inline.sent=settled;
+        return bound;
+      }
+    };
+    return inline;
   }
 
   async #waitLeadReady(ready:Promise<boolean>) {
@@ -1954,20 +1994,43 @@ export class CCApplication {
       action: "work", taskId: accountContinuation.id, operationGoal: "verified",
       instruction: "Continue the identified authorization task. Check and prepare the service's official sign-in for this requester within the original task scope. Do not sign in for the user or treat written consent as a completed login. If the user must confirm, tell them the exact next step; verify the resulting session and access before claiming success. Do not send sign-in challenges or credentials to a group or to a different task origin. " + userAuthorizationGuide
     }, workBatch);
-    let decision: Decision = planned ?? await this.#askRouter<Decision>(turn,undefined,{traceId},entry.admittedAt);
-    if (!decision || (decision.action === "reply" && !decision.text?.trim())) {
-      const problem = decision ? "The previous decision chose reply but provided no text." :
+    // Batch, new assignments, supplements and already active Lead work keep their existing path.
+    const idleCandidates=(!planned && !started && !this.#options.run && !assistanceTask && !directOperation && !accountContinuation)
+      ? candidates.filter(task=>!this.#inFlight.has(task.id) && !this.#liveWork.has(task.id) &&
+          task.sources.some(source=>inConversation(source,sourceOf(entry)))) : [];
+    const quotedIdle=quote.length===1?idleCandidates.find(task=>task.id===quote[0]!.id):undefined;
+    const scopedIdle=quotedIdle??(exact.length===1?idleCandidates.find(task=>task.id===exact[0]!.id):undefined);
+    const inline=scopedIdle?await this.#inlineInquiry(entry,scopedIdle,traceId):undefined;
+    const routingTurn=inline?{...turn,evidence:[...(turn.evidence??[]),
+      "For task_progress or task_verify on this task ID in the current conversation: "+inline.taskId+
+      ", call native SendMessage now. Use to="+inline.address+" and message="+inline.reference+
+      " followed by a newline and JSON {action,taskId}. This binds the original request to the ready Lead. Once the native handoff is accepted, return ignore; " +
+      "for other decisions or if no handoff can be prepared, use normal structured output."]}:turn;
+    let routed: Decision|undefined = planned;
+    if (!routed) {
+      try {routed=await this.#askRouter<Decision>(routingTurn,undefined,{traceId,inline},entry.admittedAt);}
+      catch(error) {if (!inline?.sent) throw error;}
+      finally {await inline?.end();}
+    }
+    if (inline?.sent) {
+      if (!await inline.sent && this.channels.store.currentControlSource(entry.sequence) && this.#available())
+        this.#recordSourceFailure([entry],new RoleRunError("peer-not-received"),"router");
+      return false;
+    }
+    if (!routed || (routed.action === "reply" && !routed.text?.trim())) {
+      const problem = routed ? "The previous decision chose reply but provided no text." :
         "The previous output did not supply an unambiguous decision for this message.";
-      decision = await this.#askRouter<Decision>({ ...turn, objective: "Decide what to do with this one original message. " + problem +
+      routed = await this.#askRouter<Decision>({ ...turn, objective: "Decide what to do with this one original message. " + problem +
         " For a reply include actual text; if work is needed select Work or Control; choose ignore only if no action is needed. Do not return batch decisions." },
         undefined, { traceId });
-      if (!decision || (decision.action === "reply" && !decision.text?.trim())) {
+      if (!routed || (routed.action === "reply" && !routed.text?.trim())) {
         this.channels.store.recordFailure([entry.sequence], "failed");
         this.#event("router.output.incomplete", "Router did not produce an actionable decision; original source retained", "router",
           undefined, undefined, { traceId, state: "failed" });
         return false;
       }
     }
+    let decision:Decision=routed;
     // For an exact same-conversation task quote, keep an answer with the task
     // Lead. Router's proposed text is not evidence and cannot replace the
     // Lead's recorded findings. The Lead still decides what the question means.
@@ -2444,7 +2507,7 @@ export class CCApplication {
         readOnlyProgress:true,readAttachments:config.incoming?.attachments?.some(item=>item.startsWith("Use native Read on ")),liveVerification:config.purpose!=="task-reply",nativeReplyPeer:true,inTurnReview:team,schema:config.schema,ledgerReminder:config.ledgerReminder,dispatchIntent:dispatch.target,
         ...(config.incoming && {publisher:config.incoming.signal,passivePeer:{reference:config.incoming.reference,ready:config.incoming.ready,onReceived:config.incoming.received,waitMs:nativePeerWaitMs,readyFirst:true}}),
         learnFromReply:canLearn,
-        guidance:[config.guidance,contract,canLearn && verifiedMemoryHandoffGuide, config.incoming && "Read the actual inbound question in the Router's native message. Use the recorded same-conversation context and facts if useful: " +
+        guidance:[config.guidance,contract,canLearn && verifiedMemoryHandoffGuide, config.incoming && "Read the actual question and action in the Router's native message. If its action is task_verify, verify against the real source even when a historical result exists. Use the recorded same-conversation context and facts if useful: " +
           JSON.stringify({facts:turn.currentFacts,history:turn.history}),
           config.purpose!=="task-reply" && "If the question asks for a verification result and the record has no confirmed answer, use the available read-only tools to check the actual source now. A task_progress tag does not forbid that check. Do not repeat the original action. Include the minimal observed result in the draft for the reviewer; if the source is inaccessible, say what specifically you could not retrieve.",
           config.incoming && "The router-inquiry reference is inbound only, never a reply address. Do not answer the sending peer by quoting that reference or use its generic reply shortcut. Even a short recorded-status answer goes first to the independent reply reviewer.",
@@ -2949,7 +3012,7 @@ export class CCApplication {
   }
 
   #askRouter<T extends Decision | RouterBatch = Decision>(turn: Turn, handoff?: PeerHandoff,
-    scope?: TraceScope & { relay?: ResidentRelay; reviewDisposition?: boolean; batchDecision?: boolean; publication?: RouterPublication }, admittedAt?: number, batchMembers: readonly InboxEntry[] = []): Promise<T> {
+    scope?: TraceScope & { relay?: ResidentRelay; reviewDisposition?: boolean; batchDecision?: boolean; publication?: RouterPublication; inline?: InlineInquiry }, admittedAt?: number, batchMembers: readonly InboxEntry[] = []): Promise<T> {
     const next = this.#routerTurn.then(async () => {
       const startedAt = Date.now();
       const queueLabel = batchMembers.length ? "Router dequeued shared batch message" : "Router dequeued message";
@@ -2963,6 +3026,7 @@ export class CCApplication {
       try {
         await this.startRouter();
         this.#residentPublication = scope?.publication;
+        this.#residentInquiry = scope?.inline;
         const result = await this.#role("router", turn, {
           traceId: scope?.traceId, resume: this.#routerId,
           // A resident SDK runner keeps the schema from its first invocation.
@@ -2974,7 +3038,7 @@ export class CCApplication {
         this.#routerId = result.sessionId;
         writeFileSync(join(this.#options.dataDir, "router-session"), this.#routerId);
         return (scope?.batchDecision ? result.output : singleRouterDecision(result.output)) as T;
-      } finally { this.#residentRelay = undefined; this.#residentPublication = undefined; }
+      } finally { this.#residentRelay = undefined; this.#residentPublication = undefined; this.#residentInquiry = undefined; }
     });
     this.#routerTurn = next.catch(() => {});
     return next;
@@ -4127,13 +4191,19 @@ export class CCApplication {
           if (event.hook_event_name !== "PreToolUse") return {};
           const nativeIntent = input.dispatchIntent;
           const requested = event.tool_input as {to?: string; message?: string} | null;
-          const intake=role==="router" && requested?.to && requested.message ? this.#routerIntakes.get(requested.to+"\u0000"+requested.message.split("\n",1)[0]) : undefined;
+          const inline=role==="router" ? this.#residentInquiry : undefined;
+          const inlineCall=inline && requested?.to===inline.address && requested.message?.startsWith(inline.reference+"\n");
+          const bound=inlineCall ? await inline.prepare(requested!.message!.slice(inline.reference.length+1)) : undefined;
+          if (inlineCall && !bound) return {decision:"block",reason:"No matching ready Lead for this inquiry. Do not repeat a pending handoff."};
+          const target=bound?.recipient??requested?.to;
+          const reference=bound?.reference??requested?.message?.split("\n",1)[0];
+          const intake=role==="router" && target && reference ? this.#routerIntakes.get(target+"\u0000"+reference) : undefined;
           if (intake && requested?.message) {
             if (!await intake.accepting()) return {decision:"block",reason:"The original Lead is no longer ready to receive this assignment."};
             // The recipient plus one-time reference selects the prepared packet.
             // Do not transmit a model-written copy in place of the original.
             const message=intake.reference+"\n"+JSON.stringify(intake.packet);
-            return requested.message===message ? {} : {hookSpecificOutput:{hookEventName:"PreToolUse",updatedInput:{...event.tool_input as object,message}}};
+            return !bound && requested.message===message ? {} : {hookSpecificOutput:{hookEventName:"PreToolUse",updatedInput:{...event.tool_input as object,to:target,message}}};
           }
           const question = role==="work" && input.taskId && requested?.to===this.#routerName() &&
             requested.message && handoffQuestionPattern.exec(requested.message);
