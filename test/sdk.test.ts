@@ -1405,14 +1405,14 @@ test("native outward review returns directly to the original Lead turn: " + kind
             input:{to,message:ref+"\n"+JSON.stringify({taskId:"native-progress-original",text:approved,route:"current"}),summary:"Reviewed reply"}};
         }
         if(kind==="task-message")return {type:"tool_use",id:"toolu_native_task_reply",name:"StructuredOutput",
-          input:{kind:"status",action:"reply",replyRoute:"current",text:approved}};
+          input:{kind:"status",action:"reply",replyRoute:"current",text:draft}};
         return {type:"text",text:reviewAccepted?approved:"No approved reply."};
       }
       if(all.includes("toolu_native_outward_draft"))return {type:"text",text:draft};
       const to=sys.match(/SendMessage to (cc-reply-review-[0-9a-f]+)/)?.[1],ref=sys.match(/Put (reply-draft:[0-9a-f-]+)/)?.[1];
       assert.ok(to&&ref&&all.includes(question));
       return {type:"tool_use",id:"toolu_native_outward_draft",name:"SendMessage",
-        input:{to,message:ref+"\n"+(kind==="task-message"?JSON.stringify({candidate:draft,route:"current"}):draft),summary:"Draft for independent review"}};
+        input:{to,message:ref+"\n"+JSON.stringify({text:draft,route:"current",evidence:"Scoped evidence for the reply."}),summary:"Draft for independent review"}};
     }
     if(last.includes("<cross-session-message")&&last.includes("lead-dispatch:")) return {type:"tool_use",id:"toolu_native_no_reply",name:"StructuredOutput",input:{action:"ignore"}};
     if(kind==="native-verification" || verification || kind==="progress" || kind==="task-message"){
