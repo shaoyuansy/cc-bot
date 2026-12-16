@@ -1382,12 +1382,14 @@ test("native outward review cannot approve a different draft than Lead selected"
   } finally {await app.close();store.close();ledger.close();}
 });
 
-for (const [kind,reviewAccepted] of [["progress",true],["progress",false],["task-message",true],["verification",true],["native-verification",true],["wrong-task-reply",true],["changed-reply",true]] as const)
+for (const [kind,reviewAccepted] of [["progress",true],["progress",false],["task-message",true],["verification",true],["native-verification",true],["native-verification",false],["wrong-task-reply",true],["changed-reply",true]] as const)
 test("native outward review returns directly to the original Lead turn: " + kind + " " + reviewAccepted, {timeout:45000}, async t => {
   const question=kind==="native-verification"?"核实的结果呢":"Did the fixture sign in?", draft="The fixture signed in.", approved="The previous attempt signed in; the current account was not checked.";
   const verdict={accepted:reviewAccepted,text:reviewAccepted?approved:"",reason:"Distinguish the historical attempt from the current account."};
   const verification=kind==="verification"||kind==="native-verification";
   const deliverable=reviewAccepted && kind!=="wrong-task-reply" && kind!=="changed-reply";
+  const lessonText="> Fixture CLI setup and verification.\n\nSummary: The fixture has a verified read-only status command.";
+  const memoryTail="\n<round-memory>"+JSON.stringify({receiptId:"toolu_fixture_current_status",entry:"fixture-cli.md",text:lessonText})+"</round-memory>";
   let sawDraft=false,sawVerdict=false,sawFreshEvidence=false,sawOriginalRouter=false,sawIndependentProof=false;
   const f=await fixture(t,request=>{
     const publication=preparedRouterSend(request, "toolu_orig_router_inquiry");
@@ -1439,7 +1441,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
         }
         if(kind==="task-message")return {type:"tool_use",id:"toolu_native_task_reply",name:"StructuredOutput",
           input:{kind:"status",action:"reply",replyRoute:"current",text:draft}};
-        return {type:"text",text:reviewAccepted?approved:"No approved reply."};
+        return {type:"text",text:(reviewAccepted?approved:"No approved reply.")+(kind==="native-verification"?memoryTail:"")};
       }
       if(all.includes("toolu_native_outward_draft"))return {type:"text",text:draft};
       const to=sys.match(/SendMessage to (cc-reply-review-[0-9a-f]+)/)?.[1],ref=sys.match(/Put (reply-draft:[0-9a-f-]+)/)?.[1];
@@ -1470,7 +1472,13 @@ test("native outward review returns directly to the original Lead turn: " + kind
   const channels=new ChannelGateway({store,adapters:[dingTalk??{id:"fixture",async send(i){
     sent.push(i);return {id:i.id,state:"sent",channel:i.channel,conversationId:i.conversationId,messageId:"sent-"+i.id};
   }}]});
-  const app=new CCApplication({...f,channels,ledger});
+  const {openKnowledge}=await import("../src/knowledge/index.ts");
+  const knowledge=await openKnowledge(f.dataDir);
+  const savedMemory=Promise.withResolvers<void>();
+  const app=new CCApplication({...f,channels,ledger,stageRouterMemory:async changes=>{
+    await knowledge.stageRouterMemory(changes);
+    savedMemory.resolve();
+  }});
   try {
     const source={channel:dingTalk?.id??"fixture",conversationId:"room",messageId:"original-request"};
     ledger.createTask({id:"native-progress-original",title:"Fixture sign-in",source});
@@ -1487,11 +1495,20 @@ test("native outward review returns directly to the original Lead turn: " + kind
     assert.equal(await app.poll(),0,"the answered or retained source is not re-routed");
     assert.equal(sent.length,deliverable?1:0);
     if(deliverable)assert.deepEqual({text:sent[0]?.text,replyTo:sent[0]?.replyTo},{text:approved,replyTo:"progress"});
-    if(dingTalk) assert.deepEqual(store.outbound(dingTalk.id,"room",{messageId:"ding-receipt"})
+    if(dingTalk && deliverable) assert.deepEqual(store.outbound(dingTalk.id,"room",{messageId:"ding-receipt"})
       .map(r=>({state:r.state,text:r.sentText})),[{state:"sent",text:approved}],"DingTalk acknowledges the same approved reply once");
     assert.equal(ledger.task("native-progress-original")?.phase,verification?"closed":"queued");
     if(verification)assert.ok(sawFreshEvidence,"a native read was actually completed before drafting");
-    if(kind==="native-verification")assert.ok(sawIndependentProof,"reviewer read the source, rather than just trusting the Lead");
+    if(kind==="native-verification") {
+      assert.ok(sawIndependentProof,"reviewer read the source, rather than just trusting the Lead");
+      let timer:ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([savedMemory.promise,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error("Lead memory was not saved")),3000);})]);
+      } finally {clearTimeout(timer);}
+      assert.equal((await readFile(join(knowledge.memoryEntriesDir,"fixture-cli.md"),"utf8")).trim(),lessonText);
+      assert.match(await knowledge.readMemoryIndex(),/fixture-cli\.md/);
+      assert.ok(!sent.some(item=>item.text.includes("round-memory")));
+    }
     assert.ok(sawOriginalRouter,"the original Router turn sends the actual new question to the Lead via SDK");
     assert.ok(!f.requests.some(r=>JSON.stringify(r.messages).includes("Speak directly to your teammate from this original session.")));
   } finally {await app.close();store.close();ledger.close();}
