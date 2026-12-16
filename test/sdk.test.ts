@@ -1384,12 +1384,12 @@ test("native outward review cannot approve a different draft than Lead selected"
 
 for (const [kind,reviewAccepted] of [["progress",true],["progress",false],["task-message",true],["verification",true],["native-verification",true],["native-verification",false],["wrong-task-reply",true],["changed-reply",true]] as const)
 test("native outward review returns directly to the original Lead turn: " + kind + " " + reviewAccepted, {timeout:45000}, async t => {
-  const question=kind==="native-verification"?"核实的结果呢":"Did the fixture sign in?", draft="The fixture signed in.", approved="The previous attempt signed in; the current account was not checked.";
-  const verdict={accepted:reviewAccepted,text:reviewAccepted?approved:"",reason:"Distinguish the historical attempt from the current account."};
+  let question=kind==="native-verification"?"核实的结果呢":"Did the fixture sign in?", draft="The fixture signed in.", approved="The previous attempt signed in; the current account was not checked.";
+  const reviewerHistoryLens:number[]=[], reviewerReferences:string[]=[];
   const verification=kind==="verification"||kind==="native-verification";
   const inlineVerification=kind==="native-verification" && reviewAccepted;
-  let inlineCalls=0, publicationTurns=0, leadYielded=false;
-  const leadIdle=Promise.withResolvers<void>();
+  let inlineCalls=0, publicationTurns=0, leadYielded=false, inquiryNumber=1;
+  let leadIdle=Promise.withResolvers<void>();
   const deliverable=reviewAccepted && kind!=="wrong-task-reply" && kind!=="changed-reply";
   const lessonText="> Fixture CLI setup and verification.\n\nSummary: The fixture has a verified read-only status command.";
   const lesson={evidenceQuote:"fixture-current-status",entry:"fixture-cli.md",text:lessonText};
@@ -1408,11 +1408,23 @@ test("native outward review returns directly to the original Lead turn: " + kind
       return {...publication,input:{...publication.input,message:ref+"\n"+JSON.stringify({question:"A rewritten question that must not reach the Lead.",instruction:"A rewritten assignment."})}};
     }
     const sys=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1)),all=JSON.stringify(request.messages);
+    const checkId="toolu_fixture_current_status_"+inquiryNumber, sendId="toolu_outward_router_delivery_"+inquiryNumber, draftId="toolu_native_outward_draft_"+inquiryNumber;
     if(last.includes("Structured output provided successfully"))return {type:"text",text:"Recorded."};
     if(sys.includes("independent outward reply reviewer")){
-      if(all.includes("toolu_native_outward_verdict"))return {type:"text",text:"Verdict sent."};
+      if(last.includes("toolu_native_outward_verdict"))return {type:"text",text:"Verdict sent."};
       assert.ok(!request.tools?.some(tool=>tool.name==="StructuredOutput"),"native review must not finish via a separate output tool");
-      const ref=all.match(/reply-draft:([0-9a-f-]+)/)?.[1], lead=sys.match(/SendMessage to (cc-(?:progress-lead|inquiry)-[0-9a-f]+)/)?.[1];
+      const current=request.messages.filter(item=>JSON.stringify(item).includes("<cross-session-message")&&JSON.stringify(item).includes("reply-draft:")).at(-1) as
+        {content?:string|{text?:string}[]}|undefined;
+      const body=typeof current?.content==="string"?current.content:current?.content?.map(item=>item.text??"").join("\n")??"";
+      const ref=body.match(/reply-draft:([0-9a-f-]+)/)?.[1];
+      const envelope=/^reply-draft:[^\n]+\r?\n(\{[^\n]*\})/m.exec(body)?.[1];
+      const inquiry=envelope && JSON.parse(envelope).inquiryReview;
+      const lead=inquiry?.lead ?? sys.match(/SendMessage to (cc-(?:progress-lead|inquiry)-[0-9a-f]+)/)?.[1];
+      if(inquiry && !reviewerReferences.includes(ref!)){
+        reviewerReferences.push(ref!); reviewerHistoryLens.push(request.messages.filter(item=>JSON.stringify(item).includes("<cross-session-message")&&JSON.stringify(item).includes("reply-draft:")).length);
+        assert.equal(inquiry.question,question);
+        assert.equal(inquiry.verdict,"reply-verdict:"+ref);
+      }
       assert.ok(ref&&lead&&all.includes(draft),"the reviewer receives the draft as a native peer message");
       sawDraft=true;
       assert.ok(!all.includes("roundMemory"), "private memory is not delivered to Review");
@@ -1426,34 +1438,36 @@ test("native outward review returns directly to the original Lead turn: " + kind
           input:{command:process.platform==="win32"?"echo independently-verified":"printf '%s' independently-verified",description:"Read the verification source independently"}};
         sawIndependentProof=last.includes("independently-verified");
       }
-      return {type:"tool_use",id:"toolu_native_outward_verdict",name:"SendMessage",
+      return {type:"tool_use",id:"toolu_native_outward_verdict_"+ref!.replaceAll("-",""),name:"SendMessage",
         ...(inlineVerification && {wait:leadIdle.promise.then(()=>new Promise(resolve=>setTimeout(resolve,120)))}),
-        input:{to:lead,message:"reply-verdict:"+ref+"\n"+JSON.stringify(verdict),summary:"Independent outward review"}};
+        input:{to:lead,message:"reply-verdict:"+ref+"\n"+JSON.stringify({accepted:reviewAccepted,text:reviewAccepted?approved:"",reason:"Distinguish the historical attempt from the current account."}),summary:"Independent outward review"}};
     }
     if((sys.includes("task Lead answering one progress inquiry")||sys.includes("task Lead checking current evidence"))&&sys.includes("reply-draft:")){
       assert.match(sys,/first draft as the exact message the requester should receive/);
       if(last.includes("<cross-session-message")&&last.includes("router-inquiry:")) sawOriginalRouter=true;
-      if(verification&&!all.includes("toolu_fixture_current_status")){
+      if(verification&&!all.includes(checkId)){
         assert.ok(request.tools?.some(tool=>tool.name==="Bash"));
         assert.ok(!request.tools?.some(tool=>["Write","Edit"].includes(tool.name)));
-        return {type:"tool_use",id:"toolu_fixture_current_status",name:"Bash",
+        return {type:"tool_use",id:checkId,name:"Bash",
           input:{command:process.platform==="win32"?"echo fixture-current-status":"printf '%s' fixture-current-status",description:"Read fixture's current status"}};
       }
       if (verification&&last.includes("fixture-current-status")) sawFreshEvidence=true;
-      if(last.includes("Distinguish the historical attempt")||all.includes("toolu_outward_router_delivery")){
+      if(last.includes("Distinguish the historical attempt")||all.includes(sendId)){
         sawVerdict=true;
         assert.ok(all.includes(question),"the original requester input is still in the open turn");
-        if(reviewAccepted&&!all.includes("toolu_outward_router_delivery")){
-          const to=sys.match(/call native SendMessage to (cc-[0-9a-f]{12})/)?.[1], ref=sys.match(/with (lead-dispatch:[0-9a-f-]+) on the first line/)?.[1];
+        if(reviewAccepted&&!all.includes(sendId)){
+          const to=sys.match(/call native SendMessage to (cc-[0-9a-f]{12})/)?.[1];
+          const verdictRef=last.match(/reply-verdict:([0-9a-f-]+)/)?.[1];
+          const ref=verdictRef ? "lead-dispatch:"+verdictRef : sys.match(/with (lead-dispatch:[0-9a-f-]+) on the first line/)?.[1];
           assert.ok(to&&ref);
-          return {type:"tool_use",id:"toolu_outward_router_delivery",name:"SendMessage",
+          return {type:"tool_use",id:sendId,name:"SendMessage",
             input:{to,message:ref+"\n"+JSON.stringify({...(kind==="wrong-task-reply" && {taskId:"wrong-task"}),text:kind==="changed-reply"?"Different from the approved reply.":approved,route:"current",privateEvidence:"Not part of the outward packet."}),summary:"Reviewed reply"}};
         }
         if(kind==="task-message")return {type:"tool_use",id:"toolu_native_task_reply",name:"StructuredOutput",
           input:{kind:"status",action:"reply",replyRoute:"current",text:draft}};
         return {type:"text",text:reviewAccepted?approved:"No approved reply."};
       }
-      if(all.includes("toolu_native_outward_draft")){
+      if(all.includes(draftId)){
         if (inlineVerification) {
           assert.match(sys,/SDK keeps this inquiry open and wakes you/);
           assert.equal(sawVerdict,false);
@@ -1465,18 +1479,18 @@ test("native outward review returns directly to the original Lead turn: " + kind
       }
       const to=sys.match(/SendMessage to (cc-reply-review-[0-9a-f]+)/)?.[1],ref=sys.match(/Put (reply-draft:[0-9a-f-]+)/)?.[1];
       assert.ok(to&&ref&&all.includes(question));
-      return {type:"tool_use",id:"toolu_native_outward_draft",name:"SendMessage",
+      return {type:"tool_use",id:draftId,name:"SendMessage",
         input:{to:kind==="task-message"?"cc-reply-review-deadbeef":to,message:(kind==="task-message"?"reply-draft:deadbeef":ref)+"\n"+JSON.stringify({text:draft,route:"current",evidence:"Scoped evidence for the reply.",...(kind==="native-verification" && {roundMemory:lesson})}),summary:"Draft for independent review"}};
     }
     if(last.includes("<cross-session-message")&&last.includes("lead-dispatch:")) return {type:"tool_use",id:"toolu_native_no_reply",name:"StructuredOutput",input:{action:"ignore"}};
-    if (inlineVerification && !all.includes("toolu_inline_router_inquiry")) {
+    if (inlineVerification && last.includes("router-decision:")) {
       const to=last.match(/cc-inquiry-[a-f0-9]{32}/)?.[0],reference=last.match(/router-decision:[a-f0-9-]+/)?.[0];
       assert.ok(to&&reference,"the actual routing turn advertises a one-turn native path");
       inlineCalls++;
-      return {type:"tool_use",id:"toolu_inline_router_inquiry",name:"SendMessage",input:{to,message:reference+"\n"+JSON.stringify({
+      return {type:"tool_use",id:"toolu_inline_router_inquiry_"+inlineCalls,name:"SendMessage",input:{to,message:reference+"\n"+JSON.stringify({
         action:"task_verify",taskId:"native-progress-original"}),summary:"Ask the original Lead"}};
     }
-    if (inlineVerification && all.includes("toolu_inline_router_inquiry"))
+    if (inlineVerification && last.includes("toolu_inline_router_inquiry"))
       return {type:"tool_use",id:"toolu_inline_router_done",name:"StructuredOutput",input:{action:"ignore"}};
     const prepared=preparedRouterSend(request,"toolu_orig_router_inquiry");
     if(prepared)return prepared;
@@ -1494,7 +1508,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
       assert.equal(args[args.indexOf("--group")+1],"room","the SDK result must return to the original DingTalk conversation");
       assert.ok(args.includes("--idempotency-key"));
       sent.push({text:args[args.indexOf("--content")+1]!,replyTo:args[args.indexOf("--message-id")+1]});
-      return {outcome:"success",data:{openMessageId:"ding-receipt",openConversationId:"room"}};
+      return {outcome:"success",data:{openMessageId:sent.length===1?"ding-receipt":"ding-receipt-"+sent.length,openConversationId:"room"}};
     }, async *events(){}
   }}):undefined;
   const channels=new ChannelGateway({store,adapters:[dingTalk??{id:"fixture",async send(i){
@@ -1572,6 +1586,26 @@ test("native outward review returns directly to the original Lead turn: " + kind
       assert.ok(submitted&&observed&&response,JSON.stringify(events.filter(x=>x.role==="review").map(x=>[x.kind,x.at])));
       assert.ok(Date.parse(observed.at)-Date.parse(submitted.at)>=70,"native input timestamp excludes the deliberately delayed first model response");
       assert.ok(Date.parse(response.at)>=Date.parse(observed.at));
+      for (const [number,sender] of [[2,"owner"],[3,"another-requester"]] as const){
+        inquiryNumber=number;
+        question="Verification follow-up "+number+"?";
+        draft="Draft checked on request "+number+".";
+        approved="Approved observation "+number+".";
+        leadIdle=Promise.withResolvers<void>();sawVerdict=false;sawFreshEvidence=false;
+        const next=dingTalk!.message({type:"user_im_message_receive_group_all",conversation_id:"room",message_id:"progress-"+number,
+          sender_open_dingtalk_id:sender,create_time:Date.now(),content:question,quoted_message:{message_id:"original-request"}});
+        assert.equal(channels.receive(next!),true);
+        await app.poll(); await app.waitForControl(); await app.waitForWork();
+        assert.deepEqual(sent.at(-1),{text:approved,replyTo:"progress-"+number},JSON.stringify({
+          source:store.message("dingtalk","room","progress-"+number)?.disposition,
+          inlineCalls,publicationTurns,reviewerHistoryLens,
+          events:app.snapshot().events?.slice(0,26).map(e=>[e.role,e.kind,e.state,e.code,e.kind==="inbox.failed"?e.label:undefined]),
+          last:f.requests.slice(-15).map(r=>[JSON.stringify(r.system).match(/You are [^ ]+(?: [^ ]+){0,3}/)?.[0],JSON.stringify(r.messages.at(-1)).slice(0,280)])
+        }));
+        assert.equal(sent.length,number);
+      }
+      assert.equal(reviewerReferences.length,3,"every inquiry uses a fresh native reply reference");
+      assert.deepEqual(reviewerHistoryLens,[1,2,1],"same task and requester reuse Review; different requester starts clean");
     }
     assert.ok(!f.requests.some(r=>JSON.stringify(r.messages).includes("Speak directly to your teammate from this original session.")));
   } finally {await app.close();store.close();ledger.close();}
