@@ -930,6 +930,78 @@ export class CCApplication {
     return decision;
   }
 
+  // A saved native result needs the same Lead -> Review exchange as a fresh
+  // result, not a fresh execution or a host-authored review assignment.
+  async #recoverSavedReview(task: Task, notice: Extract<DueNotice, {kind:"interruption"}>) {
+    await this.#trackWork(task.id, async () => {
+      const current=this.ledger.currentDueTask(notice), work=current?.work;
+      if (!this.#available() || !current || !work || current.review || !current.sessions.work ||
+          current.candidateEventId!==work.eventId || current.followUp) return;
+      const read=(ref:SourceRef) => this.channels.store.message(ref.channel,ref.conversationId,ref.messageId,true);
+      const refs=[...(current.source ? [current.source] : []), ...(current.requirementSources ?? [])];
+      const requirementsKey=()=>id([current.requirementEventId ?? "", ...refs.map(ref=>JSON.stringify([ref,read(ref)?.message.revision ?? null]))]);
+      const requirements=requirementsKey();
+      const requestContext=refs.flatMap(ref=>{const row=read(ref);return row && !row.disposition ? [row.message.text] : [];});
+      const suffix=randomUUID().replaceAll("-","");
+      const team:InTurnReview={receiver:"cc-review-"+suffix,lead:"cc-lead-"+suffix,
+        request:"review-request:"+suffix,response:"review-verdict:"+suffix};
+      const ready=Promise.withResolvers<void>(), abort=new AbortController();
+      team.ready=ready.promise;
+      const needsText=!!current.source && current.resultDelivery?.kind!=="artifact";
+      const review=this.#role("review",{objective:"Wait for the original Lead's native review request.",message:"No candidate received yet."},{
+        taskId:task.id,traceId:notice.id,resume:current.sessions.review,sessionName:team.receiver,publisher:abort,
+        ...(needsText && {outwardVerdict:{to:team.lead,reference:team.response}}),
+        passivePeer:{reference:team.request,ready:()=>ready.resolve(),onReceived:body=>{team.received=body;}},
+        guidance:reviewGuide + " Review only the exact saved candidate received from the original Lead. Use its evidence and these current requirements: " +
+          JSON.stringify(requestContext) + ". Do not repeat the original action. SendMessage to " + team.lead + " with " + team.response +
+          " on the first line, followed by JSON with accepted, finalApproved, reason and requesterReply. Approve the exact outward wording in requesterReply when text is needed, including for a supported blocker. Send a verdict even if rejected. Then finish."
+      }).catch(()=>undefined).finally(ready.resolve);
+      try {
+        await ready.promise;
+        const artifact=work.artifact && await this.#artifact(task.id,work.artifact);
+        const reviewInstructions="Your Thread Review is available at "+team.receiver+". Use native SendMessage with "+team.request+
+          " on the first line, followed by JSON with candidate (copy the exact saved candidate unchanged) and evidence (the actual observations, gaps, and available evidence pointers). Wait for "+team.response+
+          ". If finalApproved is true, finish. If it approves a nonfinal message, use a <lead-disposition> JSON marker with action close or follow_up, instruction and any real followUp plan. If it rejects, do not replay execution or send an unapproved result. Finish after recording the specific reason progress stopped.";
+        const lead=await this.#role("work",{
+          task:task.id,objective:"Resolve this ledger breakpoint by independently reviewing the exact saved result. Do not repeat any part of the execution.",
+          message:JSON.stringify(notice),history:requestContext,
+          currentFacts:[reviewInstructions,"Exact saved candidate: "+work.result,
+            ...(work.reviewEvidence ? ["Recorded evidence: "+work.reviewEvidence] : []),
+            ...(artifact ? ["Recorded artifact: "+artifact.path] : [])]
+        },{
+          taskId:task.id,traceId:notice.id,resume:current.sessions.work,sessionName:team.lead,
+          inTurnReview:team,readOnlyProgress:true,nativeReplyPeer:true,ledgerReminder:true
+        });
+        const reviewer=team.returned ? await review : undefined;
+        if (!reviewer || !team.candidate || !team.received || !team.peerVerdict) return;
+        let received:unknown, verdict:RouterMemory & {accepted?:boolean;finalApproved?:boolean;reason?:string;requesterReply?:string;verifiedOperation?:{receiptId:string;nextStep:string}};
+        try {
+          received=JSON.parse(team.received.slice(team.request.length+1))?.candidate;
+          verdict=JSON.parse(team.peerVerdict.slice(team.response.length+1));
+        } catch { return; }
+        if (team.candidate!==received || team.candidate.trim()!==work.result.trim() ||
+            !verdict || verdict.accepted!==true || typeof verdict.finalApproved!=="boolean") return;
+        const latest=this.ledger.currentDueTask(notice);
+        if (latest?.requirementEventId!==current.requirementEventId || requirementsKey()!==requirements) return;
+        const approvedText=typeof verdict.requesterReply==="string" ? requesterReadyText(verdict.requesterReply) : "";
+        if (needsText && verdict.finalApproved && !approvedText) return;
+        const verification=current.operationGoal && !work.operation && verdict.verifiedOperation
+          ? operationCheckpoint({...verdict.verifiedOperation,stage:"verified",nextOwner:"none"},work.toolReceipts ?? []) : undefined;
+        const judged=this.ledger.recordDueReview(notice,{kind:"review",sessionId:reviewer.sessionId,workEventId:work.eventId,
+          requirements,accepted:true,finalApproved:verdict.finalApproved,reason:verdict.reason,requesterReply:approvedText || undefined,verification});
+        if (!judged) return;
+        this.ledger.record(task.id,{kind:"link-session",role:"review",sessionId:reviewer.sessionId});
+        const disposition=singleRouterDecision(workCompletion(lead.text,false).leadDisposition);
+        if (!verdict.finalApproved && approvedText && judged.review?.eventId && disposition &&
+            (disposition.action==="close" || disposition.action==="follow_up" && disposition.followUp))
+          this.ledger.record(task.id,{kind:"review-disposition",workEventId:work.eventId,reviewId:judged.review.eventId,
+            requirements,decision:{...disposition,text:approvedText},nativeReviewedText:approvedText});
+        if (verdict.memoryChanges?.length) this.#stageLearnedMemory(verdict.memoryChanges,"review",task.id,notice.id);
+        await this.#finishWork(this.ledger.task(task.id) ?? judged,notice.id);
+      } finally { abort.abort(); }
+    }, true);
+  }
+
   readonly #patrolAttempted = new Set<string>();
   readonly #patrolInFlight = new Map<string, Promise<DueNotice | undefined>>();
   readonly #patrolTasks = new Set<string>();
@@ -1022,6 +1094,11 @@ export class CCApplication {
   async #applyPatrol(notice: DueNotice, at?: string): Promise<DueNotice | undefined> {
     if (!this.#available()) return;
     const task = notice.taskId ? this.ledger.task(notice.taskId) : undefined;
+    if (!this.#options.run && task?.work?.reviewOwner==="lead" && !task.work.operation?.authorization &&
+        notice.kind==="interruption" && notice.reason==="unreviewed-result") {
+      await this.#recoverSavedReview(task,notice);
+      return notice;
+    }
     if (!this.#options.run && task && notice.kind==="interruption" &&
         task.interruption?.unsentAssignment && this.ledger.currentDueTask(notice)) {
       const pending = task.interruption.unsentAssignment;
@@ -1284,7 +1361,7 @@ export class CCApplication {
   }
 
   #stopUnchangedPatrol(notice: DueNotice, previous: Task | undefined): boolean {
-    if (!this.#available() || notice.kind !== "interruption" || notice.reason === "unreviewed-result" || !previous) return false;
+    if (!this.#available() || notice.kind !== "interruption" || !previous) return false;
     const current = this.ledger.currentDueTask(notice);
     if (!current || current.requirementEventId !== previous.requirementEventId ||
         current.work?.eventId !== previous.work?.eventId || current.followUp?.eventId !== previous.followUp?.eventId) return false;

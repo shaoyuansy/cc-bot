@@ -1726,3 +1726,77 @@ for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"s
     assert.ok(!f.requests.some(r=>JSON.stringify(r.messages).includes("Speak directly to your teammate from this original session.")));
   }finally{await app.close();store.close();ledger.close();}
 });
+
+
+for (const accepted of [true,false]) test("ledger recovery uses native Review for the saved result; accepted="+accepted,{timeout:65000},async t=>{
+  const candidate="Fixer fixture installed; the version command returned 0.7.6.";
+  const publicReply="装好了，版本是 0.7.6。";
+  const verdictReason=accepted ? "Exact saved version output checked." : "No evidence of the reported version.";
+  let requests=0, verdicts=0, leadReceived=false;
+  const f=await fixture(t,request=>{
+    const all=JSON.stringify(request.messages), last=JSON.stringify(request.messages.at(-1)), sys=JSON.stringify(request.system);
+    if(last.includes("Seed an existing SDK Lead."))return {type:"text",text:candidate};
+    if(sys.includes("You are a temporary reviewer")){
+      if(last.includes("toolu_saved_verdict"))return {type:"text",text:"Verdict sent."};
+      assert.match(last,/<cross-session-message/);
+      assert.ok(last.includes(candidate));
+      const lead=sys.match(/SendMessage to (cc-lead-[0-9a-f]+)/)?.[1];
+      const ref=sys.match(/(review-verdict:[0-9a-f]+) on the first line/)?.[1];
+      assert.ok(lead && ref);
+      verdicts++;
+      return {type:"tool_use",name:"SendMessage",id:"toolu_saved_verdict",input:{to:lead,message:ref+"\n"+
+        JSON.stringify({accepted,finalApproved:accepted,reason:verdictReason,...(accepted && {requesterReply:publicReply})}),summary:"Send independent verdict"}};
+    }
+    if(sys.includes("You are Work")){
+      assert.ok(!request.tools?.some(tool=>tool.name==="Bash"),"recovery cannot replay the original execution");
+      if(last.includes(verdictReason)){leadReceived=true;return {type:"text",text:"Reviewed the recorded result."};}
+      if(all.includes("toolu_review_saved"))return {type:"text",text:"Review requested."};
+      assert.ok(last.includes(candidate));
+      const to=(sys+all).match(/Your Thread Review is available at (cc-review-[0-9a-f]+)/)?.[1];
+      const ref=(sys+all).match(/(review-request:[0-9a-f]+) on the first line/)?.[1];
+      assert.ok(to && ref);
+      requests++;
+      return {type:"tool_use",name:"SendMessage",id:"toolu_review_saved",input:{to,message:ref+"\n"+JSON.stringify({candidate,evidence:"The recorded version result is 0.7.6."}),summary:"Review existing version result"}};
+    }
+    return {type:"tool_use",name:"StructuredOutput",id:"toolu_saved_router",input:{action:"ignore"}};
+  });
+  let originalLead:string|undefined;
+  for await(const e of startSession({...f,role:"work",input:"Seed an existing SDK Lead.",maxTurns:3}))
+    if(e.type==="result" && e.subtype==="success")originalLead=e.session_id;
+  assert.ok(originalLead);
+  const {CCApplication}=await import("../src/application.ts");
+  const {ChannelGateway,ChannelStore}=await import("../src/channels/index.ts");
+  const {TaskLedger}=await import("../src/ledger/index.ts");
+  const store=new ChannelStore(join(f.dataDir,"channels.sqlite")),ledger=new TaskLedger(join(f.dataDir,"tasks.sqlite"));
+  const sent:string[]=[];
+  const source={channel:"fixture",conversationId:"room",messageId:"saved-review-original"};
+  const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(i){
+    assert.equal(i.conversationId,source.conversationId);
+    sent.push(i.text);return {id:i.id,state:"sent",channel:i.channel,conversationId:i.conversationId,messageId:"sent-"+i.id};
+  }}]});
+  const app=new CCApplication({...f,channels,ledger});
+  try {
+    const old=new Date(Date.now()-120000).toISOString();
+    const later=new Date(Date.now()+120000).toISOString();
+    channels.receive({...source,senderId:"owner",kind:"message",revision:"1",occurredAt:Date.parse(old),text:"Install the fixture and check its version."});
+    channels.acknowledge([store.nextBatch(1)[0]!.sequence]);
+    const task=ledger.createTask({id:"saved-review-task",title:"Verify fixture version",source,at:old});
+    ledger.record(task.id,{kind:"start",at:old});
+    ledger.record(task.id,{kind:"work-complete",id:"exact-persisted-result",sessionId:originalLead,result:candidate,reviewOwner:"lead",at:old});
+    assert.equal(app.auditUntrackedTasks(later),1);
+    assert.ok(await app.patrol(later));
+    await app.waitForWork();
+    assert.deepEqual({requests,verdicts,leadReceived},{requests:1,verdicts:1,leadReceived:true});
+    const current=ledger.task(task.id)!;
+    assert.equal(current.sessions.work,originalLead);
+    assert.equal(current.work?.eventId,"exact-persisted-result");
+    assert.equal(ledger.events(task.id).filter(e=>e.kind==="work-complete").length,1);
+    assert.equal(current.phase,accepted?"delivered":"running");
+    assert.equal(current.interruption?.reason,accepted?undefined:"unreviewed-result");
+    assert.deepEqual(sent,accepted?[publicReply]:[]);
+    assert.equal(await app.patrol(new Date(Date.now()+900000).toISOString()),undefined);
+    const reopened=new TaskLedger(join(f.dataDir,"tasks.sqlite"));
+    try { assert.equal(reopened.nextDue(new Date(Date.now()+900000).toISOString()),undefined,"a restart does not reawaken the same unresolved breakpoint"); }
+    finally { reopened.close(); }
+  } finally { await app.close();store.close();ledger.close(); }
+});
