@@ -4264,12 +4264,26 @@ export class CCApplication {
             return {decision:"block", reason:"The Lead is already ready, but you have not called SendMessage for this assignment. Use the exact to and message from the current publish turn now. Call SendMessage before returning ignore. Do not re-decide or send anything externally."};
           }]}
         ]}),
-        ...(input.inTurnReview?.requireHandoff && { Stop: [
+        ...((input.inTurnReview?.requireHandoff || nativeIntent?.reviewedReply) && { Stop: [
           ...(options.hooks?.Stop ?? []),
           {hooks:[async event => {
-            const team=input.inTurnReview!;
-            if (event.hook_event_name!=="Stop" || event.stop_hook_active || team.received || team.returned ||
-                !event.last_assistant_message?.trim() || team.submitted || team.reminded) return {};
+            const team=input.inTurnReview;
+            if (event.hook_event_name!=="Stop" || event.stop_hook_active || !team || team.reminded) return {};
+            if (nativeIntent?.reviewedReply && team.returned && team.peerVerdict && team.received && !dispatchIntentSubmitted) {
+              try {
+                const verdict = JSON.parse(team.peerVerdict.slice(team.response.length+1));
+                const draft = outwardDraft(team.received.slice(team.request.length+1),!!input.liveVerification);
+                if (verdict.accepted===true && typeof verdict.text==="string" && requesterReadyText(verdict.text) && draft &&
+                    draft.candidate===team.candidate) {
+                  team.reminded=true;
+                  const message=nativeIntent.reference+"\n"+JSON.stringify({text:verdict.text,route:draft.route??"current"});
+                  return {decision:"block",reason:"The independent Reviewer approved this exact reply. Finish the existing handoff with native SendMessage using these exact tool fields: "+
+                    JSON.stringify({to:nativeIntent.receiver,message,summary:"Send the approved reply to Router"})+
+                    ". Do not paraphrase, send a status notification, or redo the review."};
+                }
+              } catch {}
+            }
+            if (!team.requireHandoff || team.received || team.returned || !event.last_assistant_message?.trim() || team.submitted) return {};
             team.reminded=true;
             return {decision:"block",reason:"Before ending, submit this result once to your waiting independent Reviewer with native SendMessage. Use "+team.receiver+" and "+team.request+
               " on the first line, followed by JSON with the exact candidate and redacted evidence. A self-check or a conclusion is not a review handoff. Do not repeat the task or send outward."};
