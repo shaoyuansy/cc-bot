@@ -1524,7 +1524,7 @@ test("Router commits intake once even when cold Lead startup fails", {timeout:65
   } finally {blocked.reject(new Error("End fixture"));await app.close();store.close();ledger.close();}
 });
 
-for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"structured"],[false,false,false,"stop"],[false,false,false,"durable"],[true,false,false,undefined],[false,true,false,undefined],[false,false,true,undefined]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked + " recovery=" + recovery + (miss ? " " + miss : ""), {timeout:75000}, async t => {
+for (const [changedAfterReview,blocked,recovery, miss,leadSelfCheck] of [[false,false,false,undefined,true],[false,false,false,"structured"],[false,false,false,"stop"],[false,false,false,"durable"],[true,false,false,undefined],[false,true,false,undefined],[false,false,true,undefined]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked + " recovery=" + recovery + (miss ? " " + miss : leadSelfCheck ? " self check still needs native Review" : ""), {timeout:75000}, async t => {
   const rewriteStyle = miss==="structured";
   let askedForExactReply=false;
   const candidate=blocked?"The current status could not be verified from the available signed fixture.":rewriteStyle
@@ -1637,6 +1637,7 @@ for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"s
       assert.ok(route&&reference,"The original user assignment advertises a peer address, not a second assignment");
       if(last.includes("Accepted: scope and evidence match.")){verdictReceived=true;return {type:"text",text:changedAfterReview ? "A new, unreviewed result." : blocked ? candidate+"\n<lead-disposition>"+JSON.stringify({action:"close",instruction:"No independent status record available."})+"</lead-disposition>" : candidate};}
       if(all.includes("toolu_owned_request"))return {type:"text",text:candidate};
+      if(leadSelfCheck && !all.includes("A self-check or a conclusion is not a review handoff.")) return {type:"text",text:candidate+"\n<lead-verified>Direct fixture check.</lead-verified>"};
       requested=true;
       return {type:"tool_use",id:"toolu_owned_request",name:"SendMessage",input:{to:route,message:reference+"\n"+JSON.stringify({candidate,evidence:"Signed fixture status output."}),summary:"Review signed fixture status"}};
     }
@@ -1705,7 +1706,7 @@ for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"s
     await app.waitForWork();
     assert.ok(requested && reviewed && verdictReceived,JSON.stringify({requested,reviewed,verdictReceived,routerSupplements,leadSawSupplement,leadSawImage,clarificationReference,trace:f.requests.slice(-12).map(r=>{
       const last=JSON.stringify(r.messages.at(-1));
-      return {role:JSON.stringify(r.system).includes("You are Work")?"work":"other",question:last.includes("Which exact fixture approval date?"),answer:last.includes("The exact approval date"),toolResult:last.includes("tool_result"),cross:last.includes("cross-session-message"),waiting:last.includes("waiting"),recent:last.includes("Waiting for the missing input")};
+      return {role:JSON.stringify(r.system).includes("You are Work")?"work":"other",...(leadSelfCheck && {last:last.slice(0,1200)}),question:last.includes("Which exact fixture approval date?"),answer:last.includes("The exact approval date"),toolResult:last.includes("tool_result"),cross:last.includes("cross-session-message"),waiting:last.includes("waiting"),recent:last.includes("Waiting for the missing input")};
     })}));
     if (hasImage) { assert.ok(leadSawImage); assert.ok(imageDownloads>=1 && imageDownloads<=2,"materialize at most the Router preview and the task image"); }
     if (needsClarification) { assert.equal(routerSupplements,1); assert.ok(leadSawSupplement); }
@@ -1732,7 +1733,7 @@ for (const accepted of [true,false]) test("ledger recovery uses native Review fo
   const candidate="Fixer fixture installed; the version command returned 0.7.6.";
   const publicReply="装好了，版本是 0.7.6。";
   const verdictReason=accepted ? "Exact saved version output checked." : "No evidence of the reported version.";
-  let requests=0, verdicts=0, leadReceived=false;
+  let requests=0, verdicts=0, leadReceived=false, earlyExit=false;
   const f=await fixture(t,request=>{
     const all=JSON.stringify(request.messages), last=JSON.stringify(request.messages.at(-1)), sys=JSON.stringify(request.system);
     if(last.includes("Seed an existing SDK Lead."))return {type:"text",text:candidate};
@@ -1751,12 +1752,13 @@ for (const accepted of [true,false]) test("ledger recovery uses native Review fo
       assert.ok(!request.tools?.some(tool=>tool.name==="Bash"),"recovery cannot replay the original execution");
       if(last.includes(verdictReason)){leadReceived=true;return {type:"text",text:"Reviewed the recorded result."};}
       if(all.includes("toolu_review_saved"))return {type:"text",text:"Review requested."};
-      assert.ok(last.includes(candidate));
+      if(!accepted && !earlyExit){earlyExit=true;return {type:"text",text:"No reliable signed receipt was found."};}
+      assert.ok(earlyExit ? all.includes("A self-check or a conclusion is not a review handoff.") : last.includes(candidate));
       const to=(sys+all).match(/Your Thread Review is available at (cc-review-[0-9a-f]+)/)?.[1];
       const ref=(sys+all).match(/(review-request:[0-9a-f]+) on the first line/)?.[1];
       assert.ok(to && ref);
       requests++;
-      return {type:"tool_use",name:"SendMessage",id:"toolu_review_saved",input:{to,message:ref+"\n"+JSON.stringify({candidate,evidence:"The recorded version result is 0.7.6."}),summary:"Review existing version result"}};
+      return {type:"tool_use",name:"SendMessage",id:"toolu_review_saved",input:{to,message:ref+"\n"+JSON.stringify({candidate:accepted?candidate:"My paraphrase",evidence:"The recorded version result is 0.7.6."}),summary:"Review existing version result"}};
     }
     return {type:"tool_use",name:"StructuredOutput",id:"toolu_saved_router",input:{action:"ignore"}};
   });
