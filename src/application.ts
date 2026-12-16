@@ -1965,6 +1965,14 @@ export class CCApplication {
         return false;
       }
     }
+    // For an exact same-conversation task quote, keep an answer with the task
+    // Lead. Router's proposed text is not evidence and cannot replace the
+    // Lead's recorded findings. The Lead still decides what the question means.
+    if (!this.#options.run && !assistanceTask && decision.action==="reply" && quote.length===1 &&
+        quote[0]?.sessions.work && quote[0].sources.some(ref=>inConversation(ref,sourceOf(entry))) &&
+        (!decision.taskId || decision.taskId===quote[0].id)) {
+      decision={action:"task_message",taskId:quote[0].id};
+    }
     if (assistanceTask && decision.action !== "ignore") {
       // An exact reply from the notified recipient already has a task; the Router
       // still judges whether the reply is useful or needs any response.
