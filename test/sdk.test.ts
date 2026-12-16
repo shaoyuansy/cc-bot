@@ -1457,6 +1457,39 @@ test("native outward review returns directly to the original Lead turn: " + kind
   } finally {await app.close();store.close();ledger.close();}
 });
 
+test("a cold native Work assignment remains claimed until Lead receives it or startup fails", {timeout:65000}, async t=>{
+  const question="Learn the fixture platform and remember its usage.";
+  const blocked=Promise.withResolvers<never>();
+  const reached=Promise.withResolvers<void>();
+  let routerCalls=0;
+  const f=await fixture(t,request=>{
+    const system=JSON.stringify(request.system), all=JSON.stringify(request.messages);
+    if(system.includes("independent outward reply reviewer"))return {type:"tool_use",id:"toolu_claim_ack",name:"StructuredOutput",input:{accepted:true,text:"I will check the fixture.",reason:"Valid acceptance."}};
+    if(all.includes("toolu_claim_assign"))return {type:"tool_use",id:"toolu_claim_ignore",name:"StructuredOutput",input:{action:"ignore"}};
+    const to=all.match(/Send to (cc-inquiry-[0-9a-f]+)/)?.[1], ref=all.match(/first line (router-inquiry:[0-9a-f-]+)/)?.[1];
+    assert.ok(to&&ref);routerCalls++;
+    return {type:"tool_use",id:"toolu_claim_assign",name:"SendMessage",input:{to,message:ref+"\n"+JSON.stringify({action:"work",title:"Learn the fixture platform",instruction:question,question}),summary:"Assign once"}};
+  });
+  const {CCApplication}=await import("../src/application.ts");
+  const {ChannelGateway,ChannelStore}=await import("../src/channels/index.ts");
+  const {TaskLedger}=await import("../src/ledger/index.ts");
+  const store=new ChannelStore(join(f.dataDir,"channels.sqlite")),ledger=new TaskLedger(join(f.dataDir,"tasks.sqlite"));
+  const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(i){return {id:i.id,state:"sent",channel:i.channel,conversationId:i.conversationId,messageId:"fixture-ack"};}}]});
+  const app=new CCApplication({...f,channels,ledger,resources:async role=>{if(role==="work"){reached.resolve();await blocked.promise;}return {sdk:undefined};}});
+  try {
+    channels.receive({channel:"fixture",conversationId:"room",messageId:"claim",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:question});
+    const first=app.poll();await reached.promise;await first;
+    assert.equal(await app.poll(),0,"the next poll must not reassign the original source while Lead is still starting");
+    assert.equal(await app.poll(),0);assert.equal(routerCalls,1);
+    assert.equal(ledger.tasks().length,1);
+    assert.ok(store.currentControlSource(store.message("fixture","room","claim")!.sequence),"a claim is not a consumption acknowledgement");
+    blocked.reject(new Error("Fixture Lead startup failed."));
+    await app.waitForWork();await new Promise(res=>setTimeout(res,10));
+    assert.equal(store.message("fixture","room","claim")?.disposition,"failed");
+    assert.ok(ledger.tasks()[0]?.interruption,"the failed assignment remains recoverable on the same task");
+  } finally {blocked.reject(new Error("End fixture"));await app.close();store.close();ledger.close();}
+});
+
 for (const [changedAfterReview,blocked] of [[false,false],[true,false],[false,true]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked, {timeout:45000}, async t => {
   const candidate=blocked?"The current status could not be verified from the available signed fixture.":"Status is green from the signed fixture.";
   let requested=false,reviewed=false,verdictReceived=false;

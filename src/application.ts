@@ -388,7 +388,7 @@ const batchObjective =
 
 type WorkObservation = { sessionId: string; observedAt: string; excerpt: string };
 type PeerHandoff = { taskId?: string; sessionId: string; from?: "control" | "work" | "review" };
-type InTurnReview = { receiver:string; lead:string; request:string; response:string; candidate?:string; received?:string; returned?:boolean; peerVerdict?:string; replyOnly?:boolean };
+type InTurnReview = { receiver:string; lead:string; request:string; response:string; candidate?:string; received?:string; returned?:boolean; peerVerdict?:string; replyOnly?:boolean; ready?:Promise<void> };
 type PassiveThreadPeer = { reference:string; ready:()=>void; onReceived:(body:string)=>void; waitMs?:number };
 function outwardDraft(body: string, fixedCurrent = false): {candidate:string;route?:string} | undefined {
   const text=body.trim();
@@ -562,7 +562,8 @@ export class CCApplication {
     for (const entry of entries) this.#event(refused ? "inbox.refused" : "inbox.failed",
       refused ? "Provider refused this turn; original source retained"
         : replyReviewRejected(error) ? "Reply review rejected the draft; nothing was sent and the source was retained"
-        : "Model request failed with HTTP 400; original source retained", role,
+        : error instanceof RoleRunError && error.code==="peer-not-received" ? "The original Lead did not receive the native assignment; the source was retained"
+        : "The request failed; original source retained", role,
       undefined, undefined, { traceId: traceOf(entry), state: "failed" });
   }
 
@@ -1694,10 +1695,13 @@ export class CCApplication {
       attempts=1;
       command=JSON.stringify(data);
       if (ask.action==="work") {
-        dispatched=this.#applyDecision(entry,[...candidates],ask,undefined,incoming).then(()=>{}).catch(error=>{
+        this.#nativeInquiries.add(entry.sequence);
+        dispatched=this.#applyDecision(entry,[...candidates],ask,undefined,incoming).then(()=>{
+          if (!delivered && this.#available() && this.channels.store.currentControlSource(entry.sequence))
+            this.#recordSourceFailure([entry],new RoleRunError("peer-not-received"),"work");
+        }).catch(error=>{
           this.#recordSourceFailure([entry],error,"work");
-        });
-        void dispatched.catch(()=>ready.resolve(false));
+        }).finally(()=>{this.#nativeInquiries.delete(entry.sequence);ready.resolve(false);});
       } else if (ask.action==="task_message" && task) {
         this.#nativeInquiries.add(entry.sequence);
         dispatched=this.#finishLeadMessage(task.id,entry,undefined,incoming).catch(error=>{
@@ -1883,10 +1887,13 @@ export class CCApplication {
       }
       this.#event("work.handoff", "Router assigned the whole matter to its Lead", "work", task.id, undefined, { traceId });
       const attachments = await this.#materialize(entry, task.id);
-      if (nativeIncoming || isNew || !await this.#supplementWork(task.id, {
+      if (nativeIncoming) {
+        // The Router intake owns this source until the actual Lead settles, not merely until task creation.
+        await this.#startWork(task, instruction, undefined, attachments, traceId, undefined, undefined, [entry], undefined, undefined, [], undefined,nativeIncoming);
+      } else if (isNew || !await this.#supplementWork(task.id, {
         task: task.id, objective: instruction, message: text,
         attachments, citations: [requestReference(entry)], history: this.#sourceHistory(entry)
-      }, traceId, undefined, entry)) this.#startWork(task, instruction, undefined, attachments, traceId, undefined, undefined, [entry], undefined, undefined, [], undefined,nativeIncoming);
+      }, traceId, undefined, entry)) this.#startWork(task, instruction, undefined, attachments, traceId, undefined, undefined, [entry]);
     } else if (decision.action === "follow_up" && task && decision.followUp) {
       this.ledger.record(task.id, {kind:"follow-up",plan:this.ledger.resolveFollowUp(task.id, decision.followUp)});
       if (decision.text) await this.#reply(source, decision.text, operation + ":reply", task, false, undefined, traceId);
@@ -3022,6 +3029,7 @@ export class CCApplication {
           const suffix=workEventId.replaceAll("-","");
           const team:InTurnReview = peerReview={receiver:"cc-review-"+suffix,lead:nativeIncoming?.recipient ?? "cc-lead-"+suffix,request:"review-request:"+workEventId,response:"review-verdict:"+workEventId};
           const ready=Promise.withResolvers<void>();
+          team.ready=ready.promise;
           reviewAbort=new AbortController();
           reviewResult=this.#role("review", {objective:"Wait for the Lead to ask for review through native SendMessage.",message:"No task assignment has been made."}, {
             taskId: task.id, traceId, resume:current.sessions.review, sessionName:team.receiver, publisher:reviewAbort,
@@ -3030,7 +3038,6 @@ export class CCApplication {
               " Verify the concrete tool output and the outward wording; a successful invocation alone proves neither. Return finalApproved only when the proposed result can be sent as written. If the result reveals a verified workflow or reusable configuration location that is not already remembered, propose one minimal memoryChanges entry with the method and when it applies, not a credential value or a claim that a login stays active. Before ending your turn, call SendMessage to " + team.lead +
               " with " + team.response + " on the first line, then a JSON verdict with accepted, finalApproved, reason and optional requesterReply, verifiedOperation or memoryChanges. finalApproved is true only when the whole task and outward reply are ready. Send the verdict even when rejected; this native message is the only verdict. Finish after SendMessage succeeds."
           }).catch(()=>undefined).finally(ready.resolve);
-          await ready.promise;
         }
         workResult = await this.#role("work", {
           objective: current.operationGoal
@@ -3903,6 +3910,7 @@ export class CCApplication {
           }
           const team=input.inTurnReview;
           if (team && requested?.to===team.receiver && requested.message?.startsWith(team.request+"\n")) {
+            await team.ready;
             const body=requested.message.slice(team.request.length+1);
             try {
               const candidate=team.replyOnly?outwardDraft(body,!!input.liveVerification)?.candidate:JSON.parse(body)?.candidate;
