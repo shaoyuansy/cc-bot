@@ -1394,6 +1394,11 @@ test("native outward review returns directly to the original Lead turn: " + kind
     if(publication){
       assert.match(JSON.stringify(request.system), /direct replies, acknowledgments and status updates as ready-to-send chat/);
       const ref=publication.input.message.split("\n")[0];
+      if(kind==="task-message") {
+        const native=JSON.parse(publication.input.message.slice(ref.length+1));
+        assert.equal(native.replyWorkflow.draft,"reply-draft:"+ref.slice("router-inquiry:".length));
+        assert.ok(native.recordedStatus.length);
+      }
       return {...publication,input:{...publication.input,message:ref+"\n"+JSON.stringify({question:"A rewritten question that must not reach the Lead.",instruction:"A rewritten assignment."})}};
     }
     const sys=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1)),all=JSON.stringify(request.messages);
@@ -1440,7 +1445,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
       const to=sys.match(/SendMessage to (cc-reply-review-[0-9a-f]+)/)?.[1],ref=sys.match(/Put (reply-draft:[0-9a-f-]+)/)?.[1];
       assert.ok(to&&ref&&all.includes(question));
       return {type:"tool_use",id:"toolu_native_outward_draft",name:"SendMessage",
-        input:{to,message:ref+"\n"+JSON.stringify({text:draft,route:"current",evidence:"Scoped evidence for the reply."}),summary:"Draft for independent review"}};
+        input:{to:kind==="task-message"?"cc-reply-review-deadbeef":to,message:(kind==="task-message"?"reply-draft:deadbeef":ref)+"\n"+JSON.stringify({text:draft,route:"current",evidence:"Scoped evidence for the reply."}),summary:"Draft for independent review"}};
     }
     if(last.includes("<cross-session-message")&&last.includes("lead-dispatch:")) return {type:"tool_use",id:"toolu_native_no_reply",name:"StructuredOutput",input:{action:"ignore"}};
     const prepared=preparedRouterSend(request,"toolu_orig_router_inquiry");

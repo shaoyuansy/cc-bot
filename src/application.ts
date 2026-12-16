@@ -1787,9 +1787,11 @@ export class CCApplication {
       ...(attachments.length && {attachmentInputs:attachments}),
       ...(sharedMemoryIndex && {sharedMemoryIndex}),
       ...(memoryLookupHints.length > 0 && {memoryLookupHints}),
-      ...((decision.action==="task_verify"||decision.action==="task_progress")&&{replyWorkflow:{
+      ...((decision.action==="task_verify"||decision.action==="task_progress"||decision.action==="task_message")&&{
+        ...(task && {recordedStatus:this.#progressFacts(task,source)}), replyWorkflow:{
         reviewer:"cc-reply-review-"+suffix, draft:"reply-draft:"+ref, verdict:"reply-verdict:"+ref,
-        router:this.#routerName(),dispatch:"lead-dispatch:"+ref,route:"current" }})};
+        router:this.#routerName(),dispatch:"lead-dispatch:"+ref,route:"current",
+        use:"For an outward answer, send the exact draft to reviewer using draft as its first line, then JSON with text and route. After verdict, send the approved text to router using dispatch as its first line. The inbound native message and any later supplement are not reply addresses. Use only this turn’s addresses." }})};
     this.#nativeInquiries.add(entry.sequence);
     const released=()=>{finished=true;ready.resolve(false);this.#nativeInquiries.delete(entry.sequence);};
     try {
@@ -2406,7 +2408,7 @@ export class CCApplication {
         extract:(lead:RoleResult)=>{text:string;route:string}|undefined}) {
     const ref=config.incoming?.reference.slice("router-inquiry:".length) ?? randomUUID(), suffix=ref.replaceAll("-","");
     const team:InTurnReview={receiver:"cc-reply-review-"+suffix,lead:config.incoming?.recipient ?? "cc-progress-lead-"+suffix,
-      request:"reply-draft:"+ref,response:"reply-verdict:"+ref,replyOnly:true};
+      request:"reply-draft:"+ref,response:"reply-verdict:"+ref,replyOnly:true,requireHandoff:config.purpose!=="task-reply"};
     const ready=Promise.withResolvers<void>(), abort=new AbortController();
     const dispatch=this.#prepareDispatchIntent(task.id,ref,traceId,"lead-dispatch:"+ref,true);
     const contract=requesterReplyGuide + " " + replyStyleReviewGuide + " " + (config.purpose==="verification" ? "The requester asked for a factual check. Ask which read-only source was checked and what it actually returned; an answer based only on the absence of a record is not a performed check. Separate historical from current evidence." : config.purpose==="progress" ? progressReplyGuide +
@@ -4133,9 +4135,12 @@ export class CCApplication {
             } catch { /* Existing native verdict parsing handles malformed values. */ }
           }
           const team=input.inTurnReview;
-          if (team && requested?.to===team.receiver && requested.message?.startsWith(team.request+"\n")) {
+          const firstLine = requested?.message?.split("\n",1)[0];
+          const staleDraftRoute = team?.replyOnly && requested?.to?.startsWith("cc-reply-review-") && firstLine?.startsWith("reply-draft:") &&
+            (requested.to!==team.receiver || firstLine!==team.request);
+          if (team && requested?.message && (staleDraftRoute || requested.to===team.receiver && firstLine===team.request)) {
             await team.ready;
-            const body=requested.message.slice(team.request.length+1);
+            const body=requested.message.slice((firstLine?.length ?? 0)+1);
             try {
               const decoded=team.replyOnly?outwardDraft(body,!!input.liveVerification):JSON.parse(body);
               const candidate=team.savedCandidate ?? decoded?.candidate;
@@ -4143,9 +4148,9 @@ export class CCApplication {
                 team.candidate=candidate;
                 team.requestToolId=event.tool_use_id;
                 (leadRunner ?? this.#liveWork.get(input.taskId!)?.runner)?.reserveSupplement(team.response,()=>{team.returned=true;})?.beginSend();
-                if(team.savedCandidate!==undefined && candidate!==decoded?.candidate) {
-                  const message=team.request+"\n"+JSON.stringify({...decoded,candidate});
-                  return {hookSpecificOutput:{hookEventName:"PreToolUse",updatedInput:{...event.tool_input as object,message}}};
+                if (staleDraftRoute || team.savedCandidate!==undefined && candidate!==decoded?.candidate) {
+                  const message=team.request+"\n"+(staleDraftRoute ? body : JSON.stringify({...decoded,candidate}));
+                  return {hookSpecificOutput:{hookEventName:"PreToolUse",updatedInput:{...event.tool_input as object,to:team.receiver,message}}};
                 }
               }
             } catch {}
