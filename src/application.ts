@@ -400,7 +400,7 @@ function outwardDraft(body: string, fixedCurrent = false): {candidate:string;rou
     if (typeof candidate==="string" && candidate.trim()) return {candidate,route:value.route};
   } catch {}
 }
-type NativeInquiry = {reference:string; recipient:string; routerSessionId?:string; ready:()=>void; received:()=>void; signal:AbortController};
+type NativeInquiry = {reference:string; recipient:string; routerSessionId?:string; ready:()=>void; received:()=>void; committed?:()=>void; signal:AbortController};
 type RouterIntake = {reference:string; accepting:(data:unknown,routerSessionId?:string)=>Promise<boolean>};
 
 type NativeThreadSend = { to: string; reference: string; sessionId: string; beginSend?: () => boolean };
@@ -562,7 +562,7 @@ export class CCApplication {
     for (const entry of entries) this.#event(refused ? "inbox.refused" : "inbox.failed",
       refused ? "Provider refused this turn; original source retained"
         : replyReviewRejected(error) ? "Reply review rejected the draft; nothing was sent and the source was retained"
-        : error instanceof RoleRunError && error.code==="peer-not-received" ? "The original Lead did not receive the native assignment; the source was retained"
+        : error instanceof RoleRunError && error.code==="peer-not-received" ? "Router could not commit the native assignment; the source was retained"
         : "The request failed; original source retained", role,
       undefined, undefined, { traceId: traceOf(entry), state: "failed" });
   }
@@ -1688,10 +1688,8 @@ export class CCApplication {
       if (ask.action==="work" && !task && ask.taskId && ask.taskId!==operation) return false;
       if (ask.action!=="work" && (!task || (ask.action!=="task_message" && !task.sources.some(ref=>inConversation(ref,source))))) return false;
       const ready=Promise.withResolvers<boolean>();
-      const incoming:NativeInquiry={recipient,reference,signal,routerSessionId,ready:()=>{readyTarget=true;ready.resolve(true);},received:()=>{
-        delivered=true;
-        if(ask.action==="work")this.channels.acknowledge([entry.sequence]);
-      }};
+      const incoming:NativeInquiry={recipient,reference,signal,routerSessionId,ready:()=>{readyTarget=true;ready.resolve(true);},received:()=>{delivered=true;},
+        ...(ask.action==="work" && {committed:()=>this.channels.acknowledge([entry.sequence])})};
       attempts=1;
       command=JSON.stringify(data);
       if (ask.action==="work") {
@@ -1875,6 +1873,8 @@ export class CCApplication {
         kind: "add-source", source, ...(!isNew && { requirement: true, updatedTitle: concreteTaskTitle(decision.updatedTitle) }), resultDelivery });
       if ((decision.operationGoal === "started" || decision.operationGoal === "verified") && task.operationGoal !== decision.operationGoal)
         task = this.ledger.record(task.id, {id:operation + ":operation-goal",kind:"operation-goal",goal:decision.operationGoal});
+      // A persisted route finishes Router intake. Lead startup is tracked on the task, not by replaying this inbox item.
+      nativeIncoming?.committed?.();
       const newAcceptance = task.id === operation && entry.message.kind === "message" && !entry.message.own;
       task = this.#acknowledgeWork(task, source, operation, decision, traceId, newAcceptance);
       const instruction = decision.instruction ?? text;

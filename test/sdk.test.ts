@@ -1457,7 +1457,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
   } finally {await app.close();store.close();ledger.close();}
 });
 
-test("a cold native Work assignment remains claimed until Lead receives it or startup fails", {timeout:65000}, async t=>{
+test("Router commits intake once even when cold Lead startup fails", {timeout:65000}, async t=>{
   const question="Learn the fixture platform and remember its usage.";
   const blocked=Promise.withResolvers<never>();
   const reached=Promise.withResolvers<void>();
@@ -1482,10 +1482,10 @@ test("a cold native Work assignment remains claimed until Lead receives it or st
     assert.equal(await app.poll(),0,"the next poll must not reassign the original source while Lead is still starting");
     assert.equal(await app.poll(),0);assert.equal(routerCalls,1);
     assert.equal(ledger.tasks().length,1);
-    assert.ok(store.currentControlSource(store.message("fixture","room","claim")!.sequence),"a claim is not a consumption acknowledgement");
+    assert.equal(store.currentControlSource(store.message("fixture","room","claim")!.sequence),false,"persisted assignment finishes Router intake before Lead receipt");
     blocked.reject(new Error("Fixture Lead startup failed."));
     await app.waitForWork();await new Promise(res=>setTimeout(res,10));
-    assert.equal(store.message("fixture","room","claim")?.disposition,"failed");
+    assert.equal(store.message("fixture","room","claim")?.disposition,undefined,"Lead startup failure is a task breakpoint, not a failed inbox message");
     assert.ok(ledger.tasks()[0]?.interruption,"the failed assignment remains recoverable on the same task");
   } finally {blocked.reject(new Error("End fixture"));await app.close();store.close();ledger.close();}
 });
