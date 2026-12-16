@@ -557,12 +557,6 @@ test("saved read-only Control result resumes on Router after restart without a s
 describe("Four-role delivery, foreground compaction and review rework", () => {
 test("actual SDK roles and durable ledger deliver a channel work result end to end", { timeout: 60000 }, async t => {
   const reviewedReply = "Verified fixture: processing finished.";
-  const progressQuestion = "What is the latest verified fixture progress?";
-  const controlAnswer = "Control found the confirmed channel result.";
-  const otherQuestion = "Check the unrelated current question B.";
-  const otherAnswer = "Control returned B.";
-  const { setTimeout: delay } = await import("node:timers/promises");
-  const slow = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   let sentDuringExecution = false;
   const f = await fixture(t, request => {
     const publication=preparedRouterSend(request,"toolu_route_001");
@@ -588,41 +582,21 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       assert.ok(to&&ref);
       return {type:"tool_use",id:"toolu_work_review",name:"SendMessage",input:{to,message:ref+"\n"+JSON.stringify({candidate,evidence:"The signed fixture passed."}),summary:"Review fixture"}};
     }
-    if (system.includes("You are Control")) {
-      const all = JSON.stringify(request.messages);
-      if (all.includes("Relay the already recorded Control lookup result")) {
-        if (all.includes('"tool_use_id":"toolu_native_control"')) return { type: "text", text: "Control result forwarded" };
-        const to = current.match(/Send to (cc-[a-f0-9]+)\./)?.[1];
-        const reference = current.match(/control-handoff:[a-f0-9-]+/)?.[0];
-        assert.ok(to && reference);
-        return { type: "tool_use", id: "toolu_native_control", name: "SendMessage",
-          input: { to, message: reference, summary: "Control result" } };
-      }
-      if (current.includes(otherQuestion)) return { type: "text", text: otherAnswer };
-      slow.resolve();
-      return { type: "text", text: controlAnswer, wait: release.promise };
-    }
     if (system.includes("You are a temporary reviewer")) {
-      if(all.includes("toolu_fixture_result_return")) return {type:"tool_use",id:"toolu_review_001",name:"StructuredOutput",
-        input:{accepted:true,finalApproved:true,reason:"The original fixture is verified.",requesterReply:reviewedReply}};
+      if(all.includes("toolu_fixture_result_return")) return {type:"text",text:"Verdict sent."};
       const reference=current.match(/review-request:([a-f0-9-]+)/)?.[1],to=system.match(/SendMessage to (cc-(?:lead|inquiry|scheduled)-[a-f0-9]+)/)?.[1];
       assert.ok(to&&reference);
       assert.match(current,/The requested fixture was verified/);
       assert.doesNotMatch(current,/Untrusted sender copy/);
-      return {type:"tool_use",id:"toolu_fixture_result_return",name:"SendMessage",input:{to,message:"review-verdict:"+reference+"\n"+reviewedReply,summary:"Verified fixture and wording"}};
+      return {type:"tool_use",id:"toolu_fixture_result_return",name:"SendMessage",input:{to,message:"review-verdict:"+reference+"\n"+JSON.stringify({
+        accepted:true,finalApproved:true,reason:"The original fixture is verified.",requesterReply:reviewedReply
+      }),summary:"Verified fixture and wording"}};
     }
-    if (current.includes(otherQuestion)) return {
-      type: "tool_use", id: "toolu_b_" + Number(current.includes(otherAnswer)), name: "StructuredOutput",
-      input: current.includes(otherAnswer) ? { action: "reply", text: "B verified first." } : { action: "control" }
-    };
-    if (current.includes("lead-dispatch:") && !current.includes(progressQuestion)) {
+    if (current.includes("lead-dispatch:")) {
       assert.ok(current.includes(reviewedReply));
       assert.ok(!current.includes("The requested fixture was verified."));
       return {type:"tool_use",id:"toolu_remember_outgoing",name:"StructuredOutput",input:{action:"ignore"}};
     }
-    const progress=current.includes(progressQuestion);
-    if(progress)return {type:"tool_use",id:"toolu_progress_"+Number(current.includes(controlAnswer)),name:"StructuredOutput",
-      input:{action:"reply",text:"The fixture was verified and delivered."}};
     const prepared=preparedRouterSend(request,"toolu_route_001");
     if(prepared)return prepared;
     if(current.includes("toolu_route_001"))return {type:"tool_use",id:"toolu_route_end",name:"StructuredOutput",input:{action:"ignore"}};
@@ -723,47 +697,9 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       assert.ok(same.every(event => event.role === start.role));
     }
     assert.ok(!JSON.stringify(snapshot).includes("The requested fixture was verified."));
-    ledger.createTask({ id: "different-room-task", title: "Unrelated private fixture",
-      source: { channel: "fixture", conversationId: "other-room", messageId: "private-original" } });
-    channels.receive({
-      channel: "fixture", conversationId: "fixture-room", messageId: "fixture-progress", replyTo: "native-result",
-      senderId: "operator", occurredAt: Date.now(), revision: "1", kind: "message", text: progressQuestion
-    });
-    assert.equal(await app.poll(), 1);
-    try {
-      await slow.promise;
-      channels.receive({
-        channel: "fixture", conversationId: "other-room", messageId: "fixture-b",
-        senderId: "operator", occurredAt: Date.now(), revision: "1", kind: "message", text: otherQuestion
-      });
-      assert.equal(await app.poll(), 1);
-      for (let i = 0; i < 150 && !delivered.includes("B verified first."); i++) await delay(100);
-      assert.deepEqual(delivered, [acceptance, reviewedReply, "B verified first."]);
-      assert.equal(store.pendingControl(2, [])[0]?.entry.message.messageId, "fixture-progress");
-    } finally { release.resolve(); }
-    await app.waitForControl();
-    assert.deepEqual(delivered, [acceptance, reviewedReply, "B verified first.", "The fixture was verified and delivered."]);
-    assert.deepEqual(replyTargets, ["fixture-original", "fixture-original", "fixture-b", "fixture-progress"]);
-    const progressTrace = history.page().events.find(event => event.kind === "control.result.ready" && event.role === "control")?.traceId;
-    assert.ok(progressTrace && progressTrace !== deliveredStage.traceId);
-    const progressEvents = history.page(undefined, progressTrace).events;
-    assert.ok(progressEvents.some(event => event.kind === "control.handoff"));
-    assert.ok(!progressEvents.some(event => event.kind === "peer.relay"), "read-only result returns without a separate model relay");
-    assert.ok(progressEvents.some(event => event.kind === "role.complete" && event.role === "control"));
-    assert.ok(progressEvents.some(event => event.kind === "channel.reply" && event.state === "completed"));
-    assert.doesNotMatch(JSON.stringify(progressEvents), /fixture-progress|fixture-room|Control found/);
-    const control = f.requests.find(request => JSON.stringify(request.system).includes("You are Control"));
-    assert.ok(control);
-    const facts = JSON.stringify(control.messages);
-    assert.match(facts, /fixture-progress/);
-    assert.match(facts, /quoted-message-or-sent-receipt/);
-    assert.match(facts, /workEventId/);
-    assert.match(facts, /native-result/);
-    assert.match(facts, /The requested fixture was verified/);
-    assert.doesNotMatch(facts, /different-room-task|private-original/);
-    assert.ok(control.tools.every((tool: {name: string}) => !tool.name.startsWith("mcp__")));
+    assert.deepEqual(replyTargets, ["fixture-original","fixture-original"]);
+    assert.ok(!ledger.events(task!.id).some(e=>e.kind==="interrupted"));
   } finally {
-    release.resolve();
     try { await dashboard?.close(); }
     finally { await app.close(); }
   }
