@@ -52,6 +52,7 @@ export type ControlCheck = "tasks" | "conversation" | "receipts";
 
 export interface ControlLookup {
   leadProgress?: boolean;
+  leadVerify?: boolean;
   leadMessage?: boolean;
   leadAssistance?: { recipientRef?: SourceRef; recipientName?: string; ownerRef?: SourceRef; replyTo?: string };
   instruction: string;
@@ -66,6 +67,7 @@ export interface ControlLookup {
 }
 
 export interface ControlLookupResult {
+  replyReviewed?: boolean;
   outcome?: "checked" | "matched" | "not-found" | "not-executed";
   text: string;
   at: string;

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { CCApplication } from "../src/application.ts";
+import { replyTimeLabel } from "../src/reply-time.ts";
 import { ChannelGateway, ChannelStore } from "../src/channels/index.ts";
 import type { ChannelAdapter, SendIntent, InboundMessage } from "../src/channels/index.ts";
 import { TaskLedger } from "../src/ledger/index.ts";
@@ -107,14 +108,17 @@ for (const scenario of ["private", "unreachable", "expired"] as const) {
 }
 
 for (const presentation of ["private-message", "originating-client"] as const) {
-for (const confirmationResult of ["verified", "not-verified", "no-confirmation"] as const) test("official user challenge survives the Lead/Review handoff: " + presentation + ", confirmed=" + confirmationResult, { timeout: 5000 }, async t => {
+for (const confirmationResult of ["verified", "verified-no-checkpoint", "unbound-review-receipt", "not-verified", "verification-rejected", "deadline", "deadline-rejected"] as const) test("official user challenge survives the Lead/Review handoff: " + presentation + ", confirmed=" + confirmationResult, { timeout: 5000 }, async t => {
   const start = "Start and verify official login using my account.";
   const authorization = {
     verificationUrl:"https://example.test/confirm/?client=cli#approve",userCode:"FIXTURE-A9",
     expiresAt:new Date(Date.now()+600000).toISOString(),presentation
   };
-  let dispositionTurns=0, verifyCalls=0, taskId="", authorizationReplyReviews=0;
+  let dispositionTurns=0, verifyCalls=0, taskId="", authorizationReplyReviews=0, roundStatusReviews=0;
   const confirmation="I approved on the provider page";
+  const blockerReply="The provider still reports no authenticated client session. No new login was started.";
+  const receiptGapReply="The provider result has no matching verification receipt. I did not restart login.";
+  const verified = confirmationResult === "verified" || confirmationResult === "verified-no-checkpoint";
   const receiptId="toolu_official_user_info";
   const staleApproach="Do not relay any user code; ask them to use the server terminal.";
 
@@ -122,22 +126,41 @@ for (const confirmationResult of ["verified", "not-verified", "no-confirmation"]
     if(options.role==="router") return result("router","",turn.message===start ? {
       action:"work",title:"Verify official login",instruction:staleApproach,operationGoal:"verified"
     } : {action:"work",taskId,instruction:"Check the existing authenticated client; do not initiate login.",operationGoal:"verified"});
+    if(options.readOnlyProgress && turn.objective.includes("one assistance deadline has arrived")) {
+      assert.match(turn.objective,/ledger is only notifying you/);
+      assert.equal(verifyCalls,0);
+      return result("lead","",{action:"close",blockedSummary:{blocker:"这轮确认的等待时间到了，我还没验到登录成功。",ask:""}});
+    }
     if(options.role==="review") {
-      if(verifyCalls) return result("review","",{accepted:true,reason:"Authenticated provider check passed.",finalApproved:true,requesterReply:"Login verified."});
+      if(verifyCalls) {
+        const repair = confirmationResult === "verified-no-checkpoint" || confirmationResult === "unbound-review-receipt";
+        if (repair) {
+          assert.ok(turn.evidence?.some(e=>e.includes("A missing checkpoint is not evidence of failure")));
+          assert.ok(turn.evidence?.some(e=>e.includes("The original verification found an authenticated client.")));
+        }
+        return result("review","",{accepted:true,reason:verified ? "Authenticated provider check passed." : "Assess the current provider check only.",finalApproved:verified || repair,
+          ...(repair && {verifiedOperation:{receiptId:verified?"verified-client":"old-client",nextStep:"Authenticated read succeeded."}})});
+      }
+      assert.equal(options.reviewScope,"outward");
+      assert.equal(options.agents,undefined);
+      assert.equal(turn.attachments,undefined);
       assert.ok(turn.evidence?.some(e=>e.includes('"accountHolderHandoff":true')));
       assert.ok(!turn.evidence?.some(e=>e.includes(authorization.userCode)));
       assert.ok(turn.evidence?.some(e=>e.includes('"source":"native-tool-output"') && e.includes('"sameProcessOutput":true')));
       return result("review","",{accepted:true,reason:"Issued a user challenge; login not yet verified.",finalApproved:false,authorizationHandoffApproved:true});
     }
-    if(turn.objective.includes("interim verdict")) { dispositionTurns++; return result("wrong"); }
+    if(turn.objective.includes("interim verdict")) { dispositionTurns++; return result("verification-lead","",{action:"close",text:confirmationResult==="unbound-review-receipt"?receiptGapReply:blockerReply}); }
     if(turn.message===confirmation) {
       ++verifyCalls;
-      assert.equal(options.resume,undefined,"use a separate SDK verification session, not the running login owner");
+      assert.equal(options.resume,"lead","take context from the exact session that started this attempt");
+      assert.equal(options.forkSession,true,"verification runs in a fork, not the SDK process owning the original command");
       assert.match(turn.objective,/Verify the previously started operation/);
-      if(confirmationResult==="not-verified") return result("verification-lead","The provider has not produced an authenticated client session.");
+      if(confirmationResult==="not-verified" || confirmationResult==="verification-rejected") return result("verification-lead","The provider has not produced an authenticated client session.");
       observe?.({type:"assistant",message:{content:[{type:"tool_use",id:"verified-client",name:"Bash"}]}} as SDKMessage);
       observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:"verified-client",content:"The account's authenticated read succeeded."}]}} as SDKMessage);
-      return result("lead","Login verified.\n<operation-checkpoint>"+JSON.stringify({
+      if(confirmationResult==="verified-no-checkpoint" || confirmationResult==="unbound-review-receipt")
+        return result("verification-lead","The original verification found an authenticated client.");
+      return result("verification-lead","Login verified.\n<operation-checkpoint>"+JSON.stringify({
         stage:"verified",nextOwner:"none",nextStep:"Authenticated provider check passed.",receiptId:"verified-client"
       })+"</operation-checkpoint>");
     }
@@ -152,6 +175,15 @@ for (const confirmationResult of ["verified", "not-verified", "no-confirmation"]
     })+"</operation-checkpoint>");
   },undefined,undefined,undefined,async(_options,turn)=>{
     if(turn.message.includes(authorization.userCode)) authorizationReplyReviews++;
+    if(turn.currentFacts?.includes("Reply purpose: round-status") && !confirmationResult.startsWith("deadline")) {
+      assert.match(turn.objective,/not that the requested operation succeeded/);
+      if (++roundStatusReviews === 1 && confirmationResult==="verification-rejected")
+        return result("reply-review","",{accepted:false,text:"",reason:"Revise the recorded outcome."});
+    }
+    if (confirmationResult.startsWith("deadline") && turn.message.includes("等待时间到了")) {
+      assert.ok(turn.currentFacts?.some(f=>f.includes("response to the recorded follow-up deadline")));
+      if (confirmationResult==="deadline-rejected") return result("reply-review","",{accepted:false,text:"",reason:"The draft needs correction."});
+    }
     return result("reply-review","",{accepted:true,text:turn.message,reason:"Approved exact handoff"});
   },actor=>actor==="operator"?{channel:"fixture",conversationId:"operator-dm",recipientId:actor}:undefined);
   f.channels.receive(message("explicit-login",start));
@@ -172,19 +204,62 @@ for (const confirmationResult of ["verified", "not-verified", "no-confirmation"]
   assert.ok(!JSON.stringify(detail).includes(authorization.userCode) && !JSON.stringify(detail).includes(authorization.verificationUrl));
   assert.equal(task.review?.finalApproved,false);
   assert.equal(task.delivery,undefined);
+  if (confirmationResult.startsWith("deadline")) {
+    const due=new Date(Date.parse(authorization.expiresAt)+1_000).toISOString();
+    await f.app.patrol(due);await f.app.waitForWork();
+    const after=f.ledger.task(task.id)!;
+    assert.equal(after.followUp,undefined,"the expired wait does not survive review outcome");
+    assert.equal(verifyCalls,0);
+    assert.equal(f.sent.filter(x=>x.text.includes(authorization.userCode)).length,1);
+    if (confirmationResult==="deadline-rejected") {
+      assert.equal(after.interruption?.reason,"reply-review-rejected");
+      assert.equal(after.phase,"running","a rejected status is not reported as closed or delivered");
+      assert.equal(f.sent.filter(x=>x.conversationId==="operator-dm").length,1,"a rejected status never goes out");
+    } else {
+      assert.equal(after.phase,"closed");
+      assert.equal(f.sent.filter(x=>x.conversationId==="operator-dm").length,2,"the expiry status goes to the original private conversation");
+    }
+    return;
+  }
   taskId=task.id;
   const challengeReceipt="sent-"+(f.sent.indexOf(drafts[0]!)+1);
   f.channels.receive({...message("owner-approved",confirmation,challengeReceipt),conversationId:"operator-dm"});
   await f.app.poll(); await f.app.waitForWork();
   assert.equal(f.ledger.tasks().length,1);
   assert.equal(verifyCalls,1);
+  if(confirmationResult==="verification-rejected") {
+    assert.equal(f.ledger.task(task.id)?.interruption?.reason,"reply-review-rejected");
+    assert.equal(f.ledger.task(task.id)?.followUp,undefined);
+    assert.equal(roundStatusReviews,1);
+    const oldNotice=f.ledger.nextDue(new Date(Date.now()+60_000).toISOString());
+    assert.ok(oldNotice);
+    f.ledger.suspendDue(oldNotice,"no-progress");
+    const recovery=f.ledger.nextDue(new Date(Date.now()+60_000).toISOString());
+    assert.equal(recovery?.id,oldNotice.id+":round-status","a legacy suspension is eligible once under the corrected contract");
+    await f.app.patrol(new Date(Date.now()+60_000).toISOString());await f.app.waitForWork();
+    assert.equal(verifyCalls,1,"recover only the reply: do not re-run verification or sign in");
+    assert.equal(roundStatusReviews,2);
+    assert.equal(f.ledger.task(task.id)?.phase,"closed");
+    assert.equal(f.sent.filter(x=>x.conversationId==="operator-dm").length,2);
+    return;
+  }
   if(confirmationResult==="not-verified") {
-    assert.equal(f.ledger.task(task.id)?.followUp?.plan.kind,"person");
+    assert.equal(f.ledger.task(task.id)?.followUp,undefined);
+    assert.equal(f.ledger.task(task.id)?.phase,"closed");
+    assert.equal(f.sent.filter(x=>x.conversationId==="operator-dm" && !x.text.includes(authorization.userCode)).length,1,"notify the requester immediately instead of waiting for the same authorization again");
     await f.app.patrol(new Date(Date.parse(authorization.expiresAt)+1_000).toISOString());
     await f.app.waitForWork();
     assert.equal(verifyCalls,1,"an unsuccessful explicit confirmation does not start another verification or login at expiry");
     assert.equal(f.ledger.task(task.id)?.phase,"closed");
-  } else assert.equal(f.ledger.task(task.id)?.phase,"delivered");
+    assert.ok(f.sent.some(x=>x.text===blockerReply));
+  } else if (confirmationResult==="unbound-review-receipt") {
+    assert.equal(f.ledger.task(task.id)?.phase,"closed");
+    assert.ok(f.sent.some(x=>x.text===receiptGapReply));
+    assert.ok(!f.sent.some(x=>x.text==="The original verification found an authenticated client."));
+  } else {
+    assert.equal(f.ledger.task(task.id)?.phase,"delivered");
+    if(confirmationResult==="verified-no-checkpoint") assert.ok(f.sent.some(x=>x.text==="The original verification found an authenticated client." && x.conversationId==="operator-dm"));
+  }
   assert.equal(f.sent.filter(x=>x.text.includes(authorization.userCode)).length,1);
 });
 }
@@ -195,7 +270,7 @@ for (const [privateAvailable, ownerVerified] of [[false,true],[true,false],[true
   const auth={verificationUrl:"https://example.test/confirm/?client=cli",userCode:"FIXTURE-A1",expiresAt:new Date(Date.now()+600000).toISOString(),presentation:"originating-client"};
   const f=await fixture(t,async (o,turn,observe)=>{
     if(o.role==="router")return result("router","",turn.message===start?{action:"work",taskId,instruction:start,operationGoal:"verified"}:{action:"ignore"});
-    if(o.role==="review")return result("review","",{accepted:true,finalApproved:false,reason:"Official client waiting for user"});
+    if(o.role==="review")return result("review","",{accepted:true,finalApproved:false,reason:"Official client waiting for user",authorizationHandoffApproved: o.reviewScope === "outward"});
     assert.equal(o.resume,"existing-lead");
     assert.match(o.guidance??"",/Choose where the reply belongs/);
     assert.ok(turn.currentFacts?.some(x=>x.includes("Current conversation")&&x.includes("ding-current")));
@@ -844,7 +919,7 @@ test("a quoted permission retry checks current access without resuming a denied 
       return result("router", "", { action: "reply", text: "Workspace metadata is readable. Bash is not verified." });
     }
     assert.equal(turn.message, "\u518d\u8bd5\u8bd5");
-    assert.match(options.guidance ?? "", /runtimeAccess true/);
+    assert.match(options.guidance ?? "", /If a matched task needs checks or history, assign its Lead/);
     assert.ok(turn.evidence?.some(line => line.startsWith("{") && JSON.parse(line).id === f.ledger.tasks()[0]!.id));
     return result("router", "", { action: "control", taskId: f.ledger.tasks()[0]!.id, runtimeAccess: true });
   });
@@ -907,6 +982,7 @@ for(const finalApproved of [true,false]) test("an accepted independent finding s
   const first="Verify the source comparison", second="Check another source comparison";
   const lesson={entry:"comparison-source-key.md",text:"> Match both records by a stable ID before comparing fields.\n\nSummary: Match immutable IDs.\n\n**Why:** Names can repeat.\n\n**How to apply:** Join by stable ID."};
   const staged:unknown[]=[];
+  const written=Promise.withResolvers<void>();
   const directory=await mkdtemp(join(tmpdir(),"cc-learned-memory-"));
   t.after(()=>rm(directory,{recursive:true,force:true}));
   const knowledge=await (await import("../src/knowledge/index.ts")).openKnowledge(directory);
@@ -931,9 +1007,11 @@ for(const finalApproved of [true,false]) test("an accepted independent finding s
   },undefined,undefined,undefined,undefined,undefined,false,{stageRouterMemory:async changes=>{
     await knowledge.stageRouterMemory(changes);
     staged.push(...changes);
+    written.resolve();
   }});
   f.channels.receive(message("learn-original",first));
   await f.app.poll();await f.app.waitForWork();
+  await written.promise;
   assert.deepEqual(staged,[lesson]);
   if(!finalApproved) assert.equal(f.ledger.tasks()[0]?.followUp?.plan.kind,"time");
   f.channels.receive(message("learn-following",second));
@@ -941,6 +1019,43 @@ for(const finalApproved of [true,false]) test("an accepted independent finding s
   assert.equal(used,true);
   assert.equal(reviews,2);
   assert.deepEqual(staged,[lesson]);
+});
+
+test("a pending Lead memory write cannot delay its result and an unobserved lesson is ignored", async t => {
+  const writeEntered=Promise.withResolvers<void>(), releaseWrite=Promise.withResolvers<void>(), wrote=Promise.withResolvers<void>();
+  const changes:unknown[]=[];
+  const first="Verify the process status and report", second="Check a different verified result";
+  const lesson={entry:"verified-status.md",text:"> Verify the client status before recording a result.\n\nSummary: Check client status.\n\n**Why:** Dispatch does not prove completion.\n\n**How to apply:** Read the original client state."};
+  const f=await fixture(t,async(options,turn,observe)=>{
+    if(options.role==="router") return result("router","",{action:"work",title:turn.message,instruction:turn.message});
+    if(options.role==="review") {
+      assert.ok(!(turn.evidence??[]).join(" ").includes("<round-memory>"));
+      return result("review","",{accepted:true,finalApproved:true,reason:"Verified fixture."});
+    }
+    const receiptId = "current-native-evidence";
+    observe?.({type:"assistant",message:{content:[{type:"tool_use",id:receiptId,name:"Read"}]}} as SDKMessage);
+    observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:receiptId,content:"Persisted native client status"}]}} as SDKMessage);
+    return result("lead-"+turn.message, "Checked the client.\n<round-memory>"+JSON.stringify({...lesson,receiptId:turn.message===first?receiptId:"missing-observation"})+"</round-memory>");
+  },undefined,undefined,undefined,undefined,undefined,false,{stageRouterMemory:async input=>{
+    writeEntered.resolve();
+    await releaseWrite.promise;
+    changes.push(...input);
+    wrote.resolve();
+  }});
+  f.channels.receive(message("nonblocking-memory",first));
+  try {
+    await f.app.poll();
+    await writeEntered.promise;
+    await f.app.waitForWork();
+    assert.deepEqual(changes,[]);
+    assert.equal(f.ledger.tasks()[0]?.phase,"delivered");
+    assert.ok(f.sent.some(x=>x.text==="Checked the client."));
+    assert.ok(f.sent.every(x=>!x.text.includes(lesson.entry)));
+  } finally { releaseWrite.resolve(); }
+  await wrote.promise;
+  f.channels.receive(message("missing-evidence-memory",second));
+  await f.app.poll();await f.app.waitForWork();
+  assert.deepEqual(changes,[lesson]);
 });
 
 for (const verdict of ["empty", "reply-rejected"] as const)
@@ -1310,7 +1425,7 @@ test("a matched progress question resumes only its task Lead and does not execut
     assert.equal(options.resume, "assigned-lead");
     assert.equal(options.readOnlyProgress, true);
     assert.equal(turn.task, "assigned-task");
-    assert.match(turn.objective, /lead with the concrete blocker/i);
+    assert.match(turn.objective, /the exact missing input, output or record/i);
     return result("assigned-lead", "只读入口已有，缺的是 Bot 的查询权限。");
   });
   const m = message("original-progress", "Check the fixture");
@@ -1386,6 +1501,37 @@ test("an interim verdict goes back to Lead decision and reuses this task's Contr
   assert.equal(router, 1);
 });
 
+for (const liveCheckRequested of [false,true]) test("outward review removes immaterial defensive disclaimers: " + liveCheckRequested, async t => {
+  const draft="The repository says this is a task platform. I saved the platform entry and integration scope. I did not write to the platform. I could not check whether the current signed-in instance has webhooks.";
+  const expected="The repository says this is a task platform. I saved the platform entry and integration scope." +
+    (liveCheckRequested ? " I could not verify whether the current instance has webhooks because I could not access its integration settings." : "");
+  let reviewed=false;
+  const f=await fixture(t,async ({role})=>{
+    assert.equal(role,"router");
+    return result("router","",{action:"reply",text:draft});
+  },undefined,undefined,undefined,async ({guidance},turn)=>{
+    assert.match(guidance??"", /Omit defensive disclaimers/);
+    assert.match(guidance??"", /missing check actually limits the answer/);
+    assert.match(guidance??"", /remove the irrelevant sentence and approve/);
+    assert.match(guidance??"", /Rewrite report-like wording directly/);
+    assert.match(guidance??"", /routine readbacks/);
+    assert.equal(turn.message,draft); reviewed=true;
+    return result("reply-review","",{accepted:true,text:expected,reason:"Retained only limitations that answer the question."});
+  });
+  f.channels.receive(message("scope-review",liveCheckRequested ? "Learn the platform and verify webhooks on this signed-in instance." : "Learn this platform and remember how to access it."));
+  await f.app.poll();
+  assert.equal(reviewed,true);
+  assert.deepEqual(f.sent.map(i=>i.text),[expected]);
+});
+
+test("reply time is conversational Beijing time across local date boundaries", () => {
+  const morning = Date.parse("2026-12-16T01:19:55Z");
+  assert.equal(replyTimeLabel("2026-12-16T01:22:00Z", morning), "9:22");
+  assert.equal(replyTimeLabel("2026-12-16T16:02:00Z", morning), "明天 0:02");
+  assert.equal(replyTimeLabel("2026-12-18T01:22:00Z", morning), "12月18日 9:22");
+  assert.equal(replyTimeLabel("2027-01-02T01:22:00Z", morning), "2027年1月2日 9:22");
+});
+
 test("new task gives an explicit or rough estimate, or a distinct progress check", async t => {
   const expectedAt = new Date(Date.now() + 3_600_000).toISOString();
   let existingTask: string | undefined;
@@ -1397,13 +1543,20 @@ test("new task gives an explicit or rough estimate, or a distinct progress check
     });
     if (role === "work") return result("work", "fixture note");
     return result("review", "", {accepted:true,finalApproved:true,reason:"Verified"});
+  },undefined,undefined,undefined,async (_options,turn) => {
+    if (turn.currentFacts?.includes("Reply purpose: acceptance")) {
+      assert.doesNotMatch(turn.message, /UTC|\d{4}-\d{2}-\d{2}|\u5317\u4eac\u65f6\u95f4/u);
+      const label=turn.currentFacts.find(fact=>fact.startsWith("Preserve the exact deadline shown in the draft: "));
+      assert.ok(label && !label.includes(expectedAt) && !label.includes("T01:22"));
+    }
+    return result("outward-review","",{accepted:true,text:turn.message,reason:"Matches the draft."});
   });
   f.channels.receive(message("with-time", "With estimate"));
   await f.app.poll();
   await f.app.waitForWork();
   const acks = () => f.sent.filter(send => send.id.endsWith(":ack"));
   assert.equal(acks().length, 1);
-  assert.match(acks()[0]!.text, /^ok，我来看看到底哪里卡住了，应该 (?:明天 )?\d{2}:\d{2} 前能做完。$/u);
+  assert.match(acks()[0]!.text, /^ok，我来看看到底哪里卡住了，应该 (?:明天 )?\d{1,2}:\d{2} 前能做完。$/u);
   assert.doesNotMatch(acks()[0]!.text, /预计完成|北京时间|\n/u);
   assert.equal(acks()[0]!.replyTo, "with-time");
   const [task] = f.ledger.tasks();
@@ -1428,7 +1581,7 @@ test("new task gives an explicit or rough estimate, or a distinct progress check
   f.channels.receive(message("rough", "Check log access"));
   await f.app.poll(); await f.app.waitForWork();
   const rough = f.ledger.tasks().find(task => task.source?.messageId === "rough")!;
-  assert.match(acks()[2]!.text, /^好，我来看看，应该 (?:明天 )?\d{2}:\d{2} 前能做完。$/u);
+  assert.match(acks()[2]!.text, /^好，我来看看，应该 (?:明天 )?\d{1,2}:\d{2} 前能做完。$/u);
   assert.equal(f.ledger.receipt(acks()[2]!.id)?.promisedAt, rough.expectedAt);
   assert.ok(Date.parse(rough.expectedAt!) >= before + 180_000);
   assert.ok(Date.parse(rough.expectedAt!) <= Date.now() + 180_000);
@@ -1481,7 +1634,7 @@ test("a Lead blocking on verified authorized account access sends a concrete req
       return result("control",noisy + " The authorized account operator is not identified.");
     }
     if (!lookedUp) return result("lead","",{action:"control",instruction:"Check who can authorize the account"});
-    assert.match(turn.objective,/exact help needed/u);
+    assert.match(turn.objective,/the smallest input they can supply/u);
     return result("lead","",{action:"close",instruction:"Authorization incomplete",blockedReport:noisy,
       blockedSummary:{blocker:"The CLI starts, but authorization is incomplete.",
         ask:"Please identify the operator who can authorize the Bot's account.",
@@ -1632,7 +1785,7 @@ test("a planned progress check asks the original Lead and can be replaced by a c
   await f.app.patrol(); await f.app.waitForWork();
   assert.equal(checks,1);
   assert.equal(f.sent.length,1);
-  assert.match(f.sent[0]!.text,/^权限有了，我正在对数据。应该 (?:明天 )?\d{2}:\d{2} 前能做完。$/u);
+  assert.match(f.sent[0]!.text,/^权限有了，我正在对数据。应该 (?:明天 )?\d{1,2}:\d{2} 前能做完。$/u);
   assert.doesNotMatch(f.sent[0]!.text,/预计完成|北京时间|\n/u);
   assert.equal(f.ledger.task(task.id)?.expectedAt,revised);
   assert.equal(f.ledger.task(task.id)?.checkInAt,undefined);
@@ -1663,7 +1816,7 @@ test("a late blocked-report receipt updates the task detail without re-opening o
   const f = await fixture(t, async ({role,readOnlyProgress,guidance}, turn) => {
     if (role === "router") return result("router","",{action:"work",title:"Synthetic read-only query",instruction:"Check the agreed interval"});
     if (role === "work" && !readOnlyProgress) {
-      assert.match(guidance ?? "", /trace the producing and consuming steps/);
+      assert.match(guidance ?? "", /Trace an observed error upstream/);
       queries++;
       return result("lead","Verified one observation; the current state is still unknown."
         + "\n<review-evidence>\nSource: fixture\nScope: agreed interval\nResponse: success; one matching record\n</review-evidence>");
@@ -1672,11 +1825,10 @@ test("a late blocked-report receipt updates the task detail without re-opening o
       assert.ok(turn.evidence?.some(x=>x.includes("Response: success; one matching record")));
       return result("review","",{accepted:true,finalApproved:false,reason:"Verified the scoped observation, not the current state."});
     }
-    assert.match(turn.objective, /specific missing record or upstream step/);
-    assert.match(turn.objective, /not attempted, returned no match, or was unavailable/);
-    assert.match(turn.objective, /lead with the supported finding/);
-    assert.match(turn.objective, /Do not retell the investigation step by step/);
-    assert.match(turn.objective, /do not retell the investigation step by step or volunteer internal handoffs/i);
+    assert.match(turn.objective, /what input is missing, why it matters/);
+    assert.match(turn.objective, /unattempted, empty or unavailable/);
+    assert.match(turn.objective, /give the verified finding and concrete blocker/);
+    assert.match(turn.objective, /Keep internal handoffs and evidence in the task/);
     return result("lead","",{action:"close",blockedSummary:{blocker:"Fixture blocked: the producer output wasn’t checked, so we cannot tell whether the value was generated."}});
   });
   f.channels.receive(message("fixture-readonly-source","Check the agreed interval"));
@@ -1711,8 +1863,8 @@ test("progress on a closed investigation does not recycle the old evidence reque
     if (options.role === "router") return result("router","",{action:"task_progress",taskId:"closed-investigation"});
     assert.equal(options.resume,"original-lead");
     assert.equal(options.readOnlyProgress,true);
-    assert.match(turn.objective,/name the exact missing input, output or record/i);
-    assert.match(turn.objective,/Do not claim an access limitation unless observed/);
+    assert.match(turn.objective,/the exact missing input, output or record/i);
+    assert.match(turn.objective,/the observed error and verified access limits/);
     assert.match(turn.currentFacts?.join("\n") ?? "",/validation log says the total field was missing/);
     assert.doesNotMatch(turn.currentFacts?.join("\n") ?? "",new RegExp(oldAsk));
     return result("original-lead",publicText+"\n<review-evidence>\nInternal transfer details\n</review-evidence>");
@@ -1790,7 +1942,7 @@ test("Thread Review uses the result ownership specialist and can repair wording 
     assert.equal(options.role,"review");
     reviews++;
     assert.deepEqual(options.agents?.["result-ownership-reviewer"]?.tools,["Read","Glob","Grep"]);
-    assert.match(options.guidance ?? "",/invoke the native result-ownership-reviewer only if a concrete remaining question/);
+    assert.match(options.guidance ?? "",/invoke the native result-ownership-reviewer only if a concrete remaining question/i);
     assert.match(options.guidance ?? "",/Do not delegate merely because/);
     assert.match(options.guidance ?? "",/Optional unrelated findings do not block this result/);
     assert.match(options.guidance ?? "",/fix requesterReply instead of reopening Work/);
@@ -2328,7 +2480,7 @@ test("stale review recovery cannot reopen the Lead after a newer operation resul
     if(o.role==="router")return result("router","",{action:"work",title:"Authorized operation",instruction:turn.message,operationGoal:"verified"});
     if(o.role==="review"){
       if(++reviewed===1){pending.resolve();await release.promise;return result("review","",{accepted:false,reason:"Old result needs rework"});}
-      return result("review","",{accepted:true,reason:"The native client returned a user challenge.",finalApproved:false});
+      return result("review","",{accepted:true,reason:"The native client returned a user challenge.",finalApproved:false,authorizationHandoffApproved: o.reviewScope === "outward"});
     }
     calls.push(turn.message);
     if(turn.message===first) return result("original-lead","Old result.\n<operation-checkpoint>"+JSON.stringify({stage:"not-started",nextOwner:"lead",nextStep:"Old attempt only."})+"</operation-checkpoint>");
@@ -2371,4 +2523,192 @@ test("a recall while Router is deciding does not launch the withdrawn request", 
   await active; await f.app.waitForWork();
   assert.equal(works, 0);
   assert.equal(f.ledger.tasks().length, 0);
+});
+
+test("two review rejections on unchanged requirements turn into a Lead disposition, not another execution", async t => {
+  let executions=0,judgments=0,decisions=0;
+  const closeText="The current client answers, but it does not show which account signed in.";
+  const f=await fixture(t,async(o,turn)=>{
+    if(o.role==="router")return result("router","",{action:"work",title:"Verify client",instruction:"Check the account."});
+    if(o.role==="review"){
+      judgments++;
+      return result("review","",{accepted:false,finalApproved:false,reason:"No account identity in the provider output."});
+    }
+    if(o.readOnlyProgress && turn.objective.includes("another automatic retry")){
+      decisions++;
+      return result("lead","",{action:"close",text:closeText});
+    }
+    if(o.role==="work") { executions++;return result("lead","The client responded without an account name."); }
+    throw Error("Unexpected role");
+  },undefined,undefined,undefined,async(_,turn)=>result("reply-review","",{accepted:true,text:turn.message,reason:"Matches the gap."}));
+  f.channels.receive(message("stalled-review","Verify the client account."));
+  await f.app.poll();await f.app.waitForWork();
+  const task=f.ledger.tasks()[0]!;
+  assert.equal(executions,2);
+  assert.equal(judgments,2);
+  assert.equal(decisions,1);
+  assert.equal(task.phase,"closed");
+  assert.ok(f.sent.some(entry=>entry.text===closeText));
+  await f.app.patrol(new Date(Date.now()+60_000).toISOString());await f.app.waitForWork();
+  assert.equal(executions,2);
+});
+
+test("progress review returns its concrete finding to the original Lead instead of dropping the question", async t => {
+  let drafts=0, reviews=0;
+  const f=await fixture(t,async(o,turn)=>{
+    if(o.role==="router") return result("router","",{action:"task_progress",taskId:"progress-retry"});
+    assert.equal(o.role,"work");
+    assert.equal(o.resume,"progress-lead");
+    assert.equal(o.readOnlyProgress,true);
+    if (++drafts === 1) return result("progress-lead","It worked.");
+    assert.ok(turn.currentFacts?.some(fact=>fact.includes("Distinguish the two attempts.")));
+    return result("progress-lead","The first attempt worked. The later check did not identify the current account.");
+  },undefined,undefined,undefined,async(_,turn)=>{
+    assert.ok(turn.currentFacts?.includes("Reply purpose: round-status"));
+    if (++reviews === 1) return result("replies","",{accepted:false,text:"",reason:"Distinguish the two attempts."});
+    return result("replies","",{accepted:true,text:turn.message,reason:"Accurate recorded status."});
+  });
+  const original=message("initial","Verify the client");
+  f.ledger.createTask({id:"progress-retry",title:"Verify client",source:original});
+  f.ledger.record("progress-retry",{kind:"link-session",role:"work",sessionId:"progress-lead"});
+  f.channels.receive(message("question","Did it work?","initial"));
+  await f.app.poll(); await f.app.waitForControl();
+  assert.equal(reviews,2);
+  assert.equal(f.sent.length,1);
+  assert.equal(f.sent[0]?.replyTo,"question");
+  assert.equal(f.ledger.task("progress-retry")?.phase,"queued");
+});
+
+test("an unfinished operation can send its approved blocker without claiming final delivery",async t=>{
+  let executions=0, decisions=0;
+  const report = "The client answers, but its output does not identify the signed-in account.";
+  const f=await fixture(t,async(o,turn)=>{
+    if(o.role==="router")return result("router","",{action:"work",title:"Verify login",instruction:"Verify current account",operationGoal:"verified"});
+    if(o.role==="review")return result("review","",{accepted:true,finalApproved:false,reason:"Only an authenticated endpoint was checked."});
+    if(o.readOnlyProgress) {
+      if (++decisions === 1) return result("lead","",{action:"reply",text:report});
+      assert.ok(turn.currentFacts?.some(fact=>fact.includes("already reached")));
+      const schema = (o.outputFormat as {schema?: {required?: string[]; properties?: Record<string,unknown>}})?.schema;
+      assert.ok(schema?.required?.includes("instruction"));
+      assert.equal(schema?.properties?.text,undefined);
+      return result("lead","",{action:"close",instruction:"Account identity was not observable."});
+    }
+    executions++;
+    return result("lead","The endpoint responded; account identity unavailable.");
+  },undefined,undefined,undefined,async(_,turn)=>result("reply-review","",{accepted:true,text:turn.message,reason:"Truthful interim reply."}));
+  f.channels.receive(message("nonfinal-reply","Verify the current login."));
+  await f.app.poll();await f.app.waitForWork();
+  const task=f.ledger.tasks()[0]!;
+  assert.equal(task.phase,"running");
+  assert.equal(task.delivery,undefined);
+  assert.equal(task.review?.finalApproved,false);
+  assert.equal(f.sent.filter(r=>r.text===report).length,1);
+  assert.equal(task.interruption?.reason,"review-decision-missing");
+  await f.app.patrol(new Date(Date.now()+60_000).toISOString());
+  assert.equal(f.ledger.task(task.id)?.phase,"closed");
+  assert.equal(f.ledger.task(task.id)?.closure?.reason,"Account identity was not observable.");
+  assert.equal(f.sent.filter(r=>r.text===report).length,1);
+  assert.equal(executions,1);
+});
+
+
+test("recovery settles a repeated blocker without rerunning the unchanged operation", async t=>{
+  let runs=0,decisions=0;
+  const f=await fixture(t,async(o,turn)=>{
+    if(o.role==="router")return result("router","",{action:"work",title:"Check result",operationGoal:"verified"});
+    if(o.role==="review")return result("review","",{accepted:true,finalApproved:false,reason:"No new evidence."});
+    if(!o.readOnlyProgress){runs++;return result("lead","No new evidence.");}
+    switch(++decisions){
+      case 1: case 3:return result("lead","",{action:"reply",text:"No new evidence."});
+      case 2:return result("lead","",{action:"work",instruction:"Check the existing device state without repeating the operation."});
+      default:{
+        const schema=(o.outputFormat as {schema?:{properties?:{action?:{enum?:string[]}}}})?.schema;
+        assert.ok(!schema?.properties?.action?.enum?.includes("work"));
+        return result("lead","",{action:"close",instruction:"Reported the unchanged blocker; no other check can run now."});
+      }
+    }
+  },undefined,undefined,undefined,async(_,turn)=>result("reply-review","",{accepted:true,text:turn.message,reason:"Truthful."}));
+  f.channels.receive(message("recovery-loop","Check the operation."));
+  await f.app.poll(); await f.app.waitForWork();
+  await f.app.patrol(new Date(Date.now()+60_000).toISOString()); await f.app.waitForWork();
+  await f.app.patrol(new Date(Date.now()+120_000).toISOString()); await f.app.waitForWork();
+  assert.equal(runs,2);
+  assert.equal(f.ledger.tasks()[0]?.phase,"closed");
+});
+
+test("a verified client workflow is learned even if Lead omitted the marker and the task result is rejected",async t=>{
+  const {openKnowledge}=await import("../src/knowledge/index.ts");
+  const dir=await mkdtemp(join(tmpdir(),"cc-verify-learn-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const knowledge=await openKnowledge(dir);
+  const lesson={entry:"client-authorized-workflow.md",text:"> Reuse the client sign-in procedure and confirm the local configuration location.\n\nSummary: The fixture client stores authorization metadata in $HOME/.config/fixture/config.json.\n\n**Why:** A successful sign-in must not be confused with a later probe.\n\n**How to apply:** Sign in through the provider, use the same client to verify the account, then verify a read-only resource. Record the location, never the authorization values."};
+  const saved=Promise.withResolvers<void>();
+  let reviews=0,used=false;
+  const f=await fixture(t,async(o,turn,observe)=>{
+    if(o.role==="router")return result("router","",{action:"work",title:turn.message,instruction:turn.message});
+    if(o.role==="review"){
+      if(turn.message==="Use the recorded client workflow.")return result("review","",{accepted:true,finalApproved:true});
+      ++reviews;
+      assert.match(o.guidance??"",/preserve a new reusable lesson even if the task is still open and even if you reject the overall outcome/);
+      return result("review","",{accepted:false,reason:"This specific account is not established, but the installed client's documented workflow is independently verified.",
+        ...(reviews===1 && {memoryChanges:[lesson]})});
+    }
+    if(o.readOnlyProgress)return result("lead","",{action:"close",text:"The route is known, but the current account was not returned."});
+    if(turn.message==="Use the recorded client workflow.") {
+      used=(await readFile(knowledge.memoryIndexPath,"utf8")).includes(lesson.entry) &&
+        (await readFile(join(knowledge.memoryEntriesDir,lesson.entry),"utf8")).includes("$HOME/.config/fixture/config.json");
+      return result("lead","Use the same client for the verification.");
+    }
+    const receiptId="fixture-source-workflow";
+    observe?.({type:"assistant",message:{content:[{type:"tool_use",id:receiptId,name:"Read"}]}} as SDKMessage);
+    observe?.({type:"user",message:{content:[{type:"tool_result",tool_use_id:receiptId,content:"The installed client source defines CONFIG = $HOME/.config/fixture/config.json."}]}} as SDKMessage);
+    return result("lead","The method and configuration directory are known, but the current account was not returned.");
+  },undefined,undefined,undefined,undefined,undefined,false,{stageRouterMemory:async changes=>{
+    await knowledge.stageRouterMemory(changes);saved.resolve();
+  }});
+  f.channels.receive(message("learn-the-procedure","Verify the client procedure."));
+  await f.app.poll();await f.app.waitForWork();await saved.promise;
+  assert.equal(f.ledger.tasks()[0]?.phase,"closed");
+  f.channels.receive(message("apply-the-procedure","Use the recorded client workflow."));
+  await f.app.poll();await f.app.waitForWork();
+  assert.ok(used,"Later Lead reads the actual generated index and written entry");
+});
+
+test("a live breakpoint recovery updates detail and lists without clearing the ledger", async t => {
+  const id="recovering-badge", active=Promise.withResolvers<void>(), release=Promise.withResolvers<void>();
+  const f=await fixture(t,async options=>{
+    assert.equal(options.role,"work");
+    active.resolve();
+    await release.promise;
+    return result("recovering-lead","No new evidence.");
+  });
+  const source={channel:"fixture",conversationId:"test-room",messageId:"badge-source"};
+  f.ledger.createTask({id,title:"Recover the original fixture",source});
+  f.ledger.record(id,{kind:"start"});
+  f.ledger.record(id,{kind:"link-session",role:"work",sessionId:"recovering-lead"});
+  const interrupted=f.ledger.record(id,{kind:"interrupted",reason:"disconnected",detail:"The original effect needs verification."});
+  const {api}=createWebAPI({
+    app:f.app,channels:f.channels,ledger:f.ledger,history:{leadExecutionMilliseconds:()=>null},
+    dataDir:".",workspace:".",knowledge:{skillsDir:"."},adapters:[],options:{}
+  } as unknown as Parameters<typeof createWebAPI>[0]);
+  const get=async(path:string,query="")=>(await api({path,query:new URLSearchParams(query),method:"GET",base:"http://127.0.0.1",sessionId:"test",body:async()=>({})}))?.value as
+    {state?:string;lifecycleStage?:string;session?:{status:string};total?:number;running?:{total:number};interrupted?:{total:number}};
+  const detail=()=>get("/tasks/"+id);
+  assert.equal((await detail()).state,"interrupted");
+  const running=f.app.patrol("2030-01-01T00:00:00Z");
+  try {
+    await active.promise;
+    const live=await detail();
+    assert.equal(live.state,"running");
+    assert.equal(live.lifecycleStage,"recovering");
+    assert.equal(live.session?.status,"running");
+    const overview=await get("/overview");
+    assert.equal(overview.running?.total,1);
+    assert.equal(overview.interrupted?.total,0);
+    assert.equal((await get("/tasks","state=progressing")).total,1);
+    assert.equal((await get("/tasks","state=follow-up")).total,0);
+    assert.equal(f.ledger.task(id)?.interruption?.eventId,interrupted.interruption?.eventId,"Do not clear the unresolved ledger entry while its recovery is running.");
+  } finally { release.resolve();await running; }
+  assert.equal((await detail()).state,"interrupted","An unresolved breakpoint reappears when recovery stops.");
+  assert.equal((await get("/overview")).interrupted?.total,1);
 });

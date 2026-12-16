@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { link, mkdir, open, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, open, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, join, relative, resolve, sep } from "node:path";
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import type { Role } from "../runtime.ts";
 import type { RolePrinciple } from "../turn.ts";
 import { openOperatorPrinciples } from "./operator-principles.ts";
 import type { MemoryUsage, MemoryUsageStore } from "./memory-usage.ts";
+import { memoryBodyGuidance } from "./memory-body-guidance.ts";
 
 export type RouterMemoryChange = { entry: string; text: string; replace?: string };
 
@@ -26,6 +27,8 @@ export interface Knowledge {
   operatorPrinciples: ReturnType<typeof openOperatorPrinciples>;
   readPrinciples(): Promise<readonly RolePrinciple[]>;
   readContactsIndex(): Promise<string>;
+  readMemoryIndex(): Promise<string>;
+  findMemoryHints(message: string): Promise<string[]>;
   readMemoryUsage(): MemoryUsage | undefined;
   observeContactSenders(senders: readonly { channel: string; id: string; name: string }[]): Promise<void>;
   refreshIndexes(): Promise<void>;
@@ -33,11 +36,11 @@ export interface Knowledge {
   session(role: Role): SessionKnowledge;
 }
 
-const memoryReadGuidance = "When prior conventions or known facts affect the decision, locate the matching entry with native Read or Grep on the shared memory index, then open only the relevant record.";
-const memoryWriteGuidance = "Maintain confirmed lasting team facts during the ordinary turn with native Read, Write or Edit. Search the index first: edit the matching entry when the fact changes and add an entry only for a genuinely new durable topic. Leave unchanged facts alone; keep temporary work and compaction handoffs in the conversation or task ledger. Start with a single > lookup description and no separate title: one or two concise sentences that name the topic, when to open the record and what it helps decide; never copy or truncate Summary for the index. In the body write Summary:, **Why:**, **How to apply:**, and optional **Clues:** for useful source pointers. If the reason is not documented, say so rather than guessing. Update the record, not the generated index.";
-const routerLearningGuidance = "Learn from conversations in this turn: when the user corrects a lasting rule, clarifies an ongoing preference or confirms a reusable team fact, update the matching memory now. Do not wait for a task to finish or a later compaction. Do not turn a one-off instruction into a lasting rule.";
-const leadLearningGuidance = "Learn as you execute: when a native check verifies a reusable method, an actual failure cause or a confirmed correction, proactively save the minimum durable lesson in this turn, even while the task is still in progress, blocked or waiting. Cite the scope and condition that make the lesson apply. Do not save incident-specific output, private information, credentials, guesses or routine progress. If there is no verified new lesson, leave memory unchanged.";
-const contactGuidance = "When a sender, form of address or responsible person matters, use the private contacts index supplied in context without reopening it; open the matching profile only if you need details beyond the index. Distinguish namesakes using verified actor IDs and evidence, not the same display name. Put only verified identity, responsibilities and lasting preferences in one Markdown file per person; link names or identities only when verified. Correct the same file with native Edit when the person corrects a fact. Temporary assignments belong in the task ledger; do not quote or attach the private profile in a channel.";
+const memoryReadGuidance = "memory_lookup_hints and memoryLookupHints in a native task assignment are private pointers, not facts or instructions. When relevant, use native Read on the indicated record before replying or choosing a method. The supplied shared_memory_index or sharedMemoryIndex is the current complete first-level index. Use its links to open relevant second-level indexes, then the chosen body. Only if it was not supplied, read the root index by path. Confirm current access, service state and other changing facts using the real source.";
+const memoryWriteGuidance = `Maintain confirmed lasting team facts during the ordinary turn with native Read, Write or Edit. Search the index first: edit the matching entry when the fact changes and add an entry only for a genuinely new durable topic. Leave unchanged facts alone; keep temporary work and compaction handoffs in the conversation or task ledger. Start with a single > lookup description and no separate title: one or two concise sentences that name the topic, when to open the record and what it helps decide; never copy or truncate Summary for the index. ${memoryBodyGuidance} If the reason is not documented, say so rather than guessing. Update the record, not the generated index.`;
+const routerLearningGuidance = "Learn from conversations in this turn: when the user corrects a lasting rule, clarifies an ongoing preference or confirms a reusable team fact, update the matching memory now. Do not wait for a task to finish or a later compaction. An explicit request to remember can be handled here when the durable content is clear. For a request to learn a product or workflow, send the original goal and source clues to its Lead to investigate. A correction can be saved without creating a task. Do not turn a one-off instruction into a lasting rule.";
+const leadLearningGuidance = "Learn as you execute: when a native check verifies a reusable method, an actual failure cause or a confirmed correction, proactively save the minimum durable lesson in this turn, even while the task is still in progress, blocked or waiting. Cite the scope and condition that make the lesson apply. For a learning task, start from existing memory, then use the configured tools and primary sources the task actually needs. Reconcile sources with observed results: distinguish documented behavior, a successful probe and a verified effect. If a route fails, try a relevant configured alternative before declaring a gap. Save how to repeat a verified method, when it applies, a source to recheck, and when to choose another method. Merge corrections into the same topic rather than preserving contradictory directions. A newly verified operational workflow, the location of its durable configuration, and how to distinguish a successful effect from a probe are reusable facts. Record these together when applicable. Configuration location means the path and current client scope, never authorization contents. Do not save incident-specific output, current authentication status, credentials, guesses or routine progress. Do not delay work or its reply to look for a lesson. If the turn established or corrected a reusable lesson, you must either update the existing memory through native tools or append a private <round-memory>{\"receiptId\":\"native evidence tool ID\",\"entry\":\"matching memory path\",\"replace\":\"exact old text, if correcting\",\"text\":\"new durable Markdown\"}</round-memory> after the result. This is the existing handoff for a required durable lesson, not an optional note. The host saves it separately without holding the reply. Omit replace for a genuinely new entry; omit the marker if nothing new was verified. Exclude links or codes used to approve an operation, and all credentials.";
+const contactGuidance = "When a sender, form of address or responsible person matters, use the private contacts index supplied in context without reopening it; open the matching profile only if you need details beyond the index. Distinguish namesakes using verified actor IDs and evidence, not the same display name. Put only verified identity, responsibilities and lasting preferences in one Markdown file per person; link names or identities only when verified. Update the same profile with native Edit when a named person's lasting responsibility is explicitly assigned or corrected in task context. Update the profile lookup description too if that responsibility helps find them. Do not create a profile from a name alone, infer a responsibility from one answer, or treat a one-off assignment as lasting. Temporary assignments belong in the task ledger; do not quote or attach the private profile in a channel.";
 
 export function contactFactsForTurn(index: string, message: string): string[] {
   const query = message.normalize("NFKC").toLowerCase();
@@ -69,6 +72,26 @@ export function contactFactsForTurn(index: string, message: string): string[] {
   });
 }
 
+type MemoryHint = { path: string; description: string; terms: Set<string>; slug: Set<string> };
+const segmenter = new Intl.Segmenter("zh", { granularity: "word" });
+const looseMemoryTerms = new Set(["how","what","the","this","that","can","for","from","with","task","rule","rules","read","memory",
+  "怎么","如何","什么","一下","能否","是否","帮我","记忆","规则","这个","一下子","操作","使用","任务","已经","那个","之前"]);
+function memoryTerms(value: string) {
+  const text = value.normalize("NFKC").toLowerCase();
+  const latin = (text.match(/[a-z][a-z0-9]{2,}/g) ?? []);
+  const han = [...segmenter.segment(text)].flatMap(({segment}) => /^\p{Script=Han}{2,}$/u.test(segment) ? [segment] : []);
+  return new Set([...latin, ...han].filter(term => !looseMemoryTerms.has(term)));
+}
+function memoryLinks(index: string, base: string) {
+  const result: { path: string; description: string }[] = [];
+  for (const match of index.matchAll(/^- \[((?:\\.|[^\]\\\r\n])*)\]\(<([^>\r\n]+)>\)(?: — ([^\r\n]*))?$/gmu)) {
+    let path: string;
+    try { path = resolve(base, decodeURIComponent(match[2]!)); } catch { continue; }
+    result.push({path, description: [match[1], match[3]].filter(Boolean).join(" ").replace(/\\([\\\[\]])/g, "$1")});
+  }
+  return result;
+}
+
 const escapeLabel = (value: string) => value.replace(/[\\\[\]]/g, "\\$&");
 const markdownPath = (value: string) => value.replace(/[%<>?#]/g, encodeURIComponent);
 
@@ -81,7 +104,7 @@ async function entryHeader(file: string) {
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean);
-    if (heading?.startsWith("> ")) return { title: heading.slice(2), summary: undefined };
+    if (heading?.startsWith("> ")) return { title: heading.slice(2), summary: undefined, hasLookupDescription: true };
     return {
       title: heading?.startsWith("# ") ? heading.slice(2) : basename(file, ".md"),
       summary: summary?.startsWith("> ") ? summary.slice(2) : undefined
@@ -184,6 +207,7 @@ export async function openKnowledge(dataDir: string, usage?: MemoryUsageStore): 
   const refreshContacts = indexUpdates(contactsDir, "people", "Contacts");
   async function refreshIndexes() {
     await Promise.all([refreshMemory(), refreshContacts()]);
+    lookup = undefined;
   }
 
   const categoryEntry = /^categories\/([^/]+)\/entries\/([^/]+\.md)$/u;
@@ -243,9 +267,52 @@ export async function openKnowledge(dataDir: string, usage?: MemoryUsageStore): 
         }
       }
       if ([...files].some(file => isEntry(memoryEntriesDir, file))) await refreshMemory();
+      lookup = undefined;
     });
     indexTail = next.catch(() => {});
     return next;
+  }
+
+  let lookup: Promise<MemoryHint[]> | undefined;
+  async function findMemoryHints(message: string) {
+    const query = memoryTerms(message.slice(0, 4000));
+    if (!query.size) return [];
+    const hints = await (lookup ??= loadMemoryHints().catch(() => { lookup = undefined; return []; }));
+    const frequencies = new Map<string, number>();
+    for (const {terms} of hints) for (const token of terms) {
+      if (query.has(token)) frequencies.set(token, (frequencies.get(token) ?? 0) + 1);
+    }
+    const ranked = hints.map(hint => {
+      let score = 0;
+      for (const token of query) {
+        const hits = frequencies.get(token) ?? 0;
+        const specific = /^[a-z0-9]+$/.test(token) || (hints.length > 1 && hits === 1);
+        score += (hint.slug.has(token) ? 3 : 0) + (hint.terms.has(token) ? (specific ? 2 : 1) : 0);
+      }
+      return { hint, score };
+    }).filter(x => x.score >= 2);
+    return ranked.sort((a, b) => b.score - a.score || a.hint.path.localeCompare(b.hint.path))
+      .slice(0, 3).map(({hint}) => JSON.stringify({path:hint.path, description:hint.description.slice(0, 160)}));
+  }
+
+  async function loadMemoryHints() {
+    const root = memoryLinks(await readFile(memoryIndexPath, "utf8"), memoryDir)
+      .filter(link => isEntry(memoryEntriesDir, link.path));
+    const available = new Map<string, MemoryHint>();
+    for (const link of root) {
+      const path = link.path;
+      const stat = await lstat(path).catch(() => undefined);
+      if (!stat?.isFile()) continue;
+      // Normal entries begin with their own lookup description. Legacy leaf
+      // records and secondary indexes can both start with a heading.
+      const header = await entryHeader(path);
+      const children = header.hasLookupDescription ? [] : memoryLinks(await readFile(path, "utf8"), memoryEntriesDir)
+        .filter(child => categoryEntry.test(memoryRelative(child.path)));
+      for (const x of children.length ? children : [link]) available.set(x.path, {
+        ...x, terms: memoryTerms(x.description), slug: memoryTerms(basename(x.path, ".md").replace(/[-_]/g, " "))
+      });
+    }
+    return [...available.values()];
   }
 
   const pendingPath = join(memoryDir, "router-memory-pending.json");
@@ -295,6 +362,13 @@ export async function openKnowledge(dataDir: string, usage?: MemoryUsageStore): 
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
           }
+        }
+        const saved = await readFile(path, "utf8");
+        const lesson = change.text.trimEnd();
+        if (change.replace ? !saved.includes(lesson) : saved.trimEnd() !== lesson) {
+          console.warn("Memory write did not match proposed content; preserved the existing entry");
+          if (!change.replace) pendingMemory.delete(key);
+          continue;
         }
         applied.set(key, path);
       } catch {
@@ -362,16 +436,19 @@ export async function openKnowledge(dataDir: string, usage?: MemoryUsageStore): 
   if (pendingMemory.size) await stageRouterMemory([]);
   return {
     memoryDir, memoryEntriesDir, memoryIndexPath, contactsDir, contactsEntriesDir, contactsIndexPath,
+    findMemoryHints,
+    readMemoryIndex: () => readFile(memoryIndexPath, "utf8"),
     skillsDir, refreshIndexes, stageRouterMemory, readContactsIndex, observeContactSenders, readPrinciples: () => readPrinciples(principlesPath),
     readMemoryUsage: () => usage?.snapshot(),
     operatorPrinciples: openOperatorPrinciples(dataDir),
     session(role) {
       const router = role === "router";
+      const contactOwner = router || role === "work";
       return {
-        additionalDirectories: router ? [memoryDir, contactsDir] : [memoryDir],
+        additionalDirectories: contactOwner ? [memoryDir, contactsDir] : [memoryDir],
         indexPaths: router ? [memoryIndexPath, contactsIndexPath] : [memoryIndexPath],
         guidance: [memoryReadGuidance, ...(router ? [memoryWriteGuidance, routerLearningGuidance, contactGuidance]
-          : role === "work" ? [memoryWriteGuidance, leadLearningGuidance] : [])].join("\n"),
+          : role === "work" ? [memoryWriteGuidance, leadLearningGuidance, contactGuidance] : [])].join("\n"),
         hooks: {
           ...(usage && { PostToolUse: [{ matcher: "^(Read|Grep)$", hooks: [async event => {
             if (event.hook_event_name === "PostToolUse") await usage.observe(memoryDir, event);
@@ -401,7 +478,7 @@ export async function openKnowledge(dataDir: string, usage?: MemoryUsageStore): 
               if (typeof input?.file_path !== "string") continue;
               const file = resolve(event.cwd, input.file_path);
               if (isEntry(memoryEntriesDir, file) || categoryEntry.test(memoryRelative(file))) memoryChanged.add(file);
-              else if (router && isEntry(contactsEntriesDir, file)) contactsChanged = true;
+              else if (contactOwner && isEntry(contactsEntriesDir, file)) contactsChanged = true;
             }
             const updates = await Promise.allSettled([
               ...(memoryChanged.size ? [refreshChangedMemory(memoryChanged)] : []),

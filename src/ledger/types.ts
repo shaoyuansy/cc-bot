@@ -14,8 +14,9 @@ export type FollowUp = FollowUpDetails & (
   | { kind: "person"; receiptId: string }
   | { kind: "prerequisite"; taskId: string }
 );
-export type InterruptionReason = "disconnected" | "model-unavailable" | "model-quota" | "refused" | "unknown-effect" | "assistance-failed" | "assistance-unconfirmed" | "delivery-failed" | "review-decision-missing" | "unreviewed-result" | "review-requirements-changed" | "reply-review-rejected";
+export type InterruptionReason = "handoff-not-sent" | "disconnected" | "model-unavailable" | "model-quota" | "refused" | "unknown-effect" | "assistance-failed" | "assistance-unconfirmed" | "delivery-failed" | "review-decision-missing" | "unreviewed-result" | "review-requirements-changed" | "reply-review-rejected";
 
+export type UnsentLeadAssignment = { source: SourceRef; revision: string; instruction: string };
 export type WorkProgressRequest = { source: SourceRef; sequence: number };
 export type OperationStage = "not-started" | "started" | "verified";
 export type AuthorizationHandoff = {
@@ -45,9 +46,9 @@ export interface Task {
   expectedAt?: string;
   checkInAt?: string;
   candidateEventId?: string;
-  work?: { eventId: string; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; memoryEvidence?: WorkMemoryEvidence; toolReceipts?: WorkToolReceipt[]; operation?: OperationCheckpoint; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; resultRequest?: WorkProgressRequest; responseRequest?: WorkProgressRequest; operationInputSequence?: number; verificationReceiptId?: string; replySelection?: "current" | "original"; transcriptEntryId?: string; at: string };
+  work?: { eventId: string; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; reviewOwner?: "lead"; memoryEvidence?: WorkMemoryEvidence; toolReceipts?: WorkToolReceipt[]; operation?: OperationCheckpoint; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; resultRequest?: WorkProgressRequest; responseRequest?: WorkProgressRequest; operationInputSequence?: number; verificationReceiptId?: string; replySelection?: "current" | "original"; transcriptEntryId?: string; at: string };
   review?: { eventId?: string; requirementEventId?: string; requirements?: string; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; finalApproved?: boolean; authorizationHandoffApproved?: boolean; requesterReply?: string; verifiedBy?: "lead"; at: string };
-  reviewDisposition?: { workEventId: string; reviewId: string; requirements: string; decision: ReviewDecision };
+  reviewDisposition?: { workEventId: string; reviewId: string; requirements: string; decision: ReviewDecision; nativeReviewedText?: string };
   delivery?: { eventId: string; receiptId: string; at: string };
   closure?: { eventId: string; reason: string; cancelled: boolean; at: string; reportReceiptId?: string };
   followUp?: { eventId: string; plan: FollowUp };
@@ -56,6 +57,7 @@ export interface Task {
     sessionId?: string;
     reason: InterruptionReason;
     detail?: string;
+    unsentAssignment?: UnsentLeadAssignment;
     at: string;
   };
 }
@@ -70,11 +72,12 @@ export type TaskEvent = (
   | { kind: "link-session"; role: SessionRole; sessionId: string }
   | { kind: "start" }
   | { kind: "estimate"; expectedAt: string; progressOnly?: true }
-  | { kind: "work-complete"; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; memoryEvidence?: WorkMemoryEvidence; toolReceipts?: WorkToolReceipt[]; operation?: OperationCheckpoint; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; resultRequest?: WorkProgressRequest; responseRequest?: WorkProgressRequest; operationInputSequence?: number; verificationReceiptId?: string; replySelection?: "current" | "original"; transcriptEntryId?: string }
-  | { kind: "review"; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; workEventId?: string; requirements?: string; finalApproved?: boolean; authorizationHandoffApproved?: boolean; requesterReply?: string }
+  | { kind: "restore-review-candidate"; workEventId:string; result:string; reviewEvidence?:string; receiptEntry?:string }
+  | { kind: "work-complete"; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; reviewOwner?: "lead"; memoryEvidence?: WorkMemoryEvidence; toolReceipts?: WorkToolReceipt[]; operation?: OperationCheckpoint; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; resultRequest?: WorkProgressRequest; responseRequest?: WorkProgressRequest; operationInputSequence?: number; verificationReceiptId?: string; replySelection?: "current" | "original"; transcriptEntryId?: string }
+  | { kind: "review"; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; workEventId?: string; requirements?: string; finalApproved?: boolean; authorizationHandoffApproved?: boolean; requesterReply?: string; verification?: OperationCheckpoint }
   | { kind: "lead-verified"; sessionId: string; workEventId: string; requirements?: string }
   | ({ kind: "review-disposition" } & NonNullable<Task["reviewDisposition"]>)
-  | { kind: "interrupted"; sessionId?: string; reason: InterruptionReason; detail?: string }
+  | { kind: "interrupted"; sessionId?: string; reason: InterruptionReason; detail?: string; unsentAssignment?: UnsentLeadAssignment }
   | { kind: "resume" }
   | { kind: "delivered"; receiptId: string }
   | { kind: "close"; reason: string; reportReceiptId?: string }

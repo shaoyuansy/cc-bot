@@ -36,6 +36,19 @@ test("applicable administered rules join only matching SDK role guidance", () =>
   assert.doesNotMatch(formatTurn({ objective: "Review", message: "new fact" }), /applicable_principles/);
 });
 
+test("Lead and Router use the same first-draft style and preserve distinct ownership", () => {
+  const work = formatRoleGuidance({role:"work"}), router=formatRoleGuidance({role:"router"}), review=formatRoleGuidance({role:"review"});
+  for (const prompt of [work,router,review]) {
+    assert.match(prompt,/Write like a teammate, not a work report/);
+    assert.match(prompt,/routine readbacks, verification procedure/);
+  }
+  assert.match(work,/first draft as the exact message the requester should receive/);
+  assert.match(work,/Keep supporting evidence in internal fields/);
+  assert.match(router,/direct replies, acknowledgments and status updates as ready-to-send chat/);
+  assert.match(router,/send the reviewed wording unchanged/);
+  assert.doesNotMatch(formatRoleGuidance({role:"control"}), /Write like a teammate/);
+});
+
 test("all role prompts share outward self-reference and account-state rules, including turns without extra guidance", () => {
   for (const role of ["router", "work", "review", "control"] as const) {
     const guidance = formatRoleGuidance({ role });

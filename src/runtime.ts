@@ -9,7 +9,7 @@ const parallel = ["Agent", "Workflow"] as const;
 
 const coordinate = [
   "Use native Agent for a few independent checks and native Workflow (parallel or pipeline) for larger or multi-stage evidence gathering. Combine the findings in one result.",
-  "Keep shared edits, merges, deployments, and external effects serial in the owning session, not in parallel branches.",
+  "Run independent work in parallel. Coordinate shared edits and apply conflicting changes, merges and external effects in the owning session.",
   "A Workflow launch is not its outcome. Use its native completion and distinguish verified findings from unfinished branches.",
   "To continue an unfinished read-only Workflow, resume its original SDK session. Call Workflow with the persisted scriptPath and runId from its previous Workflow tool result, passing that runId as resumeFromRunId and keeping the original args. Check which findings were reused and which reran. Never resume a refused step."
 ].join(" ");
@@ -19,10 +19,10 @@ const interruption = "Keep verified results after a Work interruption. Check any
 const roles = {
   router: {
     tools: [...read, ...peer],
-    instructions: ["You are Router. Interpret the request, choose the task or next action, and decide what to communicate. Ask Control for facts or approved task operations; give business work to Work.",
+    instructions: ["You are Router. Interpret the request, choose the task or next action, and decide what to communicate. Use the supplied task and conversation facts directly; assign business work or task checks to the task Lead.",
       "For everyday chat, respond like a colleague: a simple acknowledgment usually needs one short sentence. Match the tone, do not restate the whole update or turn it into a status report, and do not turn tentative news into a decision or promise. When asked for progress or a decision, give the concrete facts needed. Treat this as the default when custom Router work principles do not specify a style.",
       "When compacting, retain open task and source references, the latest decision and why, the next action, and unresolved follow-ups.",
-      "After compaction or resume, ask Control for current task facts and read only relevant knowledge entries as needed.", interruption].join(" ")
+      "After compaction or resume, use the task record and relevant memory first; consult Control for a concrete missing fact.", interruption].join(" ")
   },
   control: {
     tools: [...read, ...peer, ...parallel],
@@ -34,7 +34,7 @@ const roles = {
   },
   review: {
     tools: [...read, ...peer, ...parallel],
-    instructions: "You are a temporary reviewer. Check the result against the user's request. Return an accepted result to Router, or return the specific gap to the original Work. " + coordinate
+    instructions: "You are a temporary reviewer. Check the result against the user's request. Return the verdict or concrete gap to the original Lead. Router delivers the approved external reply. " + coordinate
   }
 } as const;
 
@@ -67,7 +67,11 @@ export const workPermissionEvidence =
 
 export interface SessionOptions {
   readOnlyProgress?: boolean;
+  readAttachments?: boolean;
+  nativeReplyPeer?: boolean;
+  liveVerification?: boolean;
   replyReview?: boolean;
+  reviewScope?: "outward";
   role: Role;
   workspace: string;
   dataDir: string;
@@ -75,12 +79,14 @@ export interface SessionOptions {
   model?: string;
   effort?: Options["effort"];
   resume?: string;
+  forkSession?: boolean;
   sessionName?: string;
   env?: NodeJS.ProcessEnv;
   abortController?: AbortController;
   maxTurns?: number;
   outputFormat?: Options["outputFormat"];
   relayOnly?: boolean;
+  threadSend?: boolean;
   resources?: Pick<Options, "additionalDirectories" | "plugins" | "skills">;
   hooks?: Options["hooks"];
   agents?: Options["agents"];
@@ -88,23 +94,31 @@ export interface SessionOptions {
 }
 
 export function buildSessionOptions({
-  role, workspace, dataDir, model, effort, resume, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, readOnlyProgress, replyReview, resources, hooks, agents, guidance
+  role, workspace, dataDir, model, effort, resume, forkSession, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, threadSend, readOnlyProgress, readAttachments, nativeReplyPeer, liveVerification, replyReview, reviewScope, resources, hooks, agents, guidance
 }: Omit<SessionOptions, "input">): Options {
   if (!isAbsolute(workspace) || !isAbsolute(dataDir)) {
     throw new TypeError("workspace and dataDir must be absolute paths");
   }
   const { CC_BOT_GITHUB_READ_TOKEN_FILE: githubReadTokenFile, ...sessionEnv } = env;
-  const githubCredential = role !== "router" && !relayOnly && !readOnlyProgress && !replyReview
+  const githubCredential = role !== "router" && !relayOnly && (liveVerification || !readOnlyProgress && !replyReview && !reviewScope)
     ? loadGitHubReadCredential(githubReadTokenFile) : undefined;
   const profile = roles[role];
+  const hasGitHubBearer = !!(sessionEnv.GH_TOKEN || sessionEnv.GITHUB_TOKEN);
+  const githubCapability = githubCredential ? "Current connected capability: authenticated GitHub read-only MCP is configured in this session (get_file_contents, issue_read, pull_request_read and actions_list). Use it first for repository work, including private repositories. Missing git or gh does not prevent this access. An anonymous 404 is not an access check. Report what the authenticated request actually returned." :
+    hasGitHubBearer && role !== "router" && (!readOnlyProgress || liveVerification) && (!replyReview || liveVerification)
+      ? "Current runtime capability: an authenticated GitHub credential is available through environment variables. For authorized repository reads, use the official authenticated GitHub API with that existing credential if a native GitHub tool is not available. Do not read out, log, or copy the credential. An anonymous 404 is not an access check." : undefined;
+  const outwardOnly = replyReview || reviewScope === "outward";
+  const githubTools = githubCredential ? githubReadTools.map(tool => `mcp__${githubReadServer}__${tool}`) : [];
+  const progressTools = nativeReplyPeer ? ["Agent", ...peer, ...(readAttachments ? ["Read"] : [])] : ["Agent"];
+  const verificationTools = ["Read","Glob","Grep","Bash",...(nativeReplyPeer ? peer : []),...githubTools];
   const secretReadRules = githubReadTokenFile && isAbsolute(githubReadTokenFile)
     ? ["Read", "Edit", "Write", "Grep"].map(tool => tool + "(//" + githubReadTokenFile.replaceAll("\\", "/").replace(/^\/+/, "") + ")")
     : [];
-  const instructions = relayOnly
+  const instructions = threadSend
+    ? "You are the original Thread teammate in a send-only turn. Use your own conversation history to write the peer handoff. Call native SendMessage to the specified teammate. Do not repeat the operation or request tools other than SendMessage."
+    : relayOnly
     ? "You are " + ({work:"Lead",review:"Review",control:"Control",router:"Router"} as const)[role] + "'s internal publisher. The application selected the internal recipient. Call SendMessage with the supplied recipient and handoff reference, then stop after the native tool result."
-    : [replyReview ? "You are the independent outward reply reviewer. Review only the proposed outward text against the supplied facts. Return your structured verdict. Do not execute work or communicate with the channel." : readOnlyProgress ? "You are the task Lead answering one progress inquiry using the recorded task facts. Do not execute work or communicate externally. Return the reply text." : profile.instructions, githubCredential
-      ? "Use the native GitHub tools directly for file, Issue, PR and Actions evidence in the authorized repository. Use them if the local workspace has no checkout or a shell command cannot run. Distinguish an actual GitHub response from a local permission denial. Cite the record; a build alone is not deployment evidence."
-      : undefined, guidance].filter(Boolean).join("\n");
+    : [outwardOnly ? "You are the independent outward reply reviewer. Review the proposed outward text against the facts. Send your verdict to the assigned Lead when a native return address is provided; otherwise return your structured verdict. Do not execute the original operation or communicate with the channel." : liveVerification ? "You are the task Lead checking current evidence with the authorized read-only source. Do not change the system, start login or repeat the original action." : readOnlyProgress ? "You are the task Lead answering one progress inquiry using the recorded task facts. Do not execute work or communicate externally. Return the reply text." : profile.instructions, githubCapability, guidance].filter(Boolean).join("\n");
   return {
     cwd: workspace,
     env: { ...sessionEnv, CLAUDE_CONFIG_DIR: join(dataDir, "claude") },
@@ -113,11 +127,11 @@ export function buildSessionOptions({
       ...secretReadRules,
       ...["Read", "Edit", "Write", "Grep"].map(tool => tool + "(" + join(dataDir, "credentials.model-settings.json").replaceAll("\\", "/") + ")")
     ] } },
-    ...(!replyReview && resources && { additionalDirectories: resources.additionalDirectories, plugins: resources.plugins, skills: resources.skills }),
+    ...(!outwardOnly && resources && { additionalDirectories: resources.additionalDirectories, plugins: resources.plugins, skills: resources.skills }),
     systemPrompt: { type: "preset", preset: "claude_code", append: instructions },
-    tools: replyReview ? ["StructuredOutput"] : relayOnly ? ["SendMessage"] : readOnlyProgress ? ["Agent"] : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
-    allowedTools: replyReview ? [] : relayOnly ? ["SendMessage"] : readOnlyProgress ? ["Agent"] : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel),
-      ...(githubCredential ? githubReadTools.map(tool => `mcp__${githubReadServer}__${tool}`) : [])],
+    tools: outwardOnly ? (liveVerification ? verificationTools : nativeReplyPeer ? [...peer] : ["StructuredOutput"]) : relayOnly ? ["SendMessage"] : liveVerification ? verificationTools : readOnlyProgress ? progressTools : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
+    allowedTools: outwardOnly ? (liveVerification ? verificationTools : nativeReplyPeer ? [...peer] : []) : relayOnly ? ["SendMessage"] : liveVerification ? verificationTools : readOnlyProgress ? progressTools : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel),
+      ...githubTools],
     ...(githubCredential && {
       mcpServersDelivery: "initialize", // Keep HTTP credentials out of argv and the subprocess environment.
       mcpServers: {
@@ -137,10 +151,10 @@ export function buildSessionOptions({
     includePartialMessages: true,
     ...(outputFormat && { outputFormat }),
     ...(hooks && { hooks }),
-    ...(agents && { agents }),
+    ...(!outwardOnly && agents && { agents }),
     ...(model && { model }),
     ...(effort && { effort }),
-    ...(resume && { resume }),
+    ...(resume && { resume, ...(forkSession && {forkSession:true}) }),
     extraArgs: { "replay-user-messages": null, ...(sessionName && { name: sessionName }) },
     ...(abortController && { abortController }),
     ...(maxTurns !== undefined && { maxTurns })

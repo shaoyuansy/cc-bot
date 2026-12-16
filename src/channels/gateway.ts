@@ -58,9 +58,9 @@ export class ChannelGateway {
     }
   }
 
-  nextBatch(limit: number): InboxEntry[] {
+  nextBatch(limit: number, active: readonly number[] = []): InboxEntry[] {
     this.#verifyPendingEchoes();
-    return this.store.nextBatch(limit, this.#echoChannels);
+    return this.store.nextBatch(limit, this.#echoChannels, active);
   }
   acknowledge(sequences: readonly number[]): void { this.store.acknowledge(sequences); }
 

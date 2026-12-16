@@ -15,3 +15,13 @@ The host opens `TaskLedger` in its own data directory. SQLite starts empty; the 
 - Business schedules use `saveSchedule` separately. Editing starts a new version and disabling suppresses its wakeup. Acknowledged revisions do not fire again after restart.
 
 The model has no ledger tool. The host calls these methods after interpreting native agent events and authenticated channel receipts.
+
+## Router publication that stops before sending
+
+The Router owns a prepared assignment until it attempts its native SendMessage to the ready Lead. The SDK Stop hook spends one reminder on that exact recipient and packet; an SDK structured result can bypass normal continuation, so the end-of-turn path can spend the same reminder instead. Neither path retries an admitted tool call with uncertain delivery. If both attempts omit the call, keep the unsent source revision and instruction on the existing task. A ready receiver expires on its own native wait; the host does not cancel it to replace the missing message. The ledger can hand the exact unsent input to the original Lead once, indicating it never reached execution, and leaves an unresolved breakpoint if that effort also makes no progress. The original channel inbox is not replayed.
+
+### Attachment context and targeted peer questions
+
+Router's native assignment carries the current input and the prepared attachment references together, including for the live Lead, a resumed Lead, and a ledger recovery. Preparing an attachment locally or changing a resumed session's system prompt is not a delivery. Use native Read on the referenced file and answer based on its actual result.
+
+If a specific piece is missing, Lead asks Router with native SendMessage using the assignment's clarification reference. Router replies directly to that Lead with the matching supplement and only the requested piece, or describes what could not be obtained. This is a continuation of the current Lead turn, not a second task or an external reply.

@@ -185,6 +185,7 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
   const ownerRef={channel:"fixture",conversationId:"owner-room",messageId:"owner-message"};
   const requestAt=Date.parse(date(3)), deadline=date(30);
   const sends: SendIntent[]=[];
+  let reads=0;
   const channels=new ChannelGateway({store,adapters:[{
     id:"fixture",
     async send(intent) {
@@ -192,6 +193,7 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
       return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"notice-receipt"};
     },
     async history(room, from, to) {
+      reads++;
       assert.equal(room,crossRef.conversationId);
       assert.equal(from,requestAt);
       assert.equal(to,Date.parse(deadline)+1);
@@ -210,6 +212,9 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
     channels.receive({...incoming(ref.messageId,"Stored reference",ref.conversationId),senderId:ref===ownerRef?"owner":"requester"});
   const task=ledger.createTask({id:"deadline-fixture",title:"Verify controlled fixture",source});
   ledger.record(task.id,{kind:"add-source",source:ownerRef});
+  const responsibility={...source,messageId:"database-responsibility"};
+  channels.receive({...incoming(responsibility.messageId,"For this task Alice owns database questions.",source.conversationId),senderId:"requester"});
+  ledger.record(task.id,{kind:"add-source",source:responsibility,requirement:true});
   ledger.record(task.id,{kind:"link-session",role:"work",sessionId:"original-work"});
   ledger.recordReceipt({id:"assist-old",taskId:task.id,source,outcome:"sent",purpose:"assistance",messageId:"assistance-message",recipientId:"helper",at:date(4),
     assistance:{channel:"fixture",conversationId:crossRef.conversationId,nextStep:"Confirm fixture result",checkAt:deadline,requestedAt:date(3),recipientName:"示例同事",requestText:"核对迁移前的角色，以及当前报表权限。",blockingReason:"只读入口登录未完成，取不到记录。",ownerRef}});
@@ -228,6 +233,14 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
     assert.equal(role,"work");
     assert.equal(resume,"original-work");
     assert.match(turn.objective,/one assistance deadline has arrived/);
+    if(checked===1) {
+      assert.equal(reads,0,"patrol wakes original Lead without reading provider evidence");
+      assert.match(JSON.stringify(turn.history),/Alice owns database questions/);
+      assert.match(turn.objective,/current task and linked messages for a named person/);
+      assert.ok(!(turn.currentFacts??[]).some(x=>x.includes("Verified fixture evidence")));
+      return decision({action:"control",instruction:"Check the bound recipient conversation for a new result."});
+    }
+    assert.equal(reads,1,"Lead requested the evidence before choosing the disposition");
     const evidence=JSON.stringify(turn.currentFacts);
     assert.doesNotMatch(evidence,/unrelated contact text|late reply/);
     if(timely){
@@ -237,15 +250,15 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
     assert.match(evidence,/示例同事/);
     assert.match(evidence,/迁移前的角色.*当前报表权限/);
     assert.match(evidence,/只读入口登录未完成/);
-    assert.match(turn.objective,/not something they agreed to/);
-    assert.match(turn.objective,/sample was never identified/);
+    assert.match(turn.objective,/tell the task owner what kind of person and specific information are needed/);
     assert.match(guidance ?? "", /first person \(I or 我\)/);
     return decision({action:"close",blockedSummary:{blocker:"我请示例同事 18:30 前核对，到点还没收到迁移前的角色和当前报表权限。",ask:""}});
   })});
   assert.equal(await app.patrol(date(29)),undefined);
   assert.equal((await app.patrol(deadline))?.taskId,task.id);
   await app.waitForWork();
-  assert.equal(checked,1);
+  assert.equal(checked,2);
+  assert.equal(reads,1);
   assert.equal(ledger.task(task.id)?.phase,"closed");
   assert.equal(ledger.task(task.id)?.followUp,undefined);
   assert.equal(await app.patrol(date(45)),undefined);
@@ -260,6 +273,56 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
     assert.deepEqual(sends[0]?.mentions,["owner"]);
     assert.match(sends[0]?.text??"",/示例同事.*迁移前的角色和当前报表权限/);
     assert.doesNotMatch(sends[0]?.text??"",/约好|北京/);
+  }
+});
+
+for (const found of [false,true]) test("the original Lead uses linked responsibility to choose a helper or notify the owner: "+found,async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"cc-lead-duty-"));
+  const ledger=new TaskLedger(join(dir,"tasks.sqlite")), store=new ChannelStore(join(dir,"channels.sqlite"));
+  const deadline=date(30),ownerRef={...source,messageId:"task-owner"};
+  const assignmentRef={...source,messageId:"explicit-duty"};
+  const sends:SendIntent[]=[];
+  let historyCalls=0;
+  const channels=new ChannelGateway({store,adapters:[{
+    id:"fixture",
+    async history(){historyCalls++;return [];},
+    async resolveDirectAssistanceRecipient(name){
+      assert.equal(name,"Alice");
+      return {channel:"fixture",conversationId:"verified-alice-room",recipientId:"alice"};
+    },
+    async send(intent){sends.push(intent);return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"new-help"};}
+  }]});
+  const app=new CCApplication({dataDir:dir,workspace:dir,channels,ledger,
+    resources:async()=>({indexes:[found?"Directory: Alice is reachable; Bob generally owns databases.":"Directory: Bob's profile does not cover this database."]}),
+    run:withReplyReview(async(options,turn)=>{
+      assert.equal(options.role,"work");assert.equal(options.resume,"original-lead");assert.equal(historyCalls,0);
+      assert.match(JSON.stringify(turn.history),/Alice owns the migration database for this task/);
+      assert.match(options.guidance??"",/Directory:/);
+      return decision(found?{action:"assist",assistance:{recipientName:"Alice",text:"Can you confirm the missing migration timestamp?",nextStep:"Compare the migration timestamp",checkAt:"2090-01-01T00:00:00Z"}}
+        :{action:"close",blockedOwnerRef:ownerRef,blockedSummary:{blocker:"I can't reach the owner of the migration database.",ask:"Who has read access and can provide the migration timestamp?"}});
+    })});
+  t.after(async()=>{await app.close();store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
+  channels.receive(incoming(source.messageId,"Check the migration."));
+  channels.receive({...incoming(ownerRef.messageId,"I own this task."),senderId:"owner"});
+  channels.receive(incoming(assignmentRef.messageId,"Alice owns the migration database for this task."));
+  const task=ledger.createTask({id:"assigned-db",title:"Check migration",source});
+  ledger.record(task.id,{kind:"add-source",source:ownerRef});
+  ledger.record(task.id,{kind:"add-source",source:assignmentRef,requirement:true});
+  ledger.record(task.id,{kind:"link-session",role:"work",sessionId:"original-lead"});
+  ledger.recordReceipt({id:"previous-wait",taskId:task.id,source,outcome:"sent",purpose:"assistance",messageId:"old-help",recipientId:"different-helper",
+    assistance:{channel:"fixture",conversationId:"old-room",nextStep:"Get the missing timestamp",checkAt:deadline,requestedAt:date(1)}});
+  assert.equal((await app.patrol(deadline))?.taskId,task.id);
+  assert.equal(sends.length,1);
+  if(found){
+    assert.equal(sends[0]?.conversationId,"verified-alice-room");
+    const plan=ledger.task(task.id)?.followUp?.plan;
+    assert.equal(plan?.kind,"person");
+    assert.ok(plan?.kind==="person" && plan.receiptId!=="previous-wait");
+  } else {
+    assert.equal(sends[0]?.replyTo,ownerRef.messageId);
+    assert.deepEqual(sends[0]?.mentions,["owner"]);
+    assert.match(sends[0]?.text??"",/read access.*migration timestamp/);
+    assert.equal(ledger.task(task.id)?.followUp,undefined);
   }
 });
 

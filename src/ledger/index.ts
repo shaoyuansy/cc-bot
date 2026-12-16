@@ -369,12 +369,28 @@ export class TaskLedger {
     });
   }
 
+  #interruptionDueId(task: Task): string | undefined {
+    if (!task.interruption) return;
+    const base = "interruption:" + task.interruption.eventId;
+    // Old versions parked these status replies after reviewing them as final
+    // delivery. Give the same saved outcome one attempt under the corrected
+    // reply contract, without waking the original operation again.
+    if (task.interruption.reason === "reply-review-rejected" && !task.followUp &&
+        task.work?.verificationReceiptId && task.work.operation?.stage !== "verified" &&
+        this.#db.prepare("SELECT 1 FROM due_suspensions WHERE id=? AND reason='no-progress'").get(base))
+      return base + ":round-status";
+    if (task.interruption.reason === "review-decision-missing" && task.reviewDisposition?.decision.action === "reply" &&
+        this.#db.prepare("SELECT 1 FROM due_suspensions WHERE id=? AND reason='no-progress'").get(base))
+      return base + ":lead-next-step";
+    return base;
+  }
+
   currentDueTask(notice: TaskDue): Task | undefined {
     if (this.#db.prepare("SELECT 1 FROM due_acknowledgements WHERE id=? UNION ALL SELECT 1 FROM due_suspensions WHERE id=?").get(notice.id, notice.id)) return;
     const task = this.task(notice.taskId);
     if (!task || isTerminal(task)) return;
     if (notice.kind === "interruption") {
-      return task.interruption && notice.id === "interruption:" + task.interruption.eventId ? task : undefined;
+      return notice.id === this.#interruptionDueId(task) ? task : undefined;
     }
     if (!task.followUp) return;
     const id = "follow-up:" + task.followUp.eventId;
@@ -400,10 +416,21 @@ export class TaskLedger {
     return this.#transaction(() => {
       const task = this.currentDueTask(notice);
       if (!task) return false;
-      if (event.kind === "follow-up" && (!event.plan || !(Date.parse(event.plan.checkAt) > Date.parse(timestamp(at))) ||
+      if (event.kind === "follow-up" && event.plan && (!(Date.parse(event.plan.checkAt) > Date.parse(timestamp(at))) ||
           event.plan.kind === "prerequisite" && (event.plan.taskId === task.id || !this.task(event.plan.taskId) ||
             isTerminal(this.#requireTask(event.plan.taskId))))) return false;
       this.#record(task, event);
+      this.#acknowledgeDue(notice.id, timestamp());
+      return true;
+    });
+  }
+
+  interruptDueReply(notice: Extract<TaskDue, {kind:"follow-up"}>, detail: string): boolean {
+    return this.#transaction(() => {
+      const task = this.currentDueTask(notice);
+      if (!task) return false;
+      const current = this.#record(task, {kind:"follow-up",plan:null});
+      this.#record(current, {kind:"interrupted",reason:"reply-review-rejected",detail});
       this.#acknowledgeDue(notice.id, timestamp());
       return true;
     });
@@ -670,7 +697,7 @@ export class TaskLedger {
       if (task.interruption) {
         const { eventId, at: dueAt, reason } = task.interruption;
         const restoringDelivery = task.work && eventId === unavailableDeliveryChannelEventId(task.work.eventId) && hasActiveWork?.(task.id);
-        if (!restoringDelivery) add({ id: "interruption:" + eventId, kind: "interruption", taskId: task.id, dueAt, reason });
+        if (!restoringDelivery) add({ id: this.#interruptionDueId(task)!, kind: "interruption", taskId: task.id, dueAt, reason });
       }
       if (task.followUp) {
         const { eventId, plan } = task.followUp;
@@ -775,9 +802,19 @@ export class TaskLedger {
           ...(event.operationInputSequence !== undefined && { operationInputSequence: event.operationInputSequence }),
           ...(event.verificationReceiptId && { verificationReceiptId: event.verificationReceiptId }),
           ...(event.replySelection && { replySelection: event.replySelection }),
+          ...(event.reviewOwner && { reviewOwner:event.reviewOwner }),
           ...(event.transcriptEntryId && { transcriptEntryId: event.transcriptEntryId }), at };
         task.review = undefined;
         task.interruption = undefined;
+        return;
+      }
+      case "restore-review-candidate": {
+        if (task.phase!=="running" || task.interruption?.reason!=="unreviewed-result" || task.review ||
+            task.candidateEventId!==event.workEventId || task.work?.eventId!==event.workEventId ||
+            task.work.result.trim() || !event.result.trim()) throw new Error("No matching empty review candidate");
+        task.work.result=event.result;
+        if(!task.work.reviewEvidence && event.reviewEvidence) task.work.reviewEvidence=event.reviewEvidence;
+        delete task.work.transcriptEntryId;
         return;
       }
       case "lead-verified":
@@ -796,6 +833,8 @@ export class TaskLedger {
         }
         this.#sameSession(task, "review", event.sessionId);
         task.reviewDisposition = undefined;
+        if (task.operationGoal && !task.work.operation && event.accepted && event.finalApproved && event.verification?.stage === "verified")
+          task.work.operation = operationCheckpoint(event.verification, task.work.toolReceipts ?? []);
         const finalApproved = meetsOperationGoal(task.operationGoal, task.work.operation) ? event.finalApproved : false;
         task.review = { eventId: event.id, requirements: event.requirements, requirementEventId: task.requirementEventId, sessionId: event.sessionId, accepted: event.accepted, reason: event.reason,
           ...(event.accepted && event.artifact && { artifact: event.artifact }),
@@ -811,14 +850,14 @@ export class TaskLedger {
             reviewId !== (task.review.eventId ?? workEventId + ":legacy-review:" + task.review.at) ||
             task.review.requirementEventId !== task.requirementEventId || task.review.requirements && task.review.requirements !== requirements)
           throw new Error("Disposition does not match the current reviewed result");
-        task.reviewDisposition = { workEventId, reviewId, requirements, decision };
+        task.reviewDisposition = { workEventId, reviewId, requirements, decision, ...(event.nativeReviewedText && {nativeReviewedText:event.nativeReviewedText}) };
         return;
       }
       case "interrupted":
         if (isTerminal(task)) throw new Error("Cannot interrupt a closed task");
         if (event.sessionId) this.#sameSession(task, "work", event.sessionId);
         task.interruption = { eventId: event.id, sessionId: event.sessionId, reason: event.reason,
-          detail: event.detail, at };
+          detail: event.detail, ...(event.unsentAssignment && {unsentAssignment:event.unsentAssignment}), at };
         return;
       case "resume":
         delete task.expectedAt;

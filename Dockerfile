@@ -17,7 +17,8 @@ COPY src ./src
 COPY --from=web /opt/web/dist ./packages/web-console/dist
 COPY packages/web-console/licenses ./packages/web-console/licenses
 RUN mkdir -p data && chown node:node data
-ENV CC_BOT_DATA_DIR=/opt/cc-bot/data
+RUN test -f /usr/share/zoneinfo/Asia/Shanghai && ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+ENV CC_BOT_DATA_DIR=/opt/cc-bot/data TZ=Asia/Shanghai
 USER node
 EXPOSE 8040
 CMD ["node", "src/main.ts"]

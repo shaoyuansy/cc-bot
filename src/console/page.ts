@@ -164,7 +164,9 @@ const traceStages = {"channel.received":"应用收件","channel.inbox":"消息�
   "router.resources":"应用准备 Router 资源",
   "control.handoff":"派给 Control","work.handoff":"派给 Work","work.recorded":"保存 Work 结果","role.start":"会话处理开始","role.complete":"会话处理结束",
   "peer.relay":"开始原生回传","peer.received":"确认原生回传","peer.complete":"回传会话结束",
-  "model.request":"SDK 记录首个请求发出","model.response":"SDK 等待响应开始","model.first-content":"响应开始至首段",
+  "lead.input.accepted":"追问进入 Lead SDK","lead.input.received":"应用观测到 Lead 收件",
+  "review.input.accepted":"审核草稿进入 SDK","review.input.received":"应用观测到送审事件",
+  "model.request":"SDK 记录首个请求发出","model.response":"模型首响应到达","model.first-content":"收到首段模型输出",
   "model.end":"响应开始至流结束","model.tool-arguments":"工具参数首段至参数块结束",
   "channel.send":"准备发送","channel.ack":"接活确认回执","channel.reply":"回复回执",
   "channel.delivery":"结果送达回执","channel.assistance":"协助回执"};

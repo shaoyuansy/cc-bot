@@ -523,7 +523,6 @@ html, body, #root { width: 100%; min-width: 0; }
 .task-filter-groups { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .task-exception-filters { padding-inline-start: 6px; border-inline-start: 1px solid var(--board-border); }
 .task-lifecycle-status { display: flex; align-items: flex-start; flex-direction: column; gap: 3px; }
-.task-lifecycle-detail { font-size: 11px; color: var(--board-muted); }
 .tasks-page .task-table .task-duration { width: 132px; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--board-muted); }
 .tasks-page .task-table .task-updated { width: 144px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .tasks-page .task-table .task-action { width: 48px; padding-left: 0; }

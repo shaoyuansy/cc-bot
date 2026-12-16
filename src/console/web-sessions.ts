@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { open, readdir, lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { committedNativeUsage } from "./native-usage.ts";
+import { routerPublicationPrefix } from "../turn.ts";
 import { channelOrigin, noticeOrigin, type RouterOrigin } from "./router-origin.ts";
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -17,6 +18,7 @@ type Detail = {
 };
 type NativeRow = {
   uuid?: string; type?: string; sessionId?: string; timestamp?: string; isSidechain?: boolean;
+  origin?: {kind?:string; body?:string; verifiedLocal?:boolean};
   message?: { stop_reason?: string; content?: string | {type: string; text?: string; id?: string; name?: string; tool_use_id?: string; is_error?: boolean; input?: unknown; content?: unknown}[] };
 };
 const entity = (s: string) => s.replace(/&(amp|lt|gt);/g, (_, key: "amp"|"lt"|"gt") => ({ amp: "&", lt: "<", gt: ">" })[key]);
@@ -60,7 +62,8 @@ const point = (session: string, raw: string | null) => {
   return match && match[1] === session && Number.isSafeInteger(Number(match[2])) ? Number(match[2]) : undefined;
 };
 
-async function transcript(dataDir: string, sessionId: string) {
+export async function nativeTranscriptPath(dataDir: string, sessionId: string) {
+  if (!uuid.test(sessionId)) return;
   const root = join(dataDir, "claude", "projects");
   const dirs = await readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return [];
@@ -76,10 +79,51 @@ async function transcript(dataDir: string, sessionId: string) {
   }
 }
 
+/** Recover a lost result only from a native Lead draft also recorded by its Review receiver. */
+export async function nativeSavedReviewDraft(dataDir:string, leadId:string, reviewId:string, workId:string, completedAt:string) {
+  const until=Date.parse(completedAt);
+  if(!uuid.test(workId)||!Number.isFinite(until)) return;
+  const reference="review-request:"+workId+"\n", receiver="cc-review-"+workId.replaceAll("-","");
+  const rows=async (sessionId:string)=>{
+    const p=await nativeTranscriptPath(dataDir,sessionId);
+    if(!p) return [];
+    const file=await open(p,"r");
+    try {
+      const size=(await file.stat()).size, length=Math.min(size,4*1024*1024), buf=Buffer.alloc(length);
+      const {bytesRead}=await file.read(buf,0,length,size-length);
+      return buf.subarray(0,bytesRead).toString("utf8").split("\n").flatMap(line=>{
+        if(!line.includes(workId))return [];
+        try {
+          const row=JSON.parse(line) as NativeRow, ts=Date.parse(row.timestamp??"");
+          return row.sessionId===sessionId && !row.isSidechain && ts<=until && ts>=until-60*60_000 ? [row] : [];
+        } catch {return [];}
+      });
+    } finally {await file.close();}
+  };
+  const [lead,review]=await Promise.all([rows(leadId),rows(reviewId)]);
+  const sent=new Set<string>();
+  for(const row of lead) if(row.type==="assistant" && Array.isArray(row.message?.content))
+    for(const part of row.message.content) {
+      const input=part.input as {to?:string;message?:string}|undefined;
+      if(part.type==="tool_use" && part.name==="SendMessage" && input?.to===receiver && input.message?.startsWith(reference))
+        sent.add(input.message);
+    }
+  for(const row of review.reverse()){
+    const body=row.origin?.body;
+    if(row.type!=="user" || row.origin?.kind!=="peer" || !body?.startsWith(reference) || !sent.has(body))continue;
+    try {
+      const packet=JSON.parse(body.slice(reference.length)) as {candidate?:string;evidence?:string};
+      if(typeof packet.candidate==="string"&&packet.candidate.trim()) return {
+        candidate:packet.candidate, receiptEntry:row.uuid, ...(typeof packet.evidence==="string"&&{evidence:packet.evidence})
+      };
+    } catch {}
+  }
+}
+
 /** Read only the exact recorded Router decision linked to an outbound attempt. Never expose its raw body to the console. */
 export async function nativeReplyText(dataDir: string, sessionId: string, callId: string, callAt: number): Promise<string | undefined> {
   if (!uuid.test(sessionId) || !/^[A-Za-z0-9_-]+$/.test(callId) || !Number.isFinite(callAt)) return;
-  const path = await transcript(dataDir, sessionId);
+  const path = await nativeTranscriptPath(dataDir, sessionId);
   if (!path) return;
   const file = await open(path, "r");
   try {
@@ -108,7 +152,7 @@ export async function nativeReplyText(dataDir: string, sessionId: string, callId
 export async function historicalFinalReply(dataDir: string, sessionId: string, operation: string,
   source: { channel: string; conversationId: string; messageId: string }, recordedAt: number): Promise<{text: string; at: number} | undefined> {
   if (!uuid.test(sessionId) || !Number.isFinite(recordedAt)) return;
-  const path = await transcript(dataDir, sessionId);
+  const path = await nativeTranscriptPath(dataDir, sessionId);
   if (!path) return;
   const file = await open(path, "r");
   try {
@@ -204,6 +248,10 @@ function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls:
       } catch {}
       return [];
     }
+    // The publication turn is a host-prepared argument envelope, not another
+    // inbound message. Its actual SendMessage call/result stay in tool history.
+    if (role === "router" && objective.startsWith(routerPublicationPrefix))
+      return [{id:row.uuid,role:"user",kind:"router-packet-boundary",text:"",createdAt,...nativeTurn}];
     if (role === "router" && /^(Communicate the recorded Control operation result|Use the completed Control lookup|The attached work passed temporary review|Deliver the already decided supplement)/.test(objective)) return [];
     const message = payload ? safeText(entity(payload)) : "";
     const workInstruction = role === "work" && content.startsWith("<turn>\n<role>work</role>")
@@ -258,7 +306,7 @@ export async function nativeSessionPage({ dataDir, sessionId, query, active, rol
   dataDir: string; sessionId?: string; query: URLSearchParams; active: boolean; role?: "router" | "work"; secrets?: readonly string[]; resolveOrigin?: (value: RouterOrigin) => string;
 }) {
   if (!sessionId || !uuid.test(sessionId)) return;
-  const pathname = await transcript(dataDir, sessionId);
+  const pathname = await nativeTranscriptPath(dataDir, sessionId);
   if (!pathname) return;
   const handle = await open(pathname, "r");
   try {

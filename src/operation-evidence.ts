@@ -36,6 +36,16 @@ export class OperationEvidence {
     }
   }
 
+  receiptForQuote(quote: unknown): string | undefined {
+    if (typeof quote !== "string" || quote.trim().length < 8 || quote.length > 400 || /[\r\n]/.test(quote)) return;
+    const evidence = quote.trim();
+    return [...this.#output].reverse().find(([id,value]) => {
+      const receipt = this.#calls.get(id);
+      return receipt?.outcome === "tool-returned" && !/^(SendMessage|StructuredOutput|Write|Edit)$/i.test(receipt.tool) &&
+        value.body.split(/\r?\n/).some(line=>line.trim()===evidence);
+    })?.[0];
+  }
+
   snapshot(raw?: unknown): WorkToolReceipt[] {
     const candidate = raw as Partial<OperationCheckpoint> | undefined;
     const challenge = authorizationHandoff(candidate?.authorization);

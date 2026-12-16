@@ -36,7 +36,7 @@ function trackRefreshes(t: TestContext, knowledge: Knowledge) {
   return triggered;
 }
 
-test("batch indexing ignores reads and unrelated writes, and keeps contacts Router-only", async (t) => {
+test("batch indexing ignores unrelated files and refreshes contact edits by Router or Lead", async (t) => {
   const { workspace, knowledge: k } = await instance(t);
   const memory = join(k.memoryEntriesDir, "demo.md");
   const contact = join(k.contactsEntriesDir, "person.md");
@@ -44,7 +44,7 @@ test("batch indexing ignores reads and unrelated writes, and keeps contacts Rout
   await writeFile(contact, "# Contact demo\n\n> Lookup only.\n");
   const refreshed = trackRefreshes(t, k);
   const argv = { session_id: "fixture", transcript_path: join(workspace, "fixture.jsonl"), cwd: workspace };
-  const submit = async (role: "work" | "router", tool_calls: ToolCall[]) => {
+  const submit = async (role: "work" | "router" | "control" | "review", tool_calls: ToolCall[]) => {
     const hook = k.session(role).hooks.PostToolBatch?.[0].hooks[0];
     assert.ok(hook);
     await hook({ ...argv, hook_event_name: "PostToolBatch", tool_calls }, undefined, { signal: new AbortController().signal });
@@ -52,9 +52,14 @@ test("batch indexing ignores reads and unrelated writes, and keeps contacts Rout
   await submit("work", [call("Read", "read", memory), call("Write", "unrelated", join(workspace, "draft.md"))]);
   assert.deepEqual(refreshed, []);
   await submit("work", [call("Write", "memory", memory), call("Edit", "same-memory", memory), call("Write", "private-contact", contact)]);
-  assert.deepEqual(refreshed, [k.memoryIndexPath]);
+  assert.deepEqual([...refreshed].sort(), [k.memoryIndexPath,k.contactsIndexPath].sort());
+  refreshed.length=0;
+  await writeFile(contact, "# Contact demo\n\n> New Router correction.\n");
+  await submit("control",[call("Edit","not-a-contact-owner",contact)]);
+  await submit("review",[call("Edit","not-a-review-effect",contact)]);
+  assert.deepEqual(refreshed,[]);
   await submit("router", [call("Write", "contact", contact), call("Edit", "same-contact", contact)]);
-  assert.deepEqual(refreshed, [k.memoryIndexPath, k.contactsIndexPath]);
+  assert.deepEqual(refreshed, [k.contactsIndexPath]);
 });
 
 test("native Router indexes four writes in one assistant tool batch before the next model request", { timeout: 45000 }, async (t) => {
@@ -226,5 +231,29 @@ test("Router and Lead learn in their current turn, including before task complet
   const knowledge = await openKnowledge(data);
   assert.match(knowledge.session("router").guidance,/user corrects a lasting rule/);
   assert.match(knowledge.session("work").guidance,/even while the task is still in progress/);
+  for (const role of ["router", "work"] as const) {
+    const guidance = knowledge.session(role).guidance;
+    assert.match(guidance, /reusable conclusion/);
+    assert.match(guidance, /one \*\*Clues:\*\* section when there is a known source/);
+    assert.match(guidance, /including for facts the user explicitly asks to remember/);
+    assert.match(guidance, /Leave chronology, routine progress, and raw output in the original records/);
+  }
   assert.doesNotMatch(knowledge.session("review").guidance,/Learn as you execute|Learn from conversations/);
+});
+
+test("a separate lookup finds what an earlier round learned, including categorized records and corrections", async t => {
+  const { knowledge:k, dataDir } = await instance(t);
+  await k.stageRouterMemory([{entry:"northstar.md",text:"> Northstar is the Mercury approvals service; open when checking approval history.\n\nSummary: PRIVATE_BODY_NORTHSTAR."}]);
+  const f = await categorizedFixture(k);
+  await k.stageRouterMemory([{entry:"categories/fixture/entries/rule.md",replace:"Old rule",text:"Orchard 发布审批记录 / 开发环境用法"}]);
+  const reopened = await openKnowledge(dataDir);
+  const direct = (await reopened.findMemoryHints("Mercury 有什么功能")).map(s => JSON.parse(s));
+  assert.equal(direct.length, 1);
+  assert.match(direct[0].path, /northstar\.md$/);
+  assert.doesNotMatch(JSON.stringify(direct), /PRIVATE_BODY/);
+  assert.match((await reopened.findMemoryHints("查一下 Orchard 发布审批记录")).join(), /categories.*rule\.md/);
+  assert.deepEqual(await reopened.findMemoryHints("今天过得怎么样"), []);
+  await reopened.stageRouterMemory([{entry:"northstar.md",replace:"Mercury approvals service",text:"Comet approvals service"}]);
+  assert.deepEqual(await reopened.findMemoryHints("Mercury 有什么功能"), []);
+  assert.match((await reopened.findMemoryHints("Comet 有什么功能")).join(), /northstar\.md/);
 });
