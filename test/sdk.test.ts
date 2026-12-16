@@ -1504,15 +1504,31 @@ test("Router commits intake once even when cold Lead startup fails", {timeout:65
   } finally {blocked.reject(new Error("End fixture"));await app.close();store.close();ledger.close();}
 });
 
-for (const [changedAfterReview,blocked,recovery] of [[false,false,false],[true,false,false],[false,true,false],[false,false,true]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked + " recovery=" + recovery, {timeout:45000}, async t => {
+for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"structured"],[false,false,false,"stop"],[false,false,false,"durable"],[true,false,false,undefined],[false,true,false,undefined],[false,false,true,undefined]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked + " recovery=" + recovery + (miss ? " " + miss : ""), {timeout:75000}, async t => {
   const candidate=blocked?"The current status could not be verified from the available signed fixture.":"Status is green from the signed fixture.";
-  const recall = !changedAfterReview && !blocked && !recovery;
+  const recall = !!miss;
+  let durableRetry = false, missed = 0;
   const learned = "Earlier measured value: signed fixture uses the green status.";
-  let memoryPath = "", routerSawHint = false, leadReadMemory = false;
+  let memoryPath = "", routerSawHint = false, leadReadMemory = false, missedFirstSend = false, sawStopReminder = false;
   let requested=false,reviewed=false,verdictReceived=false;
   const f=await fixture(t,request=>{
     const publication=preparedRouterSend(request, "toolu_owned_assign");
-    if(publication)return publication;
+    if (publication && miss==="durable" && !durableRetry) {
+      return {type:"tool_use",id:"toolu_missed_send_"+(++missed),name:"StructuredOutput",input:{action:"ignore"}};
+    }
+    if (publication && recall && !missedFirstSend && miss!=="durable") {
+      missedFirstSend = true;
+      if (miss==="stop") return {type:"text",text:"Done."};
+      return {type:"tool_use",id:"toolu_missed_send",name:"StructuredOutput",input:{action:"ignore"}};
+    }
+    if(publication) { if (JSON.stringify(request.messages.at(-1)).includes("Complete the native call now")) sawStopReminder = true; return publication; }
+    if (recall && !sawStopReminder && JSON.stringify(request.messages.at(-1)).includes("you have not called SendMessage for this assignment")) {
+      const pending = request.messages.flatMap((_,i) => preparedRouterSend({messages:request.messages.slice(0,i+1)}, "toolu_owned_assign") ?? []);
+      const original = pending.at(-1);
+      assert.ok(original,"the Stop hook preserves the original native packet");
+      sawStopReminder = true;
+      return original;
+    }
     const sys=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1)),all=JSON.stringify(request.messages);
     if(last.includes("Structured output provided successfully"))return {type:"text",text:"Verdict recorded."};
     if(sys.includes("You are a temporary reviewer")){
@@ -1592,9 +1608,21 @@ for (const [changedAfterReview,blocked,recovery] of [[false,false,false],[true,f
       assert.ok(await app.patrol(),"the ledger, not Router inbox, resumes the first assignment");
       assert.equal(await app.poll(),0);
     }else await app.poll();
+    if (miss==="durable") {
+      const task = ledger.tasks()[0]!;
+      assert.equal(missed,2,"only one immediate reminder");
+      assert.equal(task.interruption?.reason,"handoff-not-sent");
+      assert.equal(task.interruption?.unsentAssignment?.source.messageId,"owned");
+      assert.equal(await app.poll(),0,"the persisted source is never replayed to Router");
+      await app.waitForWork(); // let the receiver's own deadline expire
+      assert.equal(ledger.task(task.id)?.interruption?.reason,"handoff-not-sent","not a Lead cancellation");
+      durableRetry = true;
+      assert.ok(await app.patrol(),"find the unsent assignment on the original task");
+      assert.equal(ledger.tasks().length,1);
+    }
     await app.waitForWork();
     assert.ok(requested && reviewed && verdictReceived);
-    if (recall) assert.ok(routerSawHint && leadReadMemory, "a new task recalls a previously saved lesson through native Read");
+    if (recall) assert.ok(routerSawHint && leadReadMemory && (sawStopReminder || durableRetry), "the missed native dispatch is recovered before the Lead recalls an earlier lesson");
     const task=ledger.tasks()[0]!;
     assert.equal(task.work?.reviewOwner,"lead");
     if(recovery)assert.equal(task.id,"saved-study");

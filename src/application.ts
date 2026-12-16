@@ -8,7 +8,7 @@ import type { AssistanceRecipient, ControlCheck, ControlLookup, ControlLookupRes
 import { localReplyTo } from "./channels/values.ts";
 import { unavailableDeliveryChannelEventId, untrackedQueuedDetail, untrackedRunningDetail } from "./ledger/index.ts";
 import type { DueNotice, EstimateDue, FollowUp, Receipt, RecordedReceipt, SourceRef, Task, TaskLedger, WorkArtifact } from "./ledger/index.ts";
-import { deliveryFulfillsRequest, type AuthorizationHandoff, type ResultDelivery, type WorkProgressRequest } from "./ledger/types.ts";
+import { deliveryFulfillsRequest, type AuthorizationHandoff, type ResultDelivery, type UnsentLeadAssignment, type WorkProgressRequest } from "./ledger/types.ts";
 import { RoleRunError, roleInterruption, finishRoleRun, nativePeerWaitMs, openRoleRunner, runRole } from "./role-runner.ts";
 import { observeSdkEvents } from "./console/index.ts";
 import { windowCategories } from "./console/context-window.ts";
@@ -398,7 +398,7 @@ const batchObjective =
 type WorkObservation = { sessionId: string; observedAt: string; excerpt: string };
 type PeerHandoff = { taskId?: string; sessionId: string; from?: "control" | "work" | "review" };
 type InTurnReview = { receiver:string; lead:string; request:string; response:string; candidate?:string; received?:string; returned?:boolean; peerVerdict?:string; replyOnly?:boolean; ready?:Promise<void> };
-type PassiveThreadPeer = { reference:string; ready:(onSending?:()=>void)=>void; onReceived:(body:string)=>void; waitMs?:number; readyFirst?:boolean };
+type PassiveThreadPeer = { reference:string; ready:(onSending?:()=>void, onWait?:()=>void)=>void; onReceived:(body:string)=>void; waitMs?:number; readyFirst?:boolean };
 function outwardDraft(body: string, fixedCurrent = false): {candidate:string;route?:string} | undefined {
   const text=body.trim();
   if (!text) return;
@@ -409,13 +409,14 @@ function outwardDraft(body: string, fixedCurrent = false): {candidate:string;rou
     if (typeof candidate==="string" && candidate.trim()) return {candidate,route:value.route};
   } catch {}
 }
-type NativeInquiry = {reference:string; recipient:string; routerSessionId?:string; ready:(onSending?:()=>void)=>void; received:()=>void; committed?:()=>void; isRecovery?:boolean; signal:AbortController};
+type NativeInquiry = {reference:string; recipient:string; routerSessionId?:string; ready:(onSending?:()=>void, onWait?:()=>void)=>void; received:()=>void; committed?:()=>void; unsentAssignment?:()=>UnsentLeadAssignment|undefined; isRecovery?:boolean; signal:AbortController};
 const nativeLeadActions = ["work","task_message","task_verify","task_progress"] as const;
 function matchesAssignment(value:unknown, expected:object):boolean {
   if (!value || typeof value!=="object") return false;
   const actual=value as Record<string,unknown>, packet=expected as Record<string,unknown>;
   return ["action","taskId","question","instruction","scheduleId"].every(key=>actual[key]===packet[key]);
 }
+type RouterPublication = { attempted: () => boolean; reminded: boolean; structured: boolean; taskId?: string; traceId: string };
 type RouterIntake = {reference:string; accepting:(data:unknown,routerSessionId?:string)=>Promise<boolean>};
 
 type NativeThreadSend = { to: string; reference: string; sessionId: string; beginSend?: () => boolean };
@@ -454,6 +455,7 @@ export class CCApplication {
   readonly #liveWork = new Map<string, { name: string; runner: ReturnType<typeof openRoleRunner>; onSupplement?: (entry: InboxEntry) => void }>();
   #routerIntakes = new Map<string, RouterIntake>();
   #residentRelay?: ResidentRelay;
+  #residentPublication?: RouterPublication;
   readonly #receipts: NonNullable<ConsoleSnapshot["receipts"]>[number][] = [];
   #routerId?: string;
   #router?: ReturnType<typeof openRoleRunner>;
@@ -1012,6 +1014,18 @@ export class CCApplication {
   async #applyPatrol(notice: DueNotice, at?: string): Promise<DueNotice | undefined> {
     if (!this.#available()) return;
     const task = notice.taskId ? this.ledger.task(notice.taskId) : undefined;
+    if (!this.#options.run && task && notice.kind==="interruption" &&
+        task.interruption?.unsentAssignment && this.ledger.currentDueTask(notice)) {
+      const pending = task.interruption.unsentAssignment;
+      const entry = this.channels.store.message(pending.source.channel,pending.source.conversationId,pending.source.messageId,true);
+      if (!entry || entry.disposition || entry.message.revision !== pending.revision) {
+        this.ledger.suspendDue(notice,"no-progress");
+        return notice;
+      }
+      const sent = await this.#dispatchDueLead(notice,task,{action:"work",instruction:pending.instruction},entry.message.text,entry);
+      if (!sent && this.ledger.currentDueTask(notice)) this.#stopUnchangedPatrol(notice,task);
+      return notice;
+    }
     if (!this.#options.run && task && notice.kind==="interruption" && task.interruption?.detail==="peer-not-received" &&
         !task.work && task.source && !task.operationGoal && this.ledger.currentDueTask(notice)) {
       const original=this.channels.store.message(task.source.channel,task.source.conversationId,task.source.messageId,true);
@@ -1674,7 +1688,7 @@ export class CCApplication {
     const signal=new AbortController(), ready=Promise.withResolvers<boolean>();
     const routerSessionId=this.#routerId;
     const key=recipient+"\u0000"+reference;
-    let sent=false, received=false, running:Promise<unknown>|undefined, finished=false, onSending:(()=>void)|undefined;
+    let sent=false, received=false, running:Promise<unknown>|undefined, finished=false, senderFinished=false, onSending:(()=>void)|undefined, onWait:(()=>void)|undefined;
     const markReceived=()=>{received=true;};
     const [memoryLookupHints, sharedMemoryIndex] = await this.#memoryContext([entry.message.text, task?.title, decision.title]);
     const packet={...decision,taskId:task?.id??decision.taskId,question:entry.message.text,
@@ -1698,7 +1712,7 @@ export class CCApplication {
           if (sent || !matchesAssignment(data,packet) || this.#liveWork.get(task.id)!==live || !reservation.beginSend()) return false;
           sent=true;return true;
         }});
-        try { await this.#publishReadyLead(recipient,reference,packet,traceId,task.id); }
+        try { await this.#publishReadyLead(recipient,reference,packet,traceId,()=>sent,task.id); }
         finally {if(!sent)reservation.releaseUnsent();}
         if (sent && !received) {
           const settle=()=>{ if(!received && this.#available() && this.channels.store.currentControlSource(entry.sequence)) {
@@ -1709,8 +1723,9 @@ export class CCApplication {
         }
         return sent;
       }
-      const incoming:NativeInquiry={recipient,reference,signal,routerSessionId,ready:arm=>{onSending=arm;ready.resolve(true);},received:markReceived,
-        ...(decision.action==="work"&&{committed:()=>this.channels.acknowledge([entry.sequence])})};
+      const incoming:NativeInquiry={recipient,reference,signal,routerSessionId,ready:(arm,wait)=>{onSending=arm;onWait=wait;ready.resolve(true);},received:markReceived,
+        ...(decision.action==="work"&&{committed:()=>this.channels.acknowledge([entry.sequence]),
+          unsentAssignment:()=>senderFinished&&!sent ? {source,revision:entry.message.revision,instruction:decision.instruction??entry.message.text} : undefined})};
       if (decision.action==="work") running=this.#applyDecision(entry,[...candidates],decision,undefined,incoming);
       else if (task && decision.action==="task_message") running=this.#finishLeadMessage(task.id,entry,undefined,incoming);
       else if (task) running=this.#trackWork(task.id,async()=>{
@@ -1729,11 +1744,21 @@ export class CCApplication {
         onSending?.();sent=true;return true;
       }});
       this.#event("lead.ready","Original Lead is ready for native SendMessage","work",task?.id??operation,undefined,{traceId});
-      await this.#publishReadyLead(recipient,reference,packet,traceId,task?.id);
+      try { await this.#publishReadyLead(recipient,reference,packet,traceId,()=>sent,task?.id); }
+      finally { senderFinished = true; }
       return sent;
     } finally {
       this.#routerIntakes.delete(key);
-      if(!sent)signal.abort();
+      if (!sent) {
+        if (senderFinished && onWait) {
+          const active = decision.action === "work" && this.ledger.task(task?.id??operation);
+          if (active && active.phase==="running" && !active.candidateEventId) {
+            this.ledger.record(active.id,{kind:"interrupted",reason:"handoff-not-sent",detail:"router-handoff-not-sent",
+              unsentAssignment:{source,revision:entry.message.revision,instruction:decision.instruction??entry.message.text}});
+          }
+          onWait(); // no cancellation of an already ready Lead; its native wait owns release
+        } else if (!onWait) signal.abort(); // receiver never became ready
+      }
       if(!running)this.#nativeInquiries.delete(entry.sequence);
     }
   }
@@ -1744,22 +1769,42 @@ export class CCApplication {
     finally{clearTimeout(timer);}
   }
 
-  #publishReadyLead(recipient:string,reference:string,packet:object,traceId:string,taskId?:string) {
-    return this.#askRouter({objective:"Publish the already decided task assignment to its ready Lead. Use native SendMessage exactly once with the supplied recipient and packet; do not re-decide, start a session, send an external reply, or call ListAgents. Then return ignore.",
-      message:JSON.stringify({to:recipient,message:reference+"\n"+JSON.stringify(packet)})},undefined,{taskId,traceId});
+  async #publishReadyLead(recipient:string,reference:string,packet:object,traceId:string,attempted:()=>boolean,taskId?:string) {
+    const publication: RouterPublication = {attempted, reminded:false, structured:false, taskId, traceId};
+    const turn = {objective:"Publish the already decided task assignment to its ready Lead. Use native SendMessage exactly once with the supplied recipient and packet; do not re-decide, start a session, send an external reply, or call ListAgents. Then return ignore.",
+      message:JSON.stringify({to:recipient,message:reference+"\n"+JSON.stringify(packet)})};
+    const scope = {taskId,traceId,publication};
+    const result = await this.#askRouter(turn,undefined,scope);
+    // StructuredOutput may end the SDK turn without running Stop. The same
+    // one-reminder budget covers both exits, and never resends an attempted call.
+    if (!this.#remindRouterToPublish(publication)) return result;
+    return this.#askRouter({...turn, objective:turn.objective + " You have not called SendMessage for this assignment. Complete the native call now."},undefined,scope);
   }
 
-  async #dispatchDueLead(notice: Extract<DueNotice,{kind:"schedule"|"interruption"}>, task: Pick<Task,"id"|"title">, decision:Decision, question?:string) {
+  #remindRouterToPublish(publication: RouterPublication) {
+    if (!this.#available() || publication.reminded || publication.attempted()) return false;
+    publication.reminded = true;
+    this.#event("router.handoff.reminded", "Router stopped without attempting the prepared native handoff",
+      "router", publication.taskId, undefined, {traceId:publication.traceId});
+    return true;
+  }
+
+  async #dispatchDueLead(notice: Extract<DueNotice,{kind:"schedule"|"interruption"}>, task: Pick<Task,"id"|"title">, decision:Decision, question?:string, continuedEntry?:InboxEntry) {
     const ref=randomUUID(),recipient="cc-scheduled-"+ref.replaceAll("-",""),reference="router-scheduled:"+ref;
     const key=recipient+"\u0000"+reference,signal=new AbortController(),ready=Promise.withResolvers<boolean>();
     const [memoryLookupHints, sharedMemoryIndex] = await this.#memoryContext([question, task.title, decision.instruction]);
     const packet={action:"work",taskId:task.id,scheduleId:notice.id,title:task.title,instruction:decision.instruction?.trim()||task.title,question,
+      ...(continuedEntry && {handoffContext:"Router did not send this specific assignment earlier. Its business work did not start. Continue the same task from this exact message, preserving earlier results."}),
       ...(sharedMemoryIndex && {sharedMemoryIndex}),
       ...(memoryLookupHints.length > 0 && {memoryLookupHints})};
-    let sent=false,received=false,finished=false,onSending:(()=>void)|undefined;
-    const running=this.#startWork(task,packet.instruction,undefined,undefined,notice.id,undefined,undefined,[],notice,undefined,[],undefined,{
-      recipient,reference,signal,routerSessionId:this.#routerId,ready:arm=>{onSending=arm;ready.resolve(true);},received:()=>{received=true;},
-      isRecovery:notice.kind==="interruption"
+    let sent=false,received=false,finished=false,senderFinished=false,onSending:(()=>void)|undefined,onWait:(()=>void)|undefined;
+    const attachments = continuedEntry && await this.#materialize(continuedEntry,task.id);
+    const running=this.#startWork(task,packet.instruction,undefined,attachments,notice.id,undefined,undefined,continuedEntry ? [continuedEntry] : [],notice,undefined,[],undefined,{
+      recipient,reference,signal,routerSessionId:this.#routerId,ready:(arm,wait)=>{onSending=arm;onWait=wait;ready.resolve(true);},received:()=>{received=true;},
+      isRecovery:notice.kind==="interruption",
+      ...(continuedEntry && {unsentAssignment:()=>senderFinished&&!sent ? {
+        source:sourceOf(continuedEntry), revision:continuedEntry.message.revision, instruction:packet.instruction
+      } : undefined})
     }).finally(()=>{finished=true;ready.resolve(false);});
     try {
       if (!await this.#waitLeadReady(ready.promise)) return false;
@@ -1768,11 +1813,15 @@ export class CCApplication {
         onSending?.();sent=true;return true;
       }});
       this.#event("lead.ready","Task Lead is ready for the saved assignment","work",task.id,undefined,{traceId:notice.id});
-      await this.#publishReadyLead(recipient,reference,packet,notice.id,task.id);
+      try { await this.#publishReadyLead(recipient,reference,packet,notice.id,()=>sent,task.id); }
+      finally { senderFinished = true; }
       return sent;
     } finally {
       this.#routerIntakes.delete(key);
-      if(!sent&&!received)signal.abort();
+      if (!sent && !received) {
+        if (senderFinished && onWait) onWait();
+        else if (!onWait) signal.abort(); // receiver never became ready
+      }
       void running.catch(()=>{});
     }
   }
@@ -2781,7 +2830,7 @@ export class CCApplication {
   }
 
   #askRouter<T extends Decision | RouterBatch = Decision>(turn: Turn, handoff?: PeerHandoff,
-    scope?: TraceScope & { relay?: ResidentRelay; reviewDisposition?: boolean; batchDecision?: boolean }, admittedAt?: number, batchMembers: readonly InboxEntry[] = []): Promise<T> {
+    scope?: TraceScope & { relay?: ResidentRelay; reviewDisposition?: boolean; batchDecision?: boolean; publication?: RouterPublication }, admittedAt?: number, batchMembers: readonly InboxEntry[] = []): Promise<T> {
     const next = this.#routerTurn.then(async () => {
       const startedAt = Date.now();
       const queueLabel = batchMembers.length ? "Router dequeued shared batch message" : "Router dequeued message";
@@ -2794,6 +2843,7 @@ export class CCApplication {
       this.#residentRelay = scope?.relay;
       try {
         await this.startRouter();
+        this.#residentPublication = scope?.publication;
         const result = await this.#role("router", turn, {
           traceId: scope?.traceId, resume: this.#routerId,
           // A resident SDK runner keeps the schema from its first invocation.
@@ -2805,7 +2855,7 @@ export class CCApplication {
         this.#routerId = result.sessionId;
         writeFileSync(join(this.#options.dataDir, "router-session"), this.#routerId);
         return (scope?.batchDecision ? result.output : singleRouterDecision(result.output)) as T;
-      } finally { this.#residentRelay = undefined; }
+      } finally { this.#residentRelay = undefined; this.#residentPublication = undefined; }
     });
     this.#routerTurn = next.catch(() => {});
     return next;
@@ -3113,10 +3163,18 @@ export class CCApplication {
         if (sessionId) this.ledger.record(task.id, { kind: "link-session", role: "work", sessionId });
         if (error instanceof RoleRunError && error.previousResult) persistWork(error.previousResult, false);
         const active = this.ledger.task(task.id);
-        if (active?.phase === "running" && (!active.candidateEventId || active.candidateEventId === workEventId))
-          this.ledger.record(task.id, { kind:"interrupted", sessionId, ...roleInterruption(error),
+        if (active?.phase === "running" && (!active.candidateEventId || active.candidateEventId === workEventId)) {
+          const unsentAssignment = nativeIncoming?.unsentAssignment?.();
+          if (unsentAssignment && active.interruption?.reason==="handoff-not-sent" &&
+              active.interruption.unsentAssignment?.source.messageId===unsentAssignment.source.messageId) return;
+          const interrupted = this.ledger.record(task.id, { kind:"interrupted", sessionId, ...roleInterruption(error),
             ...(nativeIncoming?.isRecovery && error instanceof RoleRunError && error.code==="peer-not-received" &&
-              {detail:"The one native startup recovery did not receive the original assignment."}) });
+              {detail:"The one native startup recovery did not receive the original assignment."}),
+            ...(unsentAssignment && {reason:"handoff-not-sent", detail:"router-handoff-not-sent", unsentAssignment}) });
+          if (unsentAssignment && nativeIncoming?.isRecovery && interrupted.interruption) {
+            this.ledger.suspendDue({id:"interruption:"+interrupted.interruption.eventId},"no-progress");
+          }
+        }
         throw error;
       }
       try {
@@ -4025,6 +4083,21 @@ export class CCApplication {
       };
       options.hooks = {
         ...options.hooks,
+        ...(role === "router" && { PreToolUse: [
+          ...(options.hooks?.PreToolUse ?? []),
+          {matcher:"^StructuredOutput$",hooks:[async event => {
+            if (event.hook_event_name==="PreToolUse" && this.#residentPublication) this.#residentPublication.structured = true;
+            return {};
+          }]}
+        ], Stop: [
+          ...(options.hooks?.Stop ?? []),
+          {hooks:[async event => {
+            const publication = this.#residentPublication;
+            if (event.hook_event_name !== "Stop" || event.stop_hook_active || !event.last_assistant_message?.trim() || !publication || publication.structured ||
+                !this.#remindRouterToPublish(publication)) return {};
+            return {decision:"block", reason:"The Lead is already ready, but you have not called SendMessage for this assignment. Use the exact to and message from the current publish turn now. Call SendMessage before returning ignore. Do not re-decide or send anything externally."};
+          }]}
+        ]}),
         ...(liveKey && { PreCompact: [{ hooks: [async () => { phase("compaction"); return {}; }] }, ...(options.hooks?.PreCompact ?? [])] }),
         PostToolUseFailure: [...(options.hooks?.PostToolUseFailure ?? []), ...diagnostics.hooks.PostToolUseFailure],
         StopFailure: [...(options.hooks?.StopFailure ?? []), ...diagnostics.hooks.StopFailure]
@@ -4157,7 +4230,7 @@ export class CCApplication {
         output = {sessionId:this.#routerId ?? this.#routerName(),output:undefined,text:"",usage:{inputTokens:0,outputTokens:0},durationMs:0};
       } else if (input.passivePeer) {
         const receiver=leadRunner ?? openRoleRunner(options);
-        const receive=()=>receiver.receivePeer(input.passivePeer!.reference,async(_publisher,progress)=>input.passivePeer!.ready(progress.submitted),observe,input.passivePeer!.waitMs??0,undefined,false,input.passivePeer!.readyFirst);
+        const receive=()=>receiver.receivePeer(input.passivePeer!.reference,async(_publisher,progress)=>input.passivePeer!.ready(progress.submitted,progress.ready),observe,input.passivePeer!.waitMs??0,undefined,false,input.passivePeer!.readyFirst);
         output=await finishRoleRun(receive,()=>role==="work"?receiver.closeAfterTurn():receiver.close(),onResult);
       } else if (input.controlTeam) {
         const receiver = openRoleRunner(options);

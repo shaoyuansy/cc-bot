@@ -848,7 +848,7 @@ export class TaskLedger {
         if (isTerminal(task)) throw new Error("Cannot interrupt a closed task");
         if (event.sessionId) this.#sameSession(task, "work", event.sessionId);
         task.interruption = { eventId: event.id, sessionId: event.sessionId, reason: event.reason,
-          detail: event.detail, at };
+          detail: event.detail, ...(event.unsentAssignment && {unsentAssignment:event.unsentAssignment}), at };
         return;
       case "resume":
         delete task.expectedAt;
