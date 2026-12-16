@@ -1652,7 +1652,7 @@ test("Router commits intake once even when cold Lead startup fails", {timeout:65
   } finally {blocked.reject(new Error("End fixture"));await app.close();store.close();ledger.close();}
 });
 
-for (const [changedAfterReview,blocked,recovery, miss,leadSelfCheck] of [[false,false,false,undefined,true],[false,false,false,"structured"],[false,false,false,"stop"],[false,false,false,"durable"],[true,false,false,undefined],[false,true,false,undefined],[false,false,true,undefined]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked + " recovery=" + recovery + (miss ? " " + miss : leadSelfCheck ? " self check still needs native Review" : ""), {timeout:75000}, async t => {
+for (const [changedAfterReview,blocked,recovery, miss,leadSelfCheck,closingNote] of [[false,false,false,undefined,false,true],[false,false,false,undefined,true],[false,false,false,"structured"],[false,false,false,"stop"],[false,false,false,"durable"],[true,false,false,undefined],[false,true,false,undefined],[false,false,true,undefined]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked + " recovery=" + recovery + (miss ? " " + miss : leadSelfCheck ? " self check still needs native Review" : closingNote ? " closing note" : ""), {timeout:75000}, async t => {
   const rewriteStyle = miss==="structured";
   let askedForExactReply=false;
   const candidate=blocked?"The current status could not be verified from the available signed fixture.":rewriteStyle
@@ -1668,7 +1668,7 @@ for (const [changedAfterReview,blocked,recovery, miss,leadSelfCheck] of [[false,
   let durableRetry = false, missed = 0;
   const learned = "Earlier measured value: signed fixture uses the green status.";
   let memoryPath = "", routerSawHint = false, leadReadMemory = false, missedFirstSend = false, sawStopReminder = false;
-  let requested=false,reviewed=false,verdictReceived=false;
+  let requested=false,reviewed=false,verdictReceived=false,normalHandoff=false;
   const f=await fixture(t,request=>{
     const publication=preparedRouterSend(request, "toolu_owned_assign");
     if (publication && miss==="durable" && !durableRetry) {
@@ -1763,7 +1763,16 @@ for (const [changedAfterReview,blocked,recovery, miss,leadSelfCheck] of [[false,
       const route=(sys+all).match(/Your Thread Review is available at (cc-review-[0-9a-f]+)/)?.[1];
       const reference=(sys+all).match(/(review-request:[0-9a-f-]+) on the first line/)?.[1];
       assert.ok(route&&reference,"The original user assignment advertises a peer address, not a second assignment");
-      if(last.includes("Accepted: scope and evidence match.")){verdictReceived=true;return {type:"text",text:changedAfterReview ? "A new, unreviewed result." : blocked ? candidate+"\n<lead-disposition>"+JSON.stringify({action:"close",instruction:"No independent status record available."})+"</lead-disposition>" : candidate};}
+      if(changedAfterReview&&last.includes("The closing note does not replace the reviewed result"))return {type:"text",text:"A new, unreviewed result."};
+      if(closingNote&&last.includes("The closing note does not replace the reviewed result")){
+        const address=/to=(cc-[a-f0-9]{12})/.exec(last)?.[1], ref=/first line (lead-dispatch:[a-f0-9-]+)/.exec(last)?.[1];
+        assert.ok(address&&ref);
+        normalHandoff=true;
+        return {type:"tool_use",name:"SendMessage",id:"toolu_normal_approved_handoff",input:{to:address,message:ref+"\n"+
+          JSON.stringify({text:finalReply,route:"original"}),summary:"Deliver the reviewed result to Router"}};
+      }
+      if(closingNote&&last.includes("toolu_normal_approved_handoff"))return {type:"text",text:"复核通过。"};
+      if(last.includes("Accepted: scope and evidence match.")){verdictReceived=true;return {type:"text",text:closingNote?"复核通过。":changedAfterReview ? "A new, unreviewed result." : blocked ? candidate+"\n<lead-disposition>"+JSON.stringify({action:"close",instruction:"No independent status record available."})+"</lead-disposition>" : candidate};}
       if(all.includes("toolu_owned_request"))return {type:"text",text:candidate};
       if(leadSelfCheck && !all.includes("A self-check or a conclusion is not a review handoff.")) return {type:"text",text:candidate+"\n<lead-verified>Direct fixture check.</lead-verified>"};
       requested=true;
@@ -1842,13 +1851,19 @@ for (const [changedAfterReview,blocked,recovery, miss,leadSelfCheck] of [[false,
     const task=ledger.tasks()[0]!;
     assert.equal(task.work?.reviewOwner,"lead");
     if(recovery)assert.equal(task.id,"saved-study");
-    assert.equal(task.review?.finalApproved,changedAfterReview?undefined:!blocked);
+    assert.equal(task.review?.finalApproved,changedAfterReview?undefined:!blocked,JSON.stringify({normalHandoff,phase:task.phase,work:task.work?.result,errors:app.snapshot().events?.filter(e=>e.kind==="tool.result"||e.kind==="role.complete"||e.kind==="router.delivery.received").slice(0,18).map(e=>[e.role,e.kind,e.state,e.code,e.failure]),recent:f.requests.slice(-6).map(r=>JSON.stringify(r.messages.at(-1)).slice(0,480))}));
     assert.equal(task.phase,changedAfterReview?"running":blocked?"closed":"delivered");
     assert.equal(sent.filter(text=>text===finalReply).length,changedAfterReview?0:1);
     if(rewriteStyle) {
       assert.ok(askedForExactReply);
       assert.equal(task.review?.requesterReply,finalReply);
       assert.ok(!sent.includes(candidate),"do not send the original after approval of the conversational rewrite");
+    }
+    if(closingNote){
+      assert.ok(normalHandoff&&app.snapshot().events?.some(e=>e.kind==="router.delivery.received"),"the Lead transfers the approved reply natively");
+      assert.equal(task.work?.result,candidate,"the closing note never replaces the submitted work");
+      assert.equal(task.review?.requesterReply,finalReply);
+      assert.ok(!ledger.events(task.id).some(e=>e.kind==="interrupted"),"normal delivery goes through without ledger recovery");
     }
     if(changedAfterReview)assert.equal(task.interruption?.reason,"unreviewed-result");
     if(blocked)assert.ok(task.closure?.reportReceiptId);
