@@ -1415,6 +1415,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
       assert.ok(ref&&lead&&all.includes(draft),"the reviewer receives the draft as a native peer message");
       sawDraft=true;
       assert.ok(!all.includes("roundMemory"), "private memory is not delivered to Review");
+      assert.ok(all.includes("Scoped evidence for the reply."),"the Lead provides private evidence to independent Review");
       if(kind==="native-verification"){
         assert.ok(request.tools?.some(tool=>tool.name==="Bash"),"verification reviewer can verify evidence independently");
         if(!all.includes("toolu_fixture_review_proof"))return {type:"tool_use",id:"toolu_fixture_review_proof",name:"Bash",
