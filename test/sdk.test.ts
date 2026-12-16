@@ -1382,12 +1382,12 @@ test("native outward review cannot approve a different draft than Lead selected"
   } finally {await app.close();store.close();ledger.close();}
 });
 
-for (const [kind,reviewAccepted] of [["progress",true],["progress",false],["task-message",true],["verification",true],["native-verification",true],["native-verification",false],["wrong-task-reply",true],["changed-reply",true]] as const)
+for (const [kind,reviewAccepted] of [["named-progress",true],["progress",true],["progress",false],["task-message",true],["verification",true],["native-verification",true],["native-verification",false],["wrong-task-reply",true],["changed-reply",true]] as const)
 test("native outward review returns directly to the original Lead turn: " + kind + " " + reviewAccepted, {timeout:45000}, async t => {
-  let question=kind==="native-verification"?"核实的结果呢":"Did the fixture sign in?", draft="The fixture signed in.", approved="The previous attempt signed in; the current account was not checked.";
+  let question=kind==="named-progress"?"请按「Fixture sign-in」任务记录，说下当时的结果。":kind==="native-verification"?"核实的结果呢":"Did the fixture sign in?", draft="The fixture signed in.", approved="The previous attempt signed in; the current account was not checked.";
   const reviewerHistoryLens:number[]=[], reviewerReferences:string[]=[];
   const verification=kind==="verification"||kind==="native-verification";
-  const inlineVerification=kind==="native-verification" && reviewAccepted;
+  const inlineVerification=(kind==="native-verification"||kind==="named-progress") && reviewAccepted;
   let inlineCalls=0, publicationTurns=0, leadYielded=false, inquiryNumber=1;
   let leadIdle=Promise.withResolvers<void>();
   const deliverable=reviewAccepted && kind!=="wrong-task-reply" && kind!=="changed-reply";
@@ -1489,7 +1489,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
       assert.ok(to&&reference,"the actual routing turn advertises a one-turn native path");
       inlineCalls++;
       return {type:"tool_use",id:"toolu_inline_router_inquiry_"+inlineCalls,name:"SendMessage",input:{to,message:reference+"\n"+JSON.stringify({
-        action:"task_verify",taskId:"native-progress-original"}),summary:"Ask the original Lead"}};
+        action:kind==="named-progress"?"task_progress":"task_verify",taskId:"native-progress-original"}),summary:"Ask the original Lead"}};
     }
     if (inlineVerification && last.includes("toolu_inline_router_inquiry"))
       return {type:"tool_use",id:"toolu_inline_router_done",name:"StructuredOutput",input:{action:"ignore"}};
@@ -1542,7 +1542,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
     ledger.createTask({id:"native-progress-original",title:"Fixture sign-in",source});
     if(verification)ledger.record("native-progress-original",{kind:"close",reason:"Original attempt ended."});
     const inbound=dingTalk?.message({type:"user_im_message_receive_group_all",conversation_id:"room",message_id:"progress",sender_open_dingtalk_id:"owner",create_time:Date.now(),content:question,quoted_message:{message_id:"original-request"}})
-      ?? {...source,messageId:"progress",replyTo:"original-request",senderId:"owner",kind:"message" as const,revision:"1",occurredAt:Date.now(),text:question};
+      ?? {...source,messageId:"progress",...(kind!=="named-progress"&&{replyTo:"original-request"}),senderId:"owner",kind:"message" as const,revision:"1",occurredAt:Date.now(),text:question};
     assert.equal(channels.receive(inbound),true);
     await app.poll();
     // The inbox is continuously polled in UAT while the original Lead waits for review.
@@ -1585,7 +1585,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
       const leadObserved=events.find(x=>x.kind==="lead.input.received");
       const leadResponse=events.filter(x=>x.kind==="model.response"&&x.role==="work").at(-1);
       assert.ok(leadAccepted&&leadObserved&&leadResponse);
-      assert.ok(Date.parse(leadObserved.at)-Date.parse(leadAccepted.at)>=70,"Lead input timing excludes delayed first model response");
+      assert.ok(Date.parse(leadObserved.at)-Date.parse(leadAccepted.at)>=(verification?70:0),"Lead input timing excludes delayed first model response");
       assert.ok(Date.parse(leadResponse.at)>=Date.parse(leadObserved.at));
       const submitted=events.find(x=>x.kind==="review.input.accepted");
       const observed=events.find(x=>x.kind==="review.input.received");
@@ -1593,6 +1593,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
       assert.ok(submitted&&observed&&response,JSON.stringify(events.filter(x=>x.role==="review").map(x=>[x.kind,x.at])));
       assert.ok(Date.parse(observed.at)-Date.parse(submitted.at)>=70,"native input timestamp excludes the deliberately delayed first model response");
       assert.ok(Date.parse(response.at)>=Date.parse(observed.at));
+      if(kind==="native-verification") {
       for (const [number,sender] of [[2,"owner"],[3,"another-requester"]] as const){
         inquiryNumber=number;
         question="Verification follow-up "+number+"?";
@@ -1613,6 +1614,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
       }
       assert.equal(reviewerReferences.length,3,"every inquiry uses a fresh native reply reference");
       assert.deepEqual(reviewerHistoryLens,[1,2,1],"same task and requester reuse Review; different requester starts clean");
+      }
     }
     assert.ok(!f.requests.some(r=>JSON.stringify(r.messages).includes("Speak directly to your teammate from this original session.")));
   } finally {await app.close();store.close();ledger.close();}

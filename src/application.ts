@@ -175,7 +175,7 @@ const controlTargetSchema = {
   additionalProperties: false
 };
 
-type RouteContext = { candidates: Task[]; exact: Task[]; quote: Task[]; assistanceTask?: Task; operatorOperation?: Task; accountContinuation?: Task; turn: Turn };
+type RouteContext = { candidates: Task[]; exact: Task[]; quote: Task[]; named?: Task; assistanceTask?: Task; operatorOperation?: Task; accountContinuation?: Task; turn: Turn };
 
 type QueuedBatchWork = { task: Task; requests: { entry: InboxEntry; instruction: string }[] };
 
@@ -1743,6 +1743,9 @@ export class CCApplication {
     const accountHistory = accountRequest ? this.#accountHistory(entry) : [];
     const history = [...this.#sourceHistory(entry, accountHistory), ...quotedHistory];
     const query = normalized(text);
+    const namedTitles=new Set([...text.matchAll(/[「『《“]([^」』》”\r\n]+)[」』》”]/gu)].map(match=>normalized(match[1]!)));
+    const locallyNamed=this.ledger.tasksInScope(source).filter(task=>namedTitles.has(normalized(task.title)));
+    const named=locallyNamed.length===1 ? locallyNamed[0] : undefined;
     const keywords = /[a-z0-9_-]{2,}|[\p{Script=Han}]{2}/gu;
     const directTerms = [...new Set(query.match(keywords) ?? [])];
     const requestIds = new Set(directTerms);
@@ -1767,17 +1770,19 @@ export class CCApplication {
         !exact.length && !quote.length && (accountScores[0]?.score ?? 0) >= 2 &&
         accountScores[0]!.score > (accountScores[1]?.score ?? 0) ? accountScores[0]!.task : undefined)
       : undefined;
-    const candidates = [...new Map([...(assistanceTask ? [assistanceTask] : []), ...exact, ...quote, ...candidatesByTitle].map(task => [task.id, task])).values()];
+    const candidates = [...new Map([...(assistanceTask ? [assistanceTask] : []), ...exact, ...quote, ...(named?[named]:[]), ...candidatesByTitle].map(task => [task.id, task])).values()];
     const recipients = this.#recipientEvidence([source, ...(quoteSource ? [quoteSource] : []),
       ...candidates.filter(task => local.has(task.id)).flatMap(task => task.sources)]);
     const turn: Turn = { objective: explicit ? "Process a supplement entered on this existing task's Work page." : "Understand and process this channel message.", message: text, history: [...history, ...this.#nearbyExchange(entry)], attachments,
       evidence: [...(explicit ? ["The console operator selected this task for the supplement: " + explicit.id] : []), ...candidates.map(task => this.#controlEvidence(task, source,
         exact.some(item => item.id === task.id), quote.some(item => item.id === task.id))),
+        ...(named ? ["The requester explicitly names this single task in this conversation: "+named.id+
+          ". For a question about what it found, choose task_progress and let its original Lead answer from the result. For a fresh check choose task_verify. Do not synthesize the answer in Router."] : []),
         ...(assistanceTask ? ["The named recipient explicitly replied to this Bot assistance request. Its original task is " + assistanceTask.id + ". If the reply supplies requested facts or a usable next step, choose work for that task. For a courtesy-only reply, leave it waiting. Do not create another task or promise another start/check-in."] : []),
         ...(accountRequest && !accountContinuation ? ["The current message requests a login with the requester’s own account. Use earlier same-sender messages to identify the service or ask which service they mean; do not reject the account generically."] : []),
       ...(candidates.some(task => task.work?.permissionDenials?.length) ? [workPermissionEvidence] : []),
         requestReference(entry), this.#replyFacts(entry), ...recipients, ...this.#outboundEvidence(source, localReplyTo(entry.message))] };
-    return { candidates, exact, quote, assistanceTask, operatorOperation: explicit?.operationGoal ? explicit : undefined, accountContinuation, turn };
+    return { candidates, exact, quote, named, assistanceTask, operatorOperation: explicit?.operationGoal ? explicit : undefined, accountContinuation, turn };
   }
 
   async #planBatch(batch: readonly InboxEntry[], context: readonly RouteContext[]): Promise<Map<number, Decision>> {
@@ -2024,7 +2029,7 @@ export class CCApplication {
 
   async #routeEntry(entry: InboxEntry, planned?: Decision, started?: ReadonlySet<string>,
     context = this.#routeContext(entry), workBatch?: Map<string, QueuedBatchWork>) {
-    const { candidates, exact, quote, assistanceTask, operatorOperation, accountContinuation, turn } = context;
+    const { candidates, exact, quote, named, assistanceTask, operatorOperation, accountContinuation, turn } = context;
     const traceId = traceOf(entry);
     // Selecting the task in its authenticated Work page already establishes its owner.
     // The Lead interprets the new input; Router does not re-decide or refuse for it.
@@ -2046,7 +2051,8 @@ export class CCApplication {
       ? candidates.filter(task=>!this.#inFlight.has(task.id) && !this.#liveWork.has(task.id) &&
           task.sources.some(source=>inConversation(source,sourceOf(entry)))) : [];
     const quotedIdle=quote.length===1?idleCandidates.find(task=>task.id===quote[0]!.id):undefined;
-    const scopedIdle=quotedIdle??(exact.length===1?idleCandidates.find(task=>task.id===exact[0]!.id):undefined);
+    const scopedIdle=quotedIdle??(exact.length===1?idleCandidates.find(task=>task.id===exact[0]!.id):undefined)??
+      (!quote.length && !exact.length && named ? idleCandidates.find(task=>task.id===named.id) : undefined);
     const inline=scopedIdle?await this.#inlineInquiry(entry,scopedIdle,traceId):undefined;
     const routingTurn=inline?{...turn,evidence:[...(turn.evidence??[]),
       "For task_progress or task_verify on this task ID in the current conversation: "+inline.taskId+
@@ -2083,11 +2089,14 @@ export class CCApplication {
     // Lead's recorded findings. The Lead still decides what the question means.
     const asksForTaskStatus = /[?？]/u.test(entry.message.text) &&
       /(?:没有|了吗|进展|状态|结果|status|progress|done|finished)/iu.test(entry.message.text);
+    const asksForRecordedFinding = /(?:按|根据|依据).{0,72}(?:记录|原结论)|(?:刚才|之前|当时).{0,12}(?:查到|结论|结果)/u.test(entry.message.text) ||
+      /\b(?:from|based on) (?:the )?(?:record|previous result)\b/iu.test(entry.message.text);
+    const answerLead=quote.length===1?quote[0]:!quote.length && !exact.length && asksForRecordedFinding?named:undefined;
     if (!this.#options.run && !assistanceTask &&
-        (decision.action==="reply" || decision.action==="task_message" && asksForTaskStatus) && quote.length===1 &&
-        quote[0]?.sessions.work && quote[0].sources.some(ref=>inConversation(ref,sourceOf(entry))) &&
-        (!decision.taskId || decision.taskId===quote[0].id)) {
-      decision={action:"task_progress",taskId:quote[0].id};
+        (decision.action==="reply" || decision.action==="task_message" && (asksForTaskStatus || asksForRecordedFinding)) &&
+        answerLead?.sessions.work && answerLead.sources.some(ref=>inConversation(ref,sourceOf(entry))) &&
+        (!decision.taskId || decision.taskId===answerLead.id)) {
+      decision={action:"task_progress",taskId:answerLead.id};
     }
     if (assistanceTask && decision.action !== "ignore") {
       // An exact reply from the notified recipient already has a task; the Router
