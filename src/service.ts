@@ -57,6 +57,7 @@ export async function startService(options: ServiceOptions) {
     dataDir, workspace, channels, ledger, abortController: stop, model: options.model, env: options.env, run: options.run, eventHistory, modelForRole: modelSettings.forRole,
     stageRouterMemory: knowledge.stageRouterMemory,
     findMemoryHints: knowledge.findMemoryHints,
+    readMemoryIndex: knowledge.readMemoryIndex,
     resources: async role => {
       const { indexPaths, guidance, hooks, ...sdk } = knowledge.session(role);
       const custom = role === "router" || role === "work"

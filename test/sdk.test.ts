@@ -1527,6 +1527,8 @@ for (const [changedAfterReview,blocked,recovery] of [[false,false,false],[true,f
     if(sys.includes("You are Work")){
       if (recall && !all.includes("toolu_recall_memory")) {
         assert.match(last,/memoryLookupHints/);
+        assert.match(last,/sharedMemoryIndex.*Unrelated Lotus category/s);
+        assert.ok(!last.includes("LOTUS_SECONDARY_ONLY"), "secondary indexes are not inlined");
         assert.match(last,/signed-status\.md/);
         assert.ok(!last.includes(learned), "the handoff does not inline a memory body");
         return {type:"tool_use",id:"toolu_recall_memory",name:"Read",input:{file_path:memoryPath}};
@@ -1549,6 +1551,8 @@ for (const [changedAfterReview,blocked,recovery] of [[false,false,false],[true,f
     if(last.includes("toolu_owned_assign"))return {type:"tool_use",id:"toolu_owned_assigned",name:"StructuredOutput",input:{action:"ignore"}};
     if (recall) {
       assert.match(last,/memory_lookup_hints/);
+      assert.match(last,/shared_memory_index.*Unrelated Lotus category/s);
+      assert.ok(!last.includes("LOTUS_SECONDARY_ONLY"));
       assert.ok(!last.includes(learned));
       routerSawHint = true;
     }
@@ -1566,7 +1570,14 @@ for (const [changedAfterReview,blocked,recovery] of [[false,false,false],[true,f
   const knowledge=await openKnowledge(f.dataDir);
   memoryPath=join(knowledge.memoryEntriesDir,"signed-status.md");
   if (recall) await knowledge.stageRouterMemory([{entry:"signed-status.md",text:"> Signed status fixture used to verify the signed service result.\n\nSummary: "+learned}]);
-  const app=new CCApplication({...f,channels,ledger,findMemoryHints:knowledge.findMemoryHints});
+  if (recall) {
+    const category = join(knowledge.memoryDir,"categories","lotus","entries");
+    await mkdir(category,{recursive:true});
+    await writeFile(join(category,"rule.md"),"> Lotus rule\n\nSummary: Largely unrelated.");
+    await writeFile(join(knowledge.memoryEntriesDir,"lotus.md"),"# Unrelated Lotus category\n\n- [LOTUS_SECONDARY_ONLY](<../categories/lotus/entries/rule.md>)\n");
+    await knowledge.refreshIndexes();
+  }
+  const app=new CCApplication({...f,channels,ledger,findMemoryHints:knowledge.findMemoryHints,readMemoryIndex:knowledge.readMemoryIndex});
   try{
     channels.receive({channel:"fixture",conversationId:"room",messageId:"owned",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:"Verify the signed status."});
     if(recovery){
