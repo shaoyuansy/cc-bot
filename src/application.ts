@@ -3120,13 +3120,15 @@ export class CCApplication {
           const team:InTurnReview = peerReview={receiver:"cc-review-"+suffix,lead:nativeIncoming?.recipient ?? "cc-lead-"+suffix,request:"review-request:"+workEventId,response:"review-verdict:"+workEventId};
           const ready=Promise.withResolvers<void>();
           team.ready=ready.promise;
+          const needsOutwardText=!!current.source && current.resultDelivery?.kind!=="artifact";
           reviewAbort=new AbortController();
           reviewResult=this.#role("review", {objective:"Wait for the Lead to ask for review through native SendMessage.",message:"No task assignment has been made."}, {
             taskId: task.id, traceId, resume:current.sessions.review, sessionName:team.receiver, publisher:reviewAbort,
+            ...(needsOutwardText && {outwardVerdict:{to:team.lead,reference:team.response}}),
             passivePeer:{reference:team.request,ready:()=>ready.resolve(),onReceived:body=>{team.received=body;}},
             guidance: reviewGuide + " The Lead chooses when to ask. Review the exact candidate in the native request, not an earlier result. Task requirement: " + carriedRequirements.join("\n") +
-              " Verify the concrete tool output and the outward wording; a successful invocation alone proves neither. If the facts are right but the wording needs work, set requesterReply to the natural, ready-to-send rewrite. When marking finalApproved true, the exact requesterReply (or the unchanged candidate if requesterReply is omitted) must be ready to send. If the result reveals a verified workflow or reusable configuration location that is not already remembered, propose one minimal memoryChanges entry with the method and when it applies, not a credential value or a claim that a login stays active. Before ending your turn, call SendMessage to " + team.lead +
-              " with " + team.response + " on the first line, then a JSON verdict with accepted, finalApproved, reason and optional requesterReply, verifiedOperation or memoryChanges. finalApproved is true only when the whole task and outward reply are ready. Send the verdict even when rejected; this native message is the only verdict. Finish after SendMessage succeeds."
+              " Verify the concrete tool output and the outward wording; a successful invocation alone proves neither. If the facts are right but the wording needs work, set requesterReply to the natural, ready-to-send rewrite. When marking finalApproved true for a text delivery, always put the exact sendable text in requesterReply, even if the draft needed no changes. A verdict about the work alone does not approve an outward message. If the result reveals a verified workflow or reusable configuration location that is not already remembered, propose one minimal memoryChanges entry with the method and when it applies, not a credential value or a claim that a login stays active. Before ending your turn, call SendMessage to " + team.lead +
+              " with " + team.response + " on the first line, then a JSON verdict with accepted, finalApproved, reason and requesterReply when approving a text delivery; verifiedOperation and memoryChanges are optional. Use the same review to fix any feedback about the verdict. Send the verdict even when rejected; this native message is the only verdict. Finish after SendMessage succeeds."
           }).catch(()=>undefined).finally(ready.resolve);
         }
         workResult = await this.#role("work", {
@@ -3225,14 +3227,16 @@ export class CCApplication {
             let verdict: (RouterMemory & {accepted?:boolean; reason?:string; finalApproved?:boolean; requesterReply?:string; verifiedOperation?:{receiptId:string;nextStep:string}}) | undefined;
             try { if (peerReview.peerVerdict) verdict=JSON.parse(peerReview.peerVerdict.slice(peerReview.response.length+1)); } catch {}
             const latest = this.ledger.task(task.id);
-            if (latest?.candidateEventId === workEventId && latest.requirementEventId === current.requirementEventId && result && verdict?.accepted === true && typeof verdict.finalApproved === "boolean") {
+            const approvedText=typeof verdict?.requesterReply==="string" ? requesterReadyText(verdict.requesterReply) : "";
+            const missingPublicText=latest?.source && latest.resultDelivery?.kind!=="artifact" && verdict?.finalApproved===true && !approvedText;
+            if (latest?.candidateEventId === workEventId && latest.requirementEventId === current.requirementEventId && result && verdict?.accepted === true && typeof verdict.finalApproved === "boolean" && !missingPublicText) {
               const requirements=id([latest.requirementEventId ?? "", ...[...(latest.source ? [latest.source] : []), ...(latest.requirementSources ?? [])].map(ref=>JSON.stringify([ref,
                 this.channels.store.message(ref.channel,ref.conversationId,ref.messageId,true)?.message.revision ?? null]))]);
               this.ledger.record(task.id,{kind:"link-session",role:"review",sessionId:result.sessionId});
               const verification=latest.operationGoal && !latest.work?.operation && verdict.verifiedOperation
                 ? operationCheckpoint({...verdict.verifiedOperation,stage:"verified",nextOwner:"none"},latest.work?.toolReceipts ?? []) : undefined;
               const updated=this.ledger.record(task.id,{kind:"review",sessionId:result.sessionId,workEventId,requirements,accepted:true,finalApproved:verdict.finalApproved,reason:verdict.reason,verification,
-                requesterReply:verdict.requesterReply && requesterReadyText(verdict.requesterReply)});
+                requesterReply:approvedText || undefined});
               const disposition=singleRouterDecision(workCompletion(workResult.text,false).leadDisposition);
               if (verdict.finalApproved===false && updated.review?.eventId && disposition &&
                   (disposition.action==="close" || disposition.action==="follow_up" && disposition.followUp)) {
@@ -3948,7 +3952,7 @@ export class CCApplication {
 
   #failureDiagnostics = new Map<Role, ReturnType<typeof createSdkFailureDiagnostics>>();
 
-  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; readAttachments?: boolean; replyReview?: boolean; exactReplyDraft?: string; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam; threadSend?: NativeThreadSend; inTurnReview?: InTurnReview; passivePeer?: PassiveThreadPeer; nativeReplyPeer?: boolean; liveVerification?: boolean; ledgerReminder?: boolean } = {}): Promise<RoleResult> {
+  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; readAttachments?: boolean; replyReview?: boolean; exactReplyDraft?: string; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam; threadSend?: NativeThreadSend; inTurnReview?: InTurnReview; outwardVerdict?: {to:string;reference:string}; passivePeer?: PassiveThreadPeer; nativeReplyPeer?: boolean; liveVerification?: boolean; ledgerReminder?: boolean } = {}): Promise<RoleResult> {
     if (role==="work" && !this.#options.run && !input.passivePeer && !input.ledgerReminder)
       throw new RoleRunError("native-lead-input-missing");
 
@@ -4009,7 +4013,7 @@ export class CCApplication {
       let dispatchToolUseId: string | undefined, dispatchIntentSubmitted = false;
       const askedRouter = new Set<string>();
       let leadRunner: ReturnType<typeof openRoleRunner> | undefined;
-      const relayHooks: RoleRunOptions["hooks"] = input.inTurnReview || input.threadSend?.beginSend || input.relay || input.supplementRelay || input.controlPeer || input.dispatchIntent || role === "router" ? { ...resources?.hooks, PreToolUse: [...(resources?.hooks?.PreToolUse ?? []), { matcher: "^SendMessage$", hooks: [async event => {
+      const relayHooks: RoleRunOptions["hooks"] = input.inTurnReview || input.outwardVerdict || input.threadSend?.beginSend || input.relay || input.supplementRelay || input.controlPeer || input.dispatchIntent || role === "router" ? { ...resources?.hooks, PreToolUse: [...(resources?.hooks?.PreToolUse ?? []), { matcher: "^SendMessage$", hooks: [async event => {
           if (event.hook_event_name !== "PreToolUse") return {};
           const nativeIntent = input.dispatchIntent;
           const requested = event.tool_input as {to?: string; message?: string} | null;
@@ -4032,6 +4036,15 @@ export class CCApplication {
               if (reservation?.beginSend()) askedRouter.add(reference);
             }
             return {};
+          }
+          const outwardVerdict=input.outwardVerdict;
+          if (outwardVerdict && requested?.to===outwardVerdict.to && requested.message?.startsWith(outwardVerdict.reference+"\n")) {
+            try {
+              const verdict=JSON.parse(requested.message.slice(outwardVerdict.reference.length+1));
+              if (verdict?.accepted===true && verdict.finalApproved===true &&
+                  (typeof verdict.requesterReply!=="string" || !requesterReadyText(verdict.requesterReply)))
+                return {decision:"block",reason:"The work can be approved, but the final verdict needs the exact requester-facing text. Add requesterReply and send this verdict again in this review; do not reopen the work."};
+            } catch { /* Existing native verdict parsing handles malformed values. */ }
           }
           const team=input.inTurnReview;
           if (team && requested?.to===team.receiver && requested.message?.startsWith(team.request+"\n")) {

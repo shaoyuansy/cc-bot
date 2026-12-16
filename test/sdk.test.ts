@@ -1524,6 +1524,7 @@ test("Router commits intake once even when cold Lead startup fails", {timeout:65
 
 for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"structured"],[false,false,false,"stop"],[false,false,false,"durable"],[true,false,false,undefined],[false,true,false,undefined],[false,false,true,undefined]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked + " recovery=" + recovery + (miss ? " " + miss : ""), {timeout:75000}, async t => {
   const rewriteStyle = miss==="structured";
+  let askedForExactReply=false;
   const candidate=blocked?"The current status could not be verified from the available signed fixture.":rewriteStyle
     ? "已记录并回读确认发布记录入口，已区分入口信息与既往验证过的范围；本次未重复部署。"
     : "Status is green from the signed fixture.";
@@ -1580,12 +1581,16 @@ for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"s
     if(sys.includes("You are a temporary reviewer")){
       if(last.includes("toolu_owned_verdict"))return {type:"text",text:"Verdict sent."};
       assert.ok(!request.tools?.some(tool=>tool.name==="StructuredOutput"));
-      const reference=last.match(/review-request:([0-9a-f-]+)/)?.[1];
+      const reference=all.match(/review-request:([0-9a-f-]+)/)?.[1];
       const lead=sys.match(/SendMessage to (cc-(?:lead|inquiry|scheduled)-[0-9a-f]+)/)?.[1];
-      assert.ok(reference && lead && last.includes(candidate),"Review receives the original Lead's candidate through the SDK");
+      assert.ok(reference && lead && all.includes(candidate),"Review receives the original Lead's candidate through the SDK");
       if (rewriteStyle) {
         assert.match(sys,/Rewrite report-like wording directly/);
-        assert.match(sys,/exact requesterReply/);
+        assert.match(sys,/always put the exact sendable text in requesterReply/);
+        if (!all.includes("toolu_owned_bare_approval")) return {type:"tool_use",id:"toolu_owned_bare_approval",name:"SendMessage",
+          input:{to:lead,message:"review-verdict:"+reference+"\n"+JSON.stringify({accepted:true,finalApproved:true,reason:"The result is correct."}),summary:"Incomplete approval without the reply"}};
+        askedForExactReply=last.includes("the final verdict needs the exact requester-facing text");
+        assert.ok(askedForExactReply,"the same Review must provide the actual outward text before its verdict goes to the Lead");
       }
       reviewed=true;
       return {type:"tool_use",id:"toolu_owned_verdict",name:"SendMessage",input:{to:lead,message:"review-verdict:"+reference+"\n"+JSON.stringify({accepted:true,finalApproved:!blocked,reason:"Accepted: scope and evidence match.",requesterReply:finalReply}),summary:"Independent verdict"}};
@@ -1710,6 +1715,7 @@ for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"s
     assert.equal(task.phase,changedAfterReview?"running":blocked?"closed":"delivered");
     assert.equal(sent.filter(text=>text===finalReply).length,changedAfterReview?0:1);
     if(rewriteStyle) {
+      assert.ok(askedForExactReply);
       assert.equal(task.review?.requesterReply,finalReply);
       assert.ok(!sent.includes(candidate),"do not send the original after approval of the conversational rewrite");
     }
