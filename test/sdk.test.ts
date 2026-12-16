@@ -1388,7 +1388,8 @@ test("native outward review returns directly to the original Lead turn: " + kind
   const verdict={accepted:reviewAccepted,text:reviewAccepted?approved:"",reason:"Distinguish the historical attempt from the current account."};
   const verification=kind==="verification"||kind==="native-verification";
   const inlineVerification=kind==="native-verification" && reviewAccepted;
-  let inlineCalls=0, publicationTurns=0;
+  let inlineCalls=0, publicationTurns=0, leadYielded=false;
+  const leadIdle=Promise.withResolvers<void>();
   const deliverable=reviewAccepted && kind!=="wrong-task-reply" && kind!=="changed-reply";
   const lessonText="> Fixture CLI setup and verification.\n\nSummary: The fixture has a verified read-only status command.";
   const lesson={evidenceQuote:"fixture-current-status",entry:"fixture-cli.md",text:lessonText};
@@ -1417,12 +1418,16 @@ test("native outward review returns directly to the original Lead turn: " + kind
       assert.ok(!all.includes("roundMemory"), "private memory is not delivered to Review");
       assert.ok(all.includes("Scoped evidence for the reply."),"the Lead provides private evidence to independent Review");
       if(kind==="native-verification"){
-        assert.ok(request.tools?.some(tool=>tool.name==="Bash"),"verification reviewer can verify evidence independently");
+        assert.ok(request.tools?.some(tool=>tool.name==="Bash"),"independent spot checks are still available");
+        assert.match(sys,/if the source and result already support the wording, return the verdict without rerunning the check/i);
+      }
+      if(kind==="native-verification" && !reviewAccepted){
         if(!all.includes("toolu_fixture_review_proof"))return {type:"tool_use",id:"toolu_fixture_review_proof",name:"Bash",
           input:{command:process.platform==="win32"?"echo independently-verified":"printf '%s' independently-verified",description:"Read the verification source independently"}};
         sawIndependentProof=last.includes("independently-verified");
       }
       return {type:"tool_use",id:"toolu_native_outward_verdict",name:"SendMessage",
+        ...(inlineVerification && {wait:leadIdle.promise.then(()=>new Promise(resolve=>setTimeout(resolve,120)))}),
         input:{to:lead,message:"reply-verdict:"+ref+"\n"+JSON.stringify(verdict),summary:"Independent outward review"}};
     }
     if((sys.includes("task Lead answering one progress inquiry")||sys.includes("task Lead checking current evidence"))&&sys.includes("reply-draft:")){
@@ -1448,7 +1453,16 @@ test("native outward review returns directly to the original Lead turn: " + kind
           input:{kind:"status",action:"reply",replyRoute:"current",text:draft}};
         return {type:"text",text:reviewAccepted?approved:"No approved reply."};
       }
-      if(all.includes("toolu_native_outward_draft"))return {type:"text",text:draft};
+      if(all.includes("toolu_native_outward_draft")){
+        if (inlineVerification) {
+          assert.match(sys,/SDK keeps this inquiry open and wakes you/);
+          assert.equal(sawVerdict,false);
+          leadYielded=true;
+          leadIdle.resolve();
+          return {type:"text",text:"Draft submitted for independent review."};
+        }
+        return {type:"text",text:draft};
+      }
       const to=sys.match(/SendMessage to (cc-reply-review-[0-9a-f]+)/)?.[1],ref=sys.match(/Put (reply-draft:[0-9a-f-]+)/)?.[1];
       assert.ok(to&&ref&&all.includes(question));
       return {type:"tool_use",id:"toolu_native_outward_draft",name:"SendMessage",
@@ -1538,7 +1552,8 @@ test("native outward review returns directly to the original Lead turn: " + kind
     assert.equal(ledger.task("native-progress-original")?.phase,verification?"closed":"queued");
     if(verification)assert.ok(sawFreshEvidence,"a native read was actually completed before drafting");
     if(kind==="native-verification") {
-      assert.ok(sawIndependentProof,"reviewer read the source, rather than just trusting the Lead");
+      if(reviewAccepted) assert.ok(leadYielded && !sawIndependentProof,"the Lead yields without polling and the reviewer can accept sufficient evidence directly");
+      else assert.ok(sawIndependentProof,"reviewer can still read the source for a material disagreement");
       let timer:ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([savedMemory.promise,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error("Lead memory was not saved")),3000);})]);
