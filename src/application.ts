@@ -29,6 +29,7 @@ export interface ApplicationOptions extends Omit<RoleRunOptions, "role" | "resum
   channels: ChannelGateway;
   modelForRole?: (role: Role) => Pick<RoleRunOptions, "model" | "env" | "effort">;
   ledger: TaskLedger;
+  findMemoryHints?: (message: string) => Promise<readonly string[]>;
   resources?: (role: Role) => Promise<{ sdk: RoleRunOptions["resources"]; indexes?: string[]; hooks?: RoleRunOptions["hooks"]; principles?: readonly RolePrinciple[]; operatorPrinciples?: string; memoryDirectory?: string; contactFacts?: (message: string) => readonly string[] }>;
   run?: typeof runRole;
   stageRouterMemory?: (changes: readonly RouterMemoryChange[]) => Promise<void>;
@@ -1674,7 +1675,9 @@ export class CCApplication {
     const key=recipient+"\u0000"+reference;
     let sent=false, received=false, running:Promise<unknown>|undefined, finished=false, onSending:(()=>void)|undefined;
     const markReceived=()=>{received=true;};
+    const memoryLookupHints = await this.#memoryHints([entry.message.text, task?.title, decision.title]);
     const packet={...decision,taskId:task?.id??decision.taskId,question:entry.message.text,
+      ...(memoryLookupHints.length > 0 && {memoryLookupHints}),
       ...((decision.action==="task_verify"||decision.action==="task_progress")&&{replyWorkflow:{
         reviewer:"cc-reply-review-"+suffix, draft:"reply-draft:"+ref, verdict:"reply-verdict:"+ref,
         router:this.#routerName(),dispatch:"lead-dispatch:"+ref,route:"current" }})};
@@ -1747,7 +1750,9 @@ export class CCApplication {
   async #dispatchDueLead(notice: Extract<DueNotice,{kind:"schedule"|"interruption"}>, task: Pick<Task,"id"|"title">, decision:Decision, question?:string) {
     const ref=randomUUID(),recipient="cc-scheduled-"+ref.replaceAll("-",""),reference="router-scheduled:"+ref;
     const key=recipient+"\u0000"+reference,signal=new AbortController(),ready=Promise.withResolvers<boolean>();
-    const packet={action:"work",taskId:task.id,scheduleId:notice.id,title:task.title,instruction:decision.instruction?.trim()||task.title,question};
+    const memoryLookupHints = await this.#memoryHints([question, task.title, decision.instruction]);
+    const packet={action:"work",taskId:task.id,scheduleId:notice.id,title:task.title,instruction:decision.instruction?.trim()||task.title,question,
+      ...(memoryLookupHints.length > 0 && {memoryLookupHints})};
     let sent=false,received=false,finished=false,onSending:(()=>void)|undefined;
     const running=this.#startWork(task,packet.instruction,undefined,undefined,notice.id,undefined,undefined,[],notice,undefined,[],undefined,{
       recipient,reference,signal,routerSessionId:this.#routerId,ready:arm=>{onSending=arm;ready.resolve(true);},received:()=>{received=true;},
@@ -3684,6 +3689,10 @@ export class CCApplication {
     }
   }
 
+  #memoryHints(parts: readonly (string | undefined)[]) {
+    return this.#options.findMemoryHints?.(parts.filter(Boolean).join("\n")).catch(() => []) ?? Promise.resolve([]);
+  }
+
   #stageLearnedMemory(changes: readonly RouterMemoryChange[], role: Role, taskId?: string, traceId?: string) {
     if (!changes.length || !this.#options.stageRouterMemory) return;
     // A knowledge write never holds a task result, review or outgoing reply.
@@ -3868,6 +3877,10 @@ export class CCApplication {
       turn = { ...turn, operatorPrinciples: resources.operatorPrinciples };
     if (role === "router" && !input.relay) {
       const contactFacts = resources?.contactFacts?.(turn.message) ?? [];
+      if (!turn.objective.startsWith("Publish the already decided task assignment")) {
+        const memoryHints = await this.#memoryHints([turn.message]);
+        if (memoryHints.length) turn = { ...turn, memoryHints };
+      }
       if (contactFacts.length) turn = { ...turn, currentFacts: [...turn.currentFacts ?? [], ...contactFacts] };
     }
     if (preparingAt !== undefined) {

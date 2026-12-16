@@ -233,3 +233,20 @@ test("Router and Lead learn in their current turn, including before task complet
   assert.match(knowledge.session("work").guidance,/even while the task is still in progress/);
   assert.doesNotMatch(knowledge.session("review").guidance,/Learn as you execute|Learn from conversations/);
 });
+
+test("a separate lookup finds what an earlier round learned, including categorized records and corrections", async t => {
+  const { knowledge:k, dataDir } = await instance(t);
+  await k.stageRouterMemory([{entry:"northstar.md",text:"> Northstar is the Mercury approvals service; open when checking approval history.\n\nSummary: PRIVATE_BODY_NORTHSTAR."}]);
+  const f = await categorizedFixture(k);
+  await k.stageRouterMemory([{entry:"categories/fixture/entries/rule.md",replace:"Old rule",text:"Orchard 发布审批记录 / 开发环境用法"}]);
+  const reopened = await openKnowledge(dataDir);
+  const direct = (await reopened.findMemoryHints("Mercury 有什么功能")).map(s => JSON.parse(s));
+  assert.equal(direct.length, 1);
+  assert.match(direct[0].path, /northstar\.md$/);
+  assert.doesNotMatch(JSON.stringify(direct), /PRIVATE_BODY/);
+  assert.match((await reopened.findMemoryHints("查一下 Orchard 发布审批记录")).join(), /categories.*rule\.md/);
+  assert.deepEqual(await reopened.findMemoryHints("今天过得怎么样"), []);
+  await reopened.stageRouterMemory([{entry:"northstar.md",replace:"Mercury approvals service",text:"Comet approvals service"}]);
+  assert.deepEqual(await reopened.findMemoryHints("Mercury 有什么功能"), []);
+  assert.match((await reopened.findMemoryHints("Comet 有什么功能")).join(), /northstar\.md/);
+});

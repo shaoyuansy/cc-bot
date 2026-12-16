@@ -10,6 +10,7 @@ export interface Turn {
   message: string;
   task?: string;
   currentFacts?: readonly string[];
+  memoryHints?: readonly string[];
   attachments?: readonly string[];
   citations?: readonly string[];
   history?: readonly string[];
@@ -35,6 +36,7 @@ export function formatTurn(turn: Turn): string {
     ...(turn.operationAttempt ? [tag("operation_attempt", JSON.stringify(turn.operationAttempt))] : []),
     ...(turn.assignmentHint ? [tag("assignment_hint", turn.assignmentHint)] : []),
     ...section("current_facts", turn.currentFacts, "fact"),
+    ...section("memory_lookup_hints", turn.memoryHints, "pointer"),
     ...section("attachments", turn.attachments, "attachment"),
     ...section("citations", turn.citations, "citation"),
     ...section("history", turn.history, "record"),

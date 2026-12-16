@@ -1506,6 +1506,9 @@ test("Router commits intake once even when cold Lead startup fails", {timeout:65
 
 for (const [changedAfterReview,blocked,recovery] of [[false,false,false],[true,false,false],[false,true,false],[false,false,true]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked + " recovery=" + recovery, {timeout:45000}, async t => {
   const candidate=blocked?"The current status could not be verified from the available signed fixture.":"Status is green from the signed fixture.";
+  const recall = !changedAfterReview && !blocked && !recovery;
+  const learned = "Earlier measured value: signed fixture uses the green status.";
+  let memoryPath = "", routerSawHint = false, leadReadMemory = false;
   let requested=false,reviewed=false,verdictReceived=false;
   const f=await fixture(t,request=>{
     const publication=preparedRouterSend(request, "toolu_owned_assign");
@@ -1522,6 +1525,16 @@ for (const [changedAfterReview,blocked,recovery] of [[false,false,false],[true,f
       return {type:"tool_use",id:"toolu_owned_verdict",name:"SendMessage",input:{to:lead,message:"review-verdict:"+reference+"\n"+JSON.stringify({accepted:true,finalApproved:!blocked,reason:"Accepted: scope and evidence match.",requesterReply:candidate}),summary:"Independent verdict"}};
     }
     if(sys.includes("You are Work")){
+      if (recall && !all.includes("toolu_recall_memory")) {
+        assert.match(last,/memoryLookupHints/);
+        assert.match(last,/signed-status\.md/);
+        assert.ok(!last.includes(learned), "the handoff does not inline a memory body");
+        return {type:"tool_use",id:"toolu_recall_memory",name:"Read",input:{file_path:memoryPath}};
+      }
+      if (recall && !leadReadMemory) {
+        assert.match(all,/Earlier measured value: signed fixture uses the green status/);
+        leadReadMemory = true;
+      }
       const route=(sys+all).match(/Your Thread Review is available at (cc-review-[0-9a-f]+)/)?.[1];
       const reference=(sys+all).match(/(review-request:[0-9a-f-]+) on the first line/)?.[1];
       assert.ok(route&&reference,"The original user assignment advertises a peer address, not a second assignment");
@@ -1534,6 +1547,11 @@ for (const [changedAfterReview,blocked,recovery] of [[false,false,false],[true,f
     const prepared=preparedRouterSend(request,"toolu_owned_assign");
     if(prepared)return prepared;
     if(last.includes("toolu_owned_assign"))return {type:"tool_use",id:"toolu_owned_assigned",name:"StructuredOutput",input:{action:"ignore"}};
+    if (recall) {
+      assert.match(last,/memory_lookup_hints/);
+      assert.ok(!last.includes(learned));
+      routerSawHint = true;
+    }
     return {type:"tool_use",id:"toolu_owned_plan",name:"StructuredOutput",input:{action:"work",title:"Verify signed status",instruction:"Check the signed result."}};
   });
   const {CCApplication}=await import("../src/application.ts");
@@ -1544,7 +1562,11 @@ for (const [changedAfterReview,blocked,recovery] of [[false,false,false],[true,f
   const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(i){
     sent.push(i.text);return {id:i.id,state:"sent",channel:i.channel,conversationId:i.conversationId,messageId:"sent-"+i.id};
   }}]});
-  const app=new CCApplication({...f,channels,ledger});
+  const {openKnowledge}=await import("../src/knowledge/index.ts");
+  const knowledge=await openKnowledge(f.dataDir);
+  memoryPath=join(knowledge.memoryEntriesDir,"signed-status.md");
+  if (recall) await knowledge.stageRouterMemory([{entry:"signed-status.md",text:"> Signed status fixture used to verify the signed service result.\n\nSummary: "+learned}]);
+  const app=new CCApplication({...f,channels,ledger,findMemoryHints:knowledge.findMemoryHints});
   try{
     channels.receive({channel:"fixture",conversationId:"room",messageId:"owned",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:"Verify the signed status."});
     if(recovery){
@@ -1561,6 +1583,7 @@ for (const [changedAfterReview,blocked,recovery] of [[false,false,false],[true,f
     }else await app.poll();
     await app.waitForWork();
     assert.ok(requested && reviewed && verdictReceived);
+    if (recall) assert.ok(routerSawHint && leadReadMemory, "a new task recalls a previously saved lesson through native Read");
     const task=ledger.tasks()[0]!;
     assert.equal(task.work?.reviewOwner,"lead");
     if(recovery)assert.equal(task.id,"saved-study");
