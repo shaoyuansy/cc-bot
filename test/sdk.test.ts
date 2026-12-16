@@ -8,6 +8,17 @@ import { reviewAgents } from "../src/review/roles.ts";
 import { openConversation } from "../src/conversation.ts";
 import { fixture } from "./sdk-fixture.ts";
 
+function preparedRouterSend(request:{messages:unknown[]}, id:string) {
+  const current=request.messages.at(-1) as {content?:string|{text?:string}[]}|undefined;
+  const text=typeof current?.content==="string"?current.content:current?.content?.map(x=>x.text??"").join("\n")??"";
+  if(!text.includes("Publish the already decided task assignment to its ready Lead."))return;
+  const body=/<message>([\s\S]*?)<\/message>/.exec(text)?.[1];
+  assert.ok(body,"publication turn supplies a prepared packet");
+  const packet=JSON.parse(body.replaceAll("&lt;","<").replaceAll("&gt;",">").replaceAll("&amp;","&"));
+  assert.match(packet.message,/^router-(?:inquiry|scheduled):/);
+  return {type:"tool_use" as const,id,name:"SendMessage",input:{...packet,summary:"Send to prepared Lead"}};
+}
+
 test("all four roles use native SDK bypass without widening their tool lists", () => {
   const workspace = tmpdir();
   for (const role of ["router", "control", "review", "work"] as const) {
@@ -543,6 +554,8 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
   const slow = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   let sentDuringExecution = false;
   const f = await fixture(t, request => {
+    const publication=preparedRouterSend(request,"toolu_route_001");
+    if(publication)return publication;
     const system = JSON.stringify(request.system);
     const current = JSON.stringify(request.messages.at(-1));
     const all=JSON.stringify(request.messages);
@@ -598,15 +611,11 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     }
     const progress=current.includes(progressQuestion);
     if(progress)return {type:"tool_use",id:"toolu_progress_"+Number(current.includes(controlAnswer)),name:"StructuredOutput",
-      input:current.includes(controlAnswer)?{action:"reply",text:"The fixture was verified and delivered."}:{action:"control",instruction:"Look at original Work and the confirmed channel receipt."}};
-    if(all.includes("toolu_route_001")&&current.includes("is reachable"))return {type:"tool_use",id:"toolu_route_list",name:"ListAgents",input:{}};
-    const retry=current.includes("toolu_route_list");
-    if(all.includes("toolu_route_002")||all.includes("toolu_route_001")&&!retry)
-      return {type:"tool_use",id:"toolu_route_end",name:"StructuredOutput",input:{action:"ignore"}};
-    const recipient=all.match(/Send to (cc-inquiry-[a-f0-9]+)/)?.[1],reference=all.match(/first line (router-inquiry:[a-f0-9-]+)/)?.[1];
-    assert.ok(recipient&&reference);
-    return {type:"tool_use",id:retry?"toolu_route_002":"toolu_route_001",name:"SendMessage",
-      input:{to:recipient,message:reference+"\n"+JSON.stringify({action:"work",title:"Fixture",instruction:"Verify the fixture",question:"Please verify the fixture."}),summary:"Assign fixture"}};
+      input:{action:"reply",text:"The fixture was verified and delivered."}};
+    const prepared=preparedRouterSend(request,"toolu_route_001");
+    if(prepared)return prepared;
+    if(current.includes("toolu_route_001"))return {type:"tool_use",id:"toolu_route_end",name:"StructuredOutput",input:{action:"ignore"}};
+    return {type:"tool_use",id:"toolu_route_plan",name:"StructuredOutput",input:{action:"work",title:"Fixture",instruction:"Verify the fixture"}};
   });
   const { CCApplication } = await import("../src/application.ts");
   const { ChannelGateway, ChannelStore } = await import("../src/channels/index.ts");
@@ -1369,6 +1378,8 @@ test("native outward review returns directly to the original Lead turn: " + kind
   const verification=kind==="verification"||kind==="native-verification";
   let sawDraft=false,sawVerdict=false,sawFreshEvidence=false,sawOriginalRouter=false,sawIndependentProof=false;
   const f=await fixture(t,request=>{
+    const publication=preparedRouterSend(request, "toolu_orig_router_inquiry");
+    if(publication)return publication;
     const sys=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1)),all=JSON.stringify(request.messages);
     if(last.includes("Structured output provided successfully"))return {type:"text",text:"Recorded."};
     if(sys.includes("independent outward reply reviewer")){
@@ -1415,17 +1426,10 @@ test("native outward review returns directly to the original Lead turn: " + kind
         input:{to,message:ref+"\n"+JSON.stringify({text:draft,route:"current",evidence:"Scoped evidence for the reply."}),summary:"Draft for independent review"}};
     }
     if(last.includes("<cross-session-message")&&last.includes("lead-dispatch:")) return {type:"tool_use",id:"toolu_native_no_reply",name:"StructuredOutput",input:{action:"ignore"}};
-    if(kind==="native-verification" || verification || kind==="progress" || kind==="task-message"){
-      if(all.includes("toolu_orig_router_inquiry")&&last.includes("is reachable"))
-        return {type:"tool_use",id:"toolu_router_inquiry_list",name:"ListAgents",input:{}};
-      const retry=last.includes("toolu_router_inquiry_list");
-      if(all.includes("toolu_native_inquiry_retry")||all.includes("toolu_orig_router_inquiry")&&!retry)return {type:"tool_use",id:"toolu_native_inquiry_consumed",name:"StructuredOutput",input:{action:"ignore"}};
-      const name=all.match(/Send to (cc-inquiry-[0-9a-f]+)/)?.[1],ref=all.match(/first line (router-inquiry:[0-9a-f-]+)/)?.[1];
-      assert.ok(name&&ref);
-      return {type:"tool_use",id:retry?"toolu_native_inquiry_retry":"toolu_orig_router_inquiry",name:"SendMessage",
-        input:{to:name,message:ref+"\n"+JSON.stringify({action:verification?"task_verify":kind==="progress"?"task_progress":"task_message",taskId:"native-progress-original",question,replyWorkflow:"Send draft via native reply-draft using the assigned reference, then wait for review."}),summary:"Verify current fixture state"}};
-    }
-    return {type:"tool_use",id:"toolu_native_progress",name:"StructuredOutput",input:{action:kind==="progress"?"task_progress":kind==="verification"?"task_verify":"task_message",taskId:"native-progress-original"}};
+    const prepared=preparedRouterSend(request,"toolu_orig_router_inquiry");
+    if(prepared)return prepared;
+    if(last.includes("toolu_orig_router_inquiry"))return {type:"tool_use",id:"toolu_native_inquiry_consumed",name:"StructuredOutput",input:{action:"ignore"}};
+    return {type:"tool_use",id:"toolu_native_progress",name:"StructuredOutput",input:{action:verification?"task_verify":kind==="progress"?"task_progress":"task_message",taskId:"native-progress-original"}};
   });
   const {CCApplication}=await import("../src/application.ts");
   const {ChannelGateway,ChannelStore}=await import("../src/channels/index.ts");
@@ -1465,10 +1469,9 @@ test("Router commits intake once even when cold Lead startup fails", {timeout:65
   const f=await fixture(t,request=>{
     const system=JSON.stringify(request.system), all=JSON.stringify(request.messages);
     if(system.includes("independent outward reply reviewer"))return {type:"tool_use",id:"toolu_claim_ack",name:"StructuredOutput",input:{accepted:true,text:"I will check the fixture.",reason:"Valid acceptance."}};
-    if(all.includes("toolu_claim_assign"))return {type:"tool_use",id:"toolu_claim_ignore",name:"StructuredOutput",input:{action:"ignore"}};
-    const to=all.match(/Send to (cc-inquiry-[0-9a-f]+)/)?.[1], ref=all.match(/first line (router-inquiry:[0-9a-f-]+)/)?.[1];
-    assert.ok(to&&ref);routerCalls++;
-    return {type:"tool_use",id:"toolu_claim_assign",name:"SendMessage",input:{to,message:ref+"\n"+JSON.stringify({action:"work",title:"Learn the fixture platform",instruction:question,question}),summary:"Assign once"}};
+    assert.equal(preparedRouterSend(request,"toolu_claim_assign"),undefined,"never call SendMessage for a Lead that failed to start");
+    routerCalls++;
+    return {type:"tool_use",id:"toolu_claim_plan",name:"StructuredOutput",input:{action:"work",title:"Learn the fixture platform",instruction:question}};
   });
   const {CCApplication}=await import("../src/application.ts");
   const {ChannelGateway,ChannelStore}=await import("../src/channels/index.ts");
@@ -1490,10 +1493,12 @@ test("Router commits intake once even when cold Lead startup fails", {timeout:65
   } finally {blocked.reject(new Error("End fixture"));await app.close();store.close();ledger.close();}
 });
 
-for (const [changedAfterReview,blocked] of [[false,false],[true,false],[false,true]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked, {timeout:45000}, async t => {
+for (const [changedAfterReview,blocked,recovery] of [[false,false,false],[true,false,false],[false,true,false],[false,false,true]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked + " recovery=" + recovery, {timeout:45000}, async t => {
   const candidate=blocked?"The current status could not be verified from the available signed fixture.":"Status is green from the signed fixture.";
   let requested=false,reviewed=false,verdictReceived=false;
   const f=await fixture(t,request=>{
+    const publication=preparedRouterSend(request, "toolu_owned_assign");
+    if(publication)return publication;
     const sys=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1)),all=JSON.stringify(request.messages);
     if(last.includes("Structured output provided successfully"))return {type:"text",text:"Verdict recorded."};
     if(sys.includes("You are a temporary reviewer")){
@@ -1515,15 +1520,10 @@ for (const [changedAfterReview,blocked] of [[false,false],[true,false],[false,tr
       return {type:"tool_use",id:"toolu_owned_request",name:"SendMessage",input:{to:route,message:reference+"\n"+JSON.stringify({candidate,evidence:"Signed fixture status output."}),summary:"Review signed fixture status"}};
     }
     if(last.includes("<cross-session-message")&&last.includes("lead-dispatch:"))return {type:"tool_use",id:"toolu_owned_ignore",name:"StructuredOutput",input:{action:"ignore"}};
-    if(all.includes("toolu_owned_assign")&&last.includes("is reachable"))
-      return {type:"tool_use",id:"toolu_owned_list",name:"ListAgents",input:{}};
-    const retry=last.includes("toolu_owned_list");
-    if(all.includes("toolu_owned_retry")||all.includes("toolu_owned_assign")&&!retry)return {type:"tool_use",id:"toolu_owned_assigned",name:"StructuredOutput",input:{action:"ignore"}};
-    const to=all.match(/Send to (cc-inquiry-[0-9a-f]+)/)?.[1],ref=all.match(/first line (router-inquiry:[0-9a-f-]+)/)?.[1];
-    assert.ok(to&&ref);
-    return {type:"tool_use",id:retry?"toolu_owned_retry":"toolu_owned_assign",name:"SendMessage",
-      input:{to,message:ref+"\n"+JSON.stringify({action:"work",title:"Verify signed status",instruction:"Check the signed result.",question:"Verify the signed status."}),summary:"Assign signed status"}};
-
+    const prepared=preparedRouterSend(request,"toolu_owned_assign");
+    if(prepared)return prepared;
+    if(last.includes("toolu_owned_assign"))return {type:"tool_use",id:"toolu_owned_assigned",name:"StructuredOutput",input:{action:"ignore"}};
+    return {type:"tool_use",id:"toolu_owned_plan",name:"StructuredOutput",input:{action:"work",title:"Verify signed status",instruction:"Check the signed result."}};
   });
   const {CCApplication}=await import("../src/application.ts");
   const {ChannelGateway,ChannelStore}=await import("../src/channels/index.ts");
@@ -1536,10 +1536,20 @@ for (const [changedAfterReview,blocked] of [[false,false],[true,false],[false,tr
   const app=new CCApplication({...f,channels,ledger});
   try{
     channels.receive({channel:"fixture",conversationId:"room",messageId:"owned",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:"Verify the signed status."});
-    await app.poll();await app.waitForWork();
+    if(recovery){
+      const taskId="saved-study";
+      ledger.createTask({id:taskId,title:"Verify signed status",source:{channel:"fixture",conversationId:"room",messageId:"owned"}});
+      ledger.record(taskId,{kind:"start"});
+      ledger.record(taskId,{kind:"interrupted",reason:"disconnected",detail:"peer-not-received"});
+      channels.acknowledge([store.message("fixture","room","owned")!.sequence]);
+      assert.ok(await app.patrol(),"the ledger, not Router inbox, resumes the first assignment");
+      assert.equal(await app.poll(),0);
+    }else await app.poll();
+    await app.waitForWork();
     assert.ok(requested && reviewed && verdictReceived);
     const task=ledger.tasks()[0]!;
     assert.equal(task.work?.reviewOwner,"lead");
+    if(recovery)assert.equal(task.id,"saved-study");
     assert.equal(task.review?.finalApproved,changedAfterReview?undefined:!blocked);
     assert.equal(task.phase,changedAfterReview?"running":blocked?"closed":"delivered");
     assert.equal(sent.includes(candidate),!changedAfterReview);

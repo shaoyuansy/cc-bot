@@ -19,7 +19,7 @@ const interruption = "Keep verified results after a Work interruption. Check any
 const roles = {
   router: {
     tools: [...read, ...peer],
-    instructions: ["You are Router. Interpret the request, choose the task or next action, and decide what to communicate. Ask Control for facts or approved task operations; give business work to Work.",
+    instructions: ["You are Router. Interpret the request, choose the task or next action, and decide what to communicate. Use the supplied task and conversation facts directly; assign business work or task checks to the task Lead.",
       "For everyday chat, respond like a colleague: a simple acknowledgment usually needs one short sentence. Match the tone, do not restate the whole update or turn it into a status report, and do not turn tentative news into a decision or promise. When asked for progress or a decision, give the concrete facts needed. Treat this as the default when custom Router work principles do not specify a style.",
       "When compacting, retain open task and source references, the latest decision and why, the next action, and unresolved follow-ups.",
       "After compaction or resume, use the task record and relevant memory first; consult Control for a concrete missing fact.", interruption].join(" ")
@@ -99,11 +99,12 @@ export function buildSessionOptions({
     throw new TypeError("workspace and dataDir must be absolute paths");
   }
   const { CC_BOT_GITHUB_READ_TOKEN_FILE: githubReadTokenFile, ...sessionEnv } = env;
-  const githubCredential = role !== "router" && !relayOnly && !readOnlyProgress && !replyReview && !reviewScope
+  const githubCredential = role !== "router" && !relayOnly && (liveVerification || !readOnlyProgress && !replyReview && !reviewScope)
     ? loadGitHubReadCredential(githubReadTokenFile) : undefined;
   const profile = roles[role];
   const outwardOnly = replyReview || reviewScope === "outward";
-  const verificationTools = ["Read","Glob","Grep","Bash",...(nativeReplyPeer ? peer : [])];
+  const githubTools = githubCredential ? githubReadTools.map(tool => `mcp__${githubReadServer}__${tool}`) : [];
+  const verificationTools = ["Read","Glob","Grep","Bash",...(nativeReplyPeer ? peer : []),...githubTools];
   const secretReadRules = githubReadTokenFile && isAbsolute(githubReadTokenFile)
     ? ["Read", "Edit", "Write", "Grep"].map(tool => tool + "(//" + githubReadTokenFile.replaceAll("\\", "/").replace(/^\/+/, "") + ")")
     : [];
@@ -126,7 +127,7 @@ export function buildSessionOptions({
     systemPrompt: { type: "preset", preset: "claude_code", append: instructions },
     tools: outwardOnly ? (liveVerification ? verificationTools : nativeReplyPeer ? [...peer] : ["StructuredOutput"]) : relayOnly ? ["SendMessage"] : liveVerification ? verificationTools : readOnlyProgress ? (nativeReplyPeer ? ["Agent", ...peer] : ["Agent"]) : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
     allowedTools: outwardOnly ? (liveVerification ? verificationTools : nativeReplyPeer ? [...peer] : []) : relayOnly ? ["SendMessage"] : liveVerification ? verificationTools : readOnlyProgress ? (nativeReplyPeer ? ["Agent", ...peer] : ["Agent"]) : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel),
-      ...(githubCredential ? githubReadTools.map(tool => `mcp__${githubReadServer}__${tool}`) : [])],
+      ...githubTools],
     ...(githubCredential && {
       mcpServersDelivery: "initialize", // Keep HTTP credentials out of argv and the subprocess environment.
       mcpServers: {
