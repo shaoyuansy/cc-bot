@@ -1501,6 +1501,27 @@ test("an interim verdict goes back to Lead decision and reuses this task's Contr
   assert.equal(router, 1);
 });
 
+for (const liveCheckRequested of [false,true]) test("outward review removes immaterial defensive disclaimers: " + liveCheckRequested, async t => {
+  const draft="The repository says this is a task platform. I saved the platform entry and integration scope. I did not write to the platform. I could not check whether the current signed-in instance has webhooks.";
+  const expected="The repository says this is a task platform. I saved the platform entry and integration scope." +
+    (liveCheckRequested ? " I could not verify whether the current instance has webhooks because I could not access its integration settings." : "");
+  let reviewed=false;
+  const f=await fixture(t,async ({role})=>{
+    assert.equal(role,"router");
+    return result("router","",{action:"reply",text:draft});
+  },undefined,undefined,undefined,async ({guidance},turn)=>{
+    assert.match(guidance??"", /Omit defensive disclaimers/);
+    assert.match(guidance??"", /missing check actually limits the answer/);
+    assert.match(guidance??"", /remove the irrelevant sentence and approve/);
+    assert.equal(turn.message,draft); reviewed=true;
+    return result("reply-review","",{accepted:true,text:expected,reason:"Retained only limitations that answer the question."});
+  });
+  f.channels.receive(message("scope-review",liveCheckRequested ? "Learn the platform and verify webhooks on this signed-in instance." : "Learn this platform and remember how to access it."));
+  await f.app.poll();
+  assert.equal(reviewed,true);
+  assert.deepEqual(f.sent.map(i=>i.text),[expected]);
+});
+
 test("reply time is conversational Beijing time across local date boundaries", () => {
   const morning = Date.parse("2026-12-16T01:19:55Z");
   assert.equal(replyTimeLabel("2026-12-16T01:22:00Z", morning), "9:22");
