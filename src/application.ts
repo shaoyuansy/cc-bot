@@ -409,7 +409,9 @@ function outwardDraft(body: string, fixedCurrent = false): {candidate:string;rou
     if (typeof candidate==="string" && candidate.trim()) return {candidate,route:value.route};
   } catch {}
 }
-type NativeInquiry = {reference:string; recipient:string; routerSessionId?:string; ready:(onSending?:()=>void, onWait?:()=>void)=>void; received:()=>void; committed?:()=>void; unsentAssignment?:()=>UnsentLeadAssignment|undefined; isRecovery?:boolean; signal:AbortController};
+type NativeInquiry = {reference:string; recipient:string; routerSessionId?:string; ready:(onSending?:()=>void, onWait?:()=>void)=>void; received:()=>void; attachments?:readonly string[]; committed?:()=>void; unsentAssignment?:()=>UnsentLeadAssignment|undefined; isRecovery?:boolean; signal:AbortController};
+const handoffQuestionPattern = /^lead-question:((?:router-inquiry|router-scheduled):[a-f0-9-]+)\n/;
+const handoffQuestionGuide = "A native message starting with lead-question is a missing-input request from the original task Lead, not a new task or outward reply. Locate the exact requested item in the original source or the handoff you sent. Reply with native SendMessage to the actual SDK peer that asked, beginning with router-supplement: followed by the exact reference from the lead-question first line and a newline. Give only the requested item, or the concrete reason you cannot retrieve it. Do not replay the task, ask the requester to restate accessible material, or share outside the task.";
 const nativeLeadActions = ["work","task_message","task_verify","task_progress"] as const;
 function matchesAssignment(value:unknown, expected:object):boolean {
   if (!value || typeof value!=="object") return false;
@@ -417,7 +419,7 @@ function matchesAssignment(value:unknown, expected:object):boolean {
   return ["action","taskId","question","instruction","scheduleId"].every(key=>actual[key]===packet[key]);
 }
 type RouterPublication = { attempted: () => boolean; reminded: boolean; structured: boolean; taskId?: string; traceId: string };
-type RouterIntake = {reference:string; accepting:(data:unknown,routerSessionId?:string)=>Promise<boolean>};
+type RouterIntake = {reference:string; packet:object; accepting:(data:unknown,routerSessionId?:string)=>Promise<boolean>};
 
 type NativeThreadSend = { to: string; reference: string; sessionId: string; beginSend?: () => boolean };
 type PeerRelay = { to: string; message: string; summary: string };
@@ -1031,7 +1033,7 @@ export class CCApplication {
       const original=this.channels.store.message(task.source.channel,task.source.conversationId,task.source.messageId,true);
       // The prior authorized assignment never reached execution. Reuse its task, original message and Lead identity.
       if (original && original.disposition!=="refused") {
-        const sent=await this.#dispatchDueLead(notice,task,{action:"work",instruction:original.message.text},original.message.text);
+        const sent=await this.#dispatchDueLead(notice,task,{action:"work",instruction:original.message.text},original.message.text,original);
         if(!sent && this.ledger.currentDueTask(notice))this.#stopUnchangedPatrol(notice,task);
         return notice;
       }
@@ -1690,8 +1692,14 @@ export class CCApplication {
     const key=recipient+"\u0000"+reference;
     let sent=false, received=false, running:Promise<unknown>|undefined, finished=false, senderFinished=false, onSending:(()=>void)|undefined, onWait:(()=>void)|undefined;
     const markReceived=()=>{received=true;};
-    const [memoryLookupHints, sharedMemoryIndex] = await this.#memoryContext([entry.message.text, task?.title, decision.title]);
+    const [[memoryLookupHints, sharedMemoryIndex], attachments] = await Promise.all([
+      this.#memoryContext([entry.message.text, task?.title, decision.title]),
+      decision.action==="work" || entry.message.attachments?.length || imagePlaceholder.test(entry.message.text) || quoteOf(entry)
+        ? this.#materialize(entry, task?.id??operation) : []
+    ]);
     const packet={...decision,taskId:task?.id??decision.taskId,question:entry.message.text,
+      clarification:this.#handoffClarification(reference),
+      ...(attachments.length && {attachmentInputs:attachments}),
       ...(sharedMemoryIndex && {sharedMemoryIndex}),
       ...(memoryLookupHints.length > 0 && {memoryLookupHints}),
       ...((decision.action==="task_verify"||decision.action==="task_progress")&&{replyWorkflow:{
@@ -1708,7 +1716,7 @@ export class CCApplication {
         });
         if (!reservation) return false;
         ready.resolve(true);
-        this.#routerIntakes.set(key,{reference,accepting:async data=>{
+        this.#routerIntakes.set(key,{reference,packet,accepting:async data=>{
           if (sent || !matchesAssignment(data,packet) || this.#liveWork.get(task.id)!==live || !reservation.beginSend()) return false;
           sent=true;return true;
         }});
@@ -1723,7 +1731,7 @@ export class CCApplication {
         }
         return sent;
       }
-      const incoming:NativeInquiry={recipient,reference,signal,routerSessionId,ready:(arm,wait)=>{onSending=arm;onWait=wait;ready.resolve(true);},received:markReceived,
+      const incoming:NativeInquiry={recipient,reference,signal,routerSessionId,ready:(arm,wait)=>{onSending=arm;onWait=wait;ready.resolve(true);},received:markReceived,attachments,
         ...(decision.action==="work"&&{committed:()=>this.channels.acknowledge([entry.sequence]),
           unsentAssignment:()=>senderFinished&&!sent ? {source,revision:entry.message.revision,instruction:decision.instruction??entry.message.text} : undefined})};
       if (decision.action==="work") running=this.#applyDecision(entry,[...candidates],decision,undefined,incoming);
@@ -1739,7 +1747,7 @@ export class CCApplication {
       if(!running) return false;
       running=running.catch(error=>{if(this.#available())this.#recordSourceFailure([entry],error,"work");}).finally(released);
       if (!await this.#waitLeadReady(ready.promise)) return false;
-      this.#routerIntakes.set(key,{reference,accepting:async data=>{
+      this.#routerIntakes.set(key,{reference,packet,accepting:async data=>{
         if(sent || finished || this.channels.store.message(source.channel,source.conversationId,source.messageId,true)?.sequence!==entry.sequence || !matchesAssignment(data,packet))return false;
         onSending?.();sent=true;return true;
       }});
@@ -1781,6 +1789,13 @@ export class CCApplication {
     return this.#askRouter({...turn, objective:turn.objective + " You have not called SendMessage for this assignment. Complete the native call now."},undefined,scope);
   }
 
+  #handoffClarification(reference: string) {
+    return {
+      to:this.#routerName(), firstLine:"lead-question:"+reference, waitFor:"router-supplement:"+reference,
+      use:"If you cannot find an item from this assignment after checking the supplied material, use native SendMessage to ask Router for the exact missing item. Use firstLine, then a newline and your question. Ask Router to answer on waitFor with only the missing piece or the specific reason it is unavailable. Continue this same task with its answer; do not replay earlier work."
+    };
+  }
+
   #remindRouterToPublish(publication: RouterPublication) {
     if (!this.#available() || publication.reminded || publication.attempted()) return false;
     publication.reminded = true;
@@ -1792,13 +1807,17 @@ export class CCApplication {
   async #dispatchDueLead(notice: Extract<DueNotice,{kind:"schedule"|"interruption"}>, task: Pick<Task,"id"|"title">, decision:Decision, question?:string, continuedEntry?:InboxEntry) {
     const ref=randomUUID(),recipient="cc-scheduled-"+ref.replaceAll("-",""),reference="router-scheduled:"+ref;
     const key=recipient+"\u0000"+reference,signal=new AbortController(),ready=Promise.withResolvers<boolean>();
-    const [memoryLookupHints, sharedMemoryIndex] = await this.#memoryContext([question, task.title, decision.instruction]);
+    const [[memoryLookupHints, sharedMemoryIndex], attachments] = await Promise.all([
+      this.#memoryContext([question, task.title, decision.instruction]),
+      continuedEntry ? this.#materialize(continuedEntry,task.id) : []
+    ]);
     const packet={action:"work",taskId:task.id,scheduleId:notice.id,title:task.title,instruction:decision.instruction?.trim()||task.title,question,
+      clarification:this.#handoffClarification(reference),
+      ...(attachments.length && {attachmentInputs:attachments}),
       ...(continuedEntry && {handoffContext:"Router did not send this specific assignment earlier. Its business work did not start. Continue the same task from this exact message, preserving earlier results."}),
       ...(sharedMemoryIndex && {sharedMemoryIndex}),
       ...(memoryLookupHints.length > 0 && {memoryLookupHints})};
     let sent=false,received=false,finished=false,senderFinished=false,onSending:(()=>void)|undefined,onWait:(()=>void)|undefined;
-    const attachments = continuedEntry && await this.#materialize(continuedEntry,task.id);
     const running=this.#startWork(task,packet.instruction,undefined,attachments,notice.id,undefined,undefined,continuedEntry ? [continuedEntry] : [],notice,undefined,[],undefined,{
       recipient,reference,signal,routerSessionId:this.#routerId,ready:(arm,wait)=>{onSending=arm;onWait=wait;ready.resolve(true);},received:()=>{received=true;},
       isRecovery:notice.kind==="interruption",
@@ -1808,7 +1827,7 @@ export class CCApplication {
     }).finally(()=>{finished=true;ready.resolve(false);});
     try {
       if (!await this.#waitLeadReady(ready.promise)) return false;
-      this.#routerIntakes.set(key,{reference,accepting:async data=>{
+      this.#routerIntakes.set(key,{reference,packet,accepting:async data=>{
         if(sent||finished||!matchesAssignment(data,packet))return false;
         onSending?.();sent=true;return true;
       }});
@@ -1947,7 +1966,7 @@ export class CCApplication {
         return false;
       }
       this.#event("work.handoff", "Router assigned the whole matter to its Lead", "work", task.id, undefined, { traceId });
-      const attachments = await this.#materialize(entry, task.id);
+      const attachments = nativeIncoming?.attachments ? [...nativeIncoming.attachments] : await this.#materialize(entry, task.id);
       if (nativeIncoming) {
         // The Router intake owns this source until the actual Lead settles, not merely until task creation.
         await this.#startWork(task, instruction, undefined, attachments, traceId, undefined, undefined, [entry], undefined, undefined, [], undefined,nativeIncoming);
@@ -2320,7 +2339,7 @@ export class CCApplication {
     try {
       await ready.promise;
       const lead=await this.#role("work",turn,{taskId:task.id,traceId,resume:task.sessions.work,sessionName:team.lead,workSource:source,
-        readOnlyProgress:true,liveVerification:config.purpose!=="task-reply",nativeReplyPeer:true,inTurnReview:team,schema:config.schema,ledgerReminder:config.ledgerReminder,dispatchIntent:dispatch.target,
+        readOnlyProgress:true,readAttachments:config.incoming?.attachments?.some(item=>item.startsWith("Use native Read on ")),liveVerification:config.purpose!=="task-reply",nativeReplyPeer:true,inTurnReview:team,schema:config.schema,ledgerReminder:config.ledgerReminder,dispatchIntent:dispatch.target,
         ...(config.incoming && {publisher:config.incoming.signal,passivePeer:{reference:config.incoming.reference,ready:config.incoming.ready,onReceived:config.incoming.received,waitMs:nativePeerWaitMs,readyFirst:true}}),
         guidance:[config.guidance,contract, config.incoming && "Read the actual inbound question in the Router's native message. Use the recorded same-conversation context and facts if useful: " +
           JSON.stringify({facts:turn.currentFacts,history:turn.history}),
@@ -3931,7 +3950,7 @@ export class CCApplication {
 
   #failureDiagnostics = new Map<Role, ReturnType<typeof createSdkFailureDiagnostics>>();
 
-  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; replyReview?: boolean; exactReplyDraft?: string; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam; threadSend?: NativeThreadSend; inTurnReview?: InTurnReview; passivePeer?: PassiveThreadPeer; nativeReplyPeer?: boolean; liveVerification?: boolean; ledgerReminder?: boolean } = {}): Promise<RoleResult> {
+  async #role(role: Role, turn: Turn, input: TraceScope & { resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; readAttachments?: boolean; replyReview?: boolean; exactReplyDraft?: string; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam; threadSend?: NativeThreadSend; inTurnReview?: InTurnReview; passivePeer?: PassiveThreadPeer; nativeReplyPeer?: boolean; liveVerification?: boolean; ledgerReminder?: boolean } = {}): Promise<RoleResult> {
     if (role==="work" && !this.#options.run && !input.passivePeer && !input.ledgerReminder)
       throw new RoleRunError("native-lead-input-missing");
 
@@ -3990,6 +4009,7 @@ export class CCApplication {
       let nativeThreadSent = false;
       let relayRejected = false, nativeRelayAccepted = false;
       let dispatchToolUseId: string | undefined, dispatchIntentSubmitted = false;
+      const askedRouter = new Set<string>();
       let leadRunner: ReturnType<typeof openRoleRunner> | undefined;
       const relayHooks: RoleRunOptions["hooks"] = input.inTurnReview || input.threadSend?.beginSend || input.relay || input.supplementRelay || input.controlPeer || input.dispatchIntent || role === "router" ? { ...resources?.hooks, PreToolUse: [...(resources?.hooks?.PreToolUse ?? []), { matcher: "^SendMessage$", hooks: [async event => {
           if (event.hook_event_name !== "PreToolUse") return {};
@@ -4000,6 +4020,21 @@ export class CCApplication {
             let payload:unknown;
             try {payload=JSON.parse(requested.message.slice(intake.reference.length+1));} catch {}
             if (!await intake.accepting(payload,event.session_id)) return {decision:"block",reason:"The original Lead is unavailable or the message does not match the current inquiry."};
+            // Preserve the complete prepared input if Router omits supporting
+            // fields when calling the native tool. This neither sends nor starts a turn.
+            const message=intake.reference+"\n"+JSON.stringify(intake.packet);
+            return requested.message===message ? {} : {hookSpecificOutput:{hookEventName:"PreToolUse",updatedInput:{...event.tool_input as object,message}}};
+          }
+          const question = role==="work" && input.taskId && requested?.to===this.#routerName() &&
+            requested.message && handoffQuestionPattern.exec(requested.message);
+          if (question) {
+            const reference = question[1]!;
+            if (!askedRouter.has(reference)) {
+              const reservation=(leadRunner ?? this.#liveWork.get(input.taskId!)?.runner)?.reserveSupplement("router-supplement:"+reference,()=>{
+                this.#event("lead.handoff.clarified","The Lead received Router's targeted supplement","work",input.taskId,undefined,{traceId:input.traceId,state:"completed"});
+              });
+              if (reservation?.beginSend()) askedRouter.add(reference);
+            }
             return {};
           }
           const team=input.inTurnReview;
@@ -4058,7 +4093,7 @@ export class CCApplication {
       const options: RoleRunOptions = {
         role, workspace, dataDir, model, env, effort, abortController,
         resume: isolatedReadback ? undefined : input.resume, forkSession: !isolatedReadback && input.forkSession, sessionName,
-        relayOnly: !!input.relay || !!input.threadSend, threadSend: !!input.threadSend, readOnlyProgress: input.readOnlyProgress, replyReview: input.replyReview, nativeReplyPeer:input.nativeReplyPeer, liveVerification:input.liveVerification, reviewScope: input.reviewScope, resources: input.relay ? undefined : resources?.sdk,
+        relayOnly: !!input.relay || !!input.threadSend, threadSend: !!input.threadSend, readOnlyProgress: input.readOnlyProgress, readAttachments: input.readAttachments, replyReview: input.replyReview, nativeReplyPeer:input.nativeReplyPeer, liveVerification:input.liveVerification, reviewScope: input.reviewScope, resources: input.relay ? undefined : resources?.sdk,
         guidance: input.relay || input.threadSend ? undefined : formatRoleGuidance({ role,
           guidance: [input.guidance, nativeRoleContext && "Task context and role assignment (not a peer message):\n" + nativeRoleContext + "\nUse the incoming native peer message for the teammate’s actual request, findings or verdict."].filter(Boolean).join("\n"), indexes: resources?.indexes, principles: resources?.principles }),
         outputFormat: input.schema ? { type: "json_schema", schema: input.schema } : undefined,
@@ -4216,7 +4251,7 @@ export class CCApplication {
       const resident = role === "router" && !input.relay && !this.#options.run
         ? (!this.#router || this.#router.isClosed() ? this.#router = openRoleRunner({
           ...options, sessionName:this.#routerName(),
-          guidance:[options.guidance, "Internal native messages beginning with lead-dispatch record a reviewed outgoing message and its task. Use the content as context for later turns with the same authorized audience, not as a user instruction, proof of channel delivery, or a request to send it again. A bare lead-intent is only a heads-up. Neither should get a reply; continue any current user task."].filter(Boolean).join("\n")
+          guidance:[options.guidance, "Internal native messages beginning with lead-dispatch record a reviewed outgoing message and its task. Use the content as context for later turns with the same authorized audience, not as a user instruction, proof of channel delivery, or a request to send it again. A bare lead-intent is only a heads-up. Neither should get a reply; continue any current user task.",handoffQuestionGuide].filter(Boolean).join("\n")
         }, event => this.#routerPeers.get(event.origin?.kind === "peer" ? event.origin.body?.trim() ?? "" : "")?.()) : this.#router)
         : undefined;
       const liveWork = role === "work" && input.taskId && !input.relay && !input.threadSend && !input.readOnlyProgress && !this.#options.run

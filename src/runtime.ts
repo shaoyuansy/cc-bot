@@ -67,6 +67,7 @@ export const workPermissionEvidence =
 
 export interface SessionOptions {
   readOnlyProgress?: boolean;
+  readAttachments?: boolean;
   nativeReplyPeer?: boolean;
   liveVerification?: boolean;
   replyReview?: boolean;
@@ -93,7 +94,7 @@ export interface SessionOptions {
 }
 
 export function buildSessionOptions({
-  role, workspace, dataDir, model, effort, resume, forkSession, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, threadSend, readOnlyProgress, nativeReplyPeer, liveVerification, replyReview, reviewScope, resources, hooks, agents, guidance
+  role, workspace, dataDir, model, effort, resume, forkSession, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, threadSend, readOnlyProgress, readAttachments, nativeReplyPeer, liveVerification, replyReview, reviewScope, resources, hooks, agents, guidance
 }: Omit<SessionOptions, "input">): Options {
   if (!isAbsolute(workspace) || !isAbsolute(dataDir)) {
     throw new TypeError("workspace and dataDir must be absolute paths");
@@ -108,6 +109,7 @@ export function buildSessionOptions({
       ? "Current runtime capability: an authenticated GitHub credential is available through environment variables. For authorized repository reads, use the official authenticated GitHub API with that existing credential if a native GitHub tool is not available. Do not read out, log, or copy the credential. An anonymous 404 is not an access check." : undefined;
   const outwardOnly = replyReview || reviewScope === "outward";
   const githubTools = githubCredential ? githubReadTools.map(tool => `mcp__${githubReadServer}__${tool}`) : [];
+  const progressTools = nativeReplyPeer ? ["Agent", ...peer, ...(readAttachments ? ["Read"] : [])] : ["Agent"];
   const verificationTools = ["Read","Glob","Grep","Bash",...(nativeReplyPeer ? peer : []),...githubTools];
   const secretReadRules = githubReadTokenFile && isAbsolute(githubReadTokenFile)
     ? ["Read", "Edit", "Write", "Grep"].map(tool => tool + "(//" + githubReadTokenFile.replaceAll("\\", "/").replace(/^\/+/, "") + ")")
@@ -127,8 +129,8 @@ export function buildSessionOptions({
     ] } },
     ...(!outwardOnly && resources && { additionalDirectories: resources.additionalDirectories, plugins: resources.plugins, skills: resources.skills }),
     systemPrompt: { type: "preset", preset: "claude_code", append: instructions },
-    tools: outwardOnly ? (liveVerification ? verificationTools : nativeReplyPeer ? [...peer] : ["StructuredOutput"]) : relayOnly ? ["SendMessage"] : liveVerification ? verificationTools : readOnlyProgress ? (nativeReplyPeer ? ["Agent", ...peer] : ["Agent"]) : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
-    allowedTools: outwardOnly ? (liveVerification ? verificationTools : nativeReplyPeer ? [...peer] : []) : relayOnly ? ["SendMessage"] : liveVerification ? verificationTools : readOnlyProgress ? (nativeReplyPeer ? ["Agent", ...peer] : ["Agent"]) : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel),
+    tools: outwardOnly ? (liveVerification ? verificationTools : nativeReplyPeer ? [...peer] : ["StructuredOutput"]) : relayOnly ? ["SendMessage"] : liveVerification ? verificationTools : readOnlyProgress ? progressTools : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
+    allowedTools: outwardOnly ? (liveVerification ? verificationTools : nativeReplyPeer ? [...peer] : []) : relayOnly ? ["SendMessage"] : liveVerification ? verificationTools : readOnlyProgress ? progressTools : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? [] : parallel),
       ...githubTools],
     ...(githubCredential && {
       mcpServersDelivery: "initialize", // Keep HTTP credentials out of argv and the subprocess environment.

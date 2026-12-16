@@ -310,7 +310,7 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
     },
     reserveSupplement(reference: string, onReceived?: () => void) {
       const turn = pending;
-      if (!turn || turn.supplement || (turn.peer && !turn.peer.received)) return undefined;
+      if (!turn || (turn.supplement && !turn.supplement.received) || (turn.peer && !turn.peer.received)) return undefined;
       const supplement: ActiveSupplement = turn.supplement = { reference, onReceived, received: false };
       const waiting = () => pending === turn && turn.supplement === supplement && !supplement.received;
       return {

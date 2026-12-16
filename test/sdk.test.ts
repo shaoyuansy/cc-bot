@@ -1507,6 +1507,11 @@ test("Router commits intake once even when cold Lead startup fails", {timeout:65
 for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"structured"],[false,false,false,"stop"],[false,false,false,"durable"],[true,false,false,undefined],[false,true,false,undefined],[false,false,true,undefined]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked + " recovery=" + recovery + (miss ? " " + miss : ""), {timeout:75000}, async t => {
   const candidate=blocked?"The current status could not be verified from the available signed fixture.":"Status is green from the signed fixture.";
   const recall = !!miss;
+  const hasImage = miss==="structured" || miss==="durable" || recovery;
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jPuoAAAAASUVORK5CYII=", "base64");
+  let leadSawImage = false, imageDownloads = 0;
+  const needsClarification=miss==="structured";
+  let nativeLeadAddress = "", clarificationReference = "", routerSupplements = 0, leadSawSupplement = false;
   let durableRetry = false, missed = 0;
   const learned = "Earlier measured value: signed fixture uses the green status.";
   let memoryPath = "", routerSawHint = false, leadReadMemory = false, missedFirstSend = false, sawStopReminder = false;
@@ -1521,7 +1526,17 @@ for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"s
       if (miss==="stop") return {type:"text",text:"Done."};
       return {type:"tool_use",id:"toolu_missed_send",name:"StructuredOutput",input:{action:"ignore"}};
     }
-    if(publication) { if (JSON.stringify(request.messages.at(-1)).includes("Complete the native call now")) sawStopReminder = true; return publication; }
+    if(publication) {
+      nativeLeadAddress = publication.input.to;
+      if (JSON.stringify(request.messages.at(-1)).includes("Complete the native call now")) sawStopReminder = true;
+      if (!hasImage) return publication;
+      const split = publication.input.message.indexOf("\n");
+      const original = JSON.parse(publication.input.message.slice(split+1));
+      assert.ok(original.attachmentInputs?.some((x: string) => x.endsWith(".png")));
+      // Exercise the tool bridge when a model drops optional metadata as it calls SendMessage.
+      delete original.attachmentInputs;
+      return {...publication,input:{...publication.input,message:publication.input.message.slice(0,split+1)+JSON.stringify(original)}};
+    }
     if (recall && !sawStopReminder && JSON.stringify(request.messages.at(-1)).includes("you have not called SendMessage for this assignment")) {
       const pending = request.messages.flatMap((_,i) => preparedRouterSend({messages:request.messages.slice(0,i+1)}, "toolu_owned_assign") ?? []);
       const original = pending.at(-1);
@@ -1530,6 +1545,12 @@ for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"s
       return original;
     }
     const sys=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1)),all=JSON.stringify(request.messages);
+    if(last.includes("<cross-session-message") && last.includes("lead-question:") && last.includes("Which exact fixture approval date?")) {
+      assert.ok(needsClarification && nativeLeadAddress && clarificationReference);
+      routerSupplements++;
+      return {type:"tool_use",id:"toolu_router_clarifies",name:"SendMessage",input:{to:nativeLeadAddress,message:"router-supplement:"+clarificationReference+"\nThe exact approval date is 2026-12-15.",summary:"Answer only the input Lead asked for"}};
+    }
+    if(last.includes("toolu_router_clarifies")) return {type:"text",text:"I supplied the missing date."};
     if(last.includes("Structured output provided successfully"))return {type:"text",text:"Verdict recorded."};
     if(sys.includes("You are a temporary reviewer")){
       if(last.includes("toolu_owned_verdict"))return {type:"text",text:"Verdict sent."};
@@ -1541,11 +1562,33 @@ for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"s
       return {type:"tool_use",id:"toolu_owned_verdict",name:"SendMessage",input:{to:lead,message:"review-verdict:"+reference+"\n"+JSON.stringify({accepted:true,finalApproved:!blocked,reason:"Accepted: scope and evidence match.",requesterReply:candidate}),summary:"Independent verdict"}};
     }
     if(sys.includes("You are Work")){
+      if (needsClarification && !all.includes("toolu_lead_asks")) {
+        const raw=request.messages.at(-1)?.content;
+        const texts=typeof raw==="string" ? raw : Array.isArray(raw) ? raw.flatMap(b=>b.type==="text" ? [b.text] : []).join("\n") : "";
+        const protocol=/"clarification":\{"to":"([^"]+)","firstLine":"lead-question:([^"]+)"/.exec(texts.replaceAll("\\\"","\""));
+        assert.ok(protocol,"the native assignment identifies how to ask its Router");
+        clarificationReference=protocol[2]!;
+        return {type:"tool_use",id:"toolu_lead_asks",name:"SendMessage",input:{to:protocol[1]!,message:"lead-question:"+clarificationReference+"\nWhich exact fixture approval date? Please return the isolated missing fact with router-supplement:"+clarificationReference,summary:"Ask Router for the missing date"}};
+      }
+      if (needsClarification && !leadSawSupplement) {
+        if (!all.includes("The exact approval date is 2026-12-15.")) return {type:"text",text:"Waiting for the missing input."};
+        leadSawSupplement=true;
+      }
+      if (hasImage && !all.includes("toolu_read_exact_image")) {
+        assert.match(all,/<cross-session-message.*attachmentInputs/s,"the live native message carries the input");
+        const image=all.match(/Use native Read on ([^"\\]+\.png)/)?.[1];
+        assert.ok(image,"the packet points to the already materialized screenshot");
+        return {type:"tool_use",id:"toolu_read_exact_image",name:"Read",input:{file_path:image}};
+      }
+      if (hasImage && !leadSawImage) {
+        assert.match(all,/"type":"image"/,"SDK Read returned the actual image bytes");
+        leadSawImage=true;
+      }
       if (recall && !all.includes("toolu_recall_memory")) {
-        assert.match(last,/memoryLookupHints/);
-        assert.match(last,/sharedMemoryIndex.*Unrelated Lotus category/s);
+        assert.match(all,/memoryLookupHints/);
+        assert.match(all,/sharedMemoryIndex.*Unrelated Lotus category/s);
         assert.ok(!last.includes("LOTUS_SECONDARY_ONLY"), "secondary indexes are not inlined");
-        assert.match(last,/signed-status\.md/);
+        assert.match(all,/signed-status\.md/);
         assert.ok(!last.includes(learned), "the handoff does not inline a memory body");
         return {type:"tool_use",id:"toolu_recall_memory",name:"Read",input:{file_path:memoryPath}};
       }
@@ -1579,7 +1622,9 @@ for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"s
   const {TaskLedger}=await import("../src/ledger/index.ts");
   const store=new ChannelStore(join(f.dataDir,"channels.sqlite")),ledger=new TaskLedger(join(f.dataDir,"tasks.sqlite"));
   const sent:string[]=[];
-  const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(i){
+  const channels=new ChannelGateway({store,adapters:[{id:"fixture",async receiveResource(ref) {
+    assert.equal(ref.messageId,"owned"); imageDownloads++; return png;
+  },async send(i){
     sent.push(i.text);return {id:i.id,state:"sent",channel:i.channel,conversationId:i.conversationId,messageId:"sent-"+i.id};
   }}]});
   const {openKnowledge}=await import("../src/knowledge/index.ts");
@@ -1595,7 +1640,8 @@ for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"s
   }
   const app=new CCApplication({...f,channels,ledger,findMemoryHints:knowledge.findMemoryHints,readMemoryIndex:knowledge.readMemoryIndex});
   try{
-    channels.receive({channel:"fixture",conversationId:"room",messageId:"owned",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:"Verify the signed status."});
+    channels.receive({channel:"fixture",conversationId:"room",messageId:"owned",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:"Verify the signed status.",
+      ...(hasImage && {attachments:[{id:"signed-image",name:"signed.png",mediaType:"image/png",kind:"image"}]})});
     if(recovery){
       const taskId="saved-study";
       ledger.createTask({id:taskId,title:"Verify signed status",source:{channel:"fixture",conversationId:"room",messageId:"owned"}});
@@ -1621,7 +1667,12 @@ for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"s
       assert.equal(ledger.tasks().length,1);
     }
     await app.waitForWork();
-    assert.ok(requested && reviewed && verdictReceived);
+    assert.ok(requested && reviewed && verdictReceived,JSON.stringify({requested,reviewed,verdictReceived,routerSupplements,leadSawSupplement,leadSawImage,clarificationReference,trace:f.requests.slice(-12).map(r=>{
+      const last=JSON.stringify(r.messages.at(-1));
+      return {role:JSON.stringify(r.system).includes("You are Work")?"work":"other",question:last.includes("Which exact fixture approval date?"),answer:last.includes("The exact approval date"),toolResult:last.includes("tool_result"),cross:last.includes("cross-session-message"),waiting:last.includes("waiting"),recent:last.includes("Waiting for the missing input")};
+    })}));
+    if (hasImage) { assert.ok(leadSawImage); assert.ok(imageDownloads>=1 && imageDownloads<=2,"materialize at most the Router preview and the task image"); }
+    if (needsClarification) { assert.equal(routerSupplements,1); assert.ok(leadSawSupplement); }
     if (recall) assert.ok(routerSawHint && leadReadMemory && (sawStopReminder || durableRetry), "the missed native dispatch is recovered before the Lead recalls an earlier lesson");
     const task=ledger.tasks()[0]!;
     assert.equal(task.work?.reviewOwner,"lead");
