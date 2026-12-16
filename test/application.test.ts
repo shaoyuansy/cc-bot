@@ -1513,6 +1513,8 @@ for (const liveCheckRequested of [false,true]) test("outward review removes imma
     assert.match(guidance??"", /Omit defensive disclaimers/);
     assert.match(guidance??"", /missing check actually limits the answer/);
     assert.match(guidance??"", /remove the irrelevant sentence and approve/);
+    assert.match(guidance??"", /Rewrite report-like wording directly/);
+    assert.match(guidance??"", /routine readbacks/);
     assert.equal(turn.message,draft); reviewed=true;
     return result("reply-review","",{accepted:true,text:expected,reason:"Retained only limitations that answer the question."});
   });

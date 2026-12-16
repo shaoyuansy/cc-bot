@@ -1523,7 +1523,11 @@ test("Router commits intake once even when cold Lead startup fails", {timeout:65
 });
 
 for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"structured"],[false,false,false,"stop"],[false,false,false,"durable"],[true,false,false,undefined],[false,true,false,undefined],[false,false,true,undefined]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked + " recovery=" + recovery + (miss ? " " + miss : ""), {timeout:75000}, async t => {
-  const candidate=blocked?"The current status could not be verified from the available signed fixture.":"Status is green from the signed fixture.";
+  const rewriteStyle = miss==="structured";
+  const candidate=blocked?"The current status could not be verified from the available signed fixture.":rewriteStyle
+    ? "已记录并回读确认发布记录入口，已区分入口信息与既往验证过的范围；本次未重复部署。"
+    : "Status is green from the signed fixture.";
+  const finalReply=rewriteStyle?"记下了。以后查发布记录就看发布页。":candidate;
   const recall = !!miss;
   const hasImage = miss==="structured" || miss==="durable" || recovery;
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jPuoAAAAASUVORK5CYII=", "base64");
@@ -1579,8 +1583,12 @@ for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"s
       const reference=last.match(/review-request:([0-9a-f-]+)/)?.[1];
       const lead=sys.match(/SendMessage to (cc-(?:lead|inquiry|scheduled)-[0-9a-f]+)/)?.[1];
       assert.ok(reference && lead && last.includes(candidate),"Review receives the original Lead's candidate through the SDK");
+      if (rewriteStyle) {
+        assert.match(sys,/Rewrite report-like wording directly/);
+        assert.match(sys,/exact requesterReply/);
+      }
       reviewed=true;
-      return {type:"tool_use",id:"toolu_owned_verdict",name:"SendMessage",input:{to:lead,message:"review-verdict:"+reference+"\n"+JSON.stringify({accepted:true,finalApproved:!blocked,reason:"Accepted: scope and evidence match.",requesterReply:candidate}),summary:"Independent verdict"}};
+      return {type:"tool_use",id:"toolu_owned_verdict",name:"SendMessage",input:{to:lead,message:"review-verdict:"+reference+"\n"+JSON.stringify({accepted:true,finalApproved:!blocked,reason:"Accepted: scope and evidence match.",requesterReply:finalReply}),summary:"Independent verdict"}};
     }
     if(sys.includes("You are Work")){
       if (needsClarification && !all.includes("toolu_lead_asks")) {
@@ -1700,7 +1708,11 @@ for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"s
     if(recovery)assert.equal(task.id,"saved-study");
     assert.equal(task.review?.finalApproved,changedAfterReview?undefined:!blocked);
     assert.equal(task.phase,changedAfterReview?"running":blocked?"closed":"delivered");
-    assert.equal(sent.includes(candidate),!changedAfterReview);
+    assert.equal(sent.filter(text=>text===finalReply).length,changedAfterReview?0:1);
+    if(rewriteStyle) {
+      assert.equal(task.review?.requesterReply,finalReply);
+      assert.ok(!sent.includes(candidate),"do not send the original after approval of the conversational rewrite");
+    }
     if(changedAfterReview)assert.equal(task.interruption?.reason,"unreviewed-result");
     if(blocked)assert.ok(task.closure?.reportReceiptId);
     assert.ok(!f.requests.some(r=>JSON.stringify(r.messages).includes("Speak directly to your teammate from this original session.")));
