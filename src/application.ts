@@ -1096,6 +1096,8 @@ export class CCApplication {
     const task = notice.taskId ? this.ledger.task(notice.taskId) : undefined;
     if (!this.#options.run && task?.work?.reviewOwner==="lead" && !task.work.operation?.authorization &&
         notice.kind==="interruption" && notice.reason==="unreviewed-result") {
+      this.#event("patrol.handoff","Ledger notice handed to the original task Lead for saved-result review",
+        "work",task.id,undefined,{traceId:notice.id});
       await this.#recoverSavedReview(task,notice);
       return notice;
     }
