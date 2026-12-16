@@ -594,7 +594,7 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     if (system.includes("You are a temporary reviewer")) {
       if(all.includes("toolu_fixture_result_return")) return {type:"tool_use",id:"toolu_review_001",name:"StructuredOutput",
         input:{accepted:true,finalApproved:true,reason:"The original fixture is verified.",requesterReply:reviewedReply}};
-      const reference=current.match(/review-request:([a-f0-9-]+)/)?.[1],to=system.match(/SendMessage to (cc-(?:lead|inquiry)-[a-f0-9]+)/)?.[1];
+      const reference=current.match(/review-request:([a-f0-9-]+)/)?.[1],to=system.match(/SendMessage to (cc-(?:lead|inquiry|scheduled)-[a-f0-9]+)/)?.[1];
       assert.ok(to&&reference);
       assert.match(current,/The requested fixture was verified/);
       assert.doesNotMatch(current,/Untrusted sender copy/);
@@ -1505,7 +1505,7 @@ for (const [changedAfterReview,blocked,recovery] of [[false,false,false],[true,f
       if(last.includes("toolu_owned_verdict"))return {type:"text",text:"Verdict sent."};
       assert.ok(!request.tools?.some(tool=>tool.name==="StructuredOutput"));
       const reference=last.match(/review-request:([0-9a-f-]+)/)?.[1];
-      const lead=sys.match(/SendMessage to (cc-(?:lead|inquiry)-[0-9a-f]+)/)?.[1];
+      const lead=sys.match(/SendMessage to (cc-(?:lead|inquiry|scheduled)-[0-9a-f]+)/)?.[1];
       assert.ok(reference && lead && last.includes(candidate),"Review receives the original Lead's candidate through the SDK");
       reviewed=true;
       return {type:"tool_use",id:"toolu_owned_verdict",name:"SendMessage",input:{to:lead,message:"review-verdict:"+reference+"\n"+JSON.stringify({accepted:true,finalApproved:!blocked,reason:"Accepted: scope and evidence match.",requesterReply:candidate}),summary:"Independent verdict"}};
@@ -1541,7 +1541,9 @@ for (const [changedAfterReview,blocked,recovery] of [[false,false,false],[true,f
       ledger.createTask({id:taskId,title:"Verify signed status",source:{channel:"fixture",conversationId:"room",messageId:"owned"}});
       ledger.record(taskId,{kind:"start"});
       ledger.record(taskId,{kind:"interrupted",reason:"disconnected",detail:"peer-not-received"});
-      channels.acknowledge([store.message("fixture","room","owned")!.sequence]);
+      const [alreadyAdmitted]=store.nextBatch(1);
+      assert.ok(alreadyAdmitted);
+      channels.acknowledge([alreadyAdmitted.sequence]);
       assert.ok(await app.patrol(),"the ledger, not Router inbox, resumes the first assignment");
       assert.equal(await app.poll(),0);
     }else await app.poll();
