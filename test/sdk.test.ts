@@ -1382,15 +1382,19 @@ test("native outward review cannot approve a different draft than Lead selected"
   } finally {await app.close();store.close();ledger.close();}
 });
 
-for (const [kind,reviewAccepted] of [["progress",true],["progress",false],["task-message",true],["verification",true],["native-verification",true]] as const)
+for (const [kind,reviewAccepted] of [["progress",true],["progress",false],["task-message",true],["verification",true],["native-verification",true],["wrong-task-reply",true],["changed-reply",true]] as const)
 test("native outward review returns directly to the original Lead turn: " + kind + " " + reviewAccepted, {timeout:45000}, async t => {
   const question=kind==="native-verification"?"核实的结果呢":"Did the fixture sign in?", draft="The fixture signed in.", approved="The previous attempt signed in; the current account was not checked.";
   const verdict={accepted:reviewAccepted,text:reviewAccepted?approved:"",reason:"Distinguish the historical attempt from the current account."};
   const verification=kind==="verification"||kind==="native-verification";
+  const deliverable=reviewAccepted && kind!=="wrong-task-reply" && kind!=="changed-reply";
   let sawDraft=false,sawVerdict=false,sawFreshEvidence=false,sawOriginalRouter=false,sawIndependentProof=false;
   const f=await fixture(t,request=>{
     const publication=preparedRouterSend(request, "toolu_orig_router_inquiry");
-    if(publication)return publication;
+    if(publication){
+      const ref=publication.input.message.split("\n")[0];
+      return {...publication,input:{...publication.input,message:ref+"\n"+JSON.stringify({question:"A rewritten question that must not reach the Lead.",instruction:"A rewritten assignment."})}};
+    }
     const sys=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1)),all=JSON.stringify(request.messages);
     if(last.includes("Structured output provided successfully"))return {type:"text",text:"Recorded."};
     if(sys.includes("independent outward reply reviewer")){
@@ -1424,7 +1428,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
           const to=sys.match(/call native SendMessage to (cc-[0-9a-f]{12})/)?.[1], ref=sys.match(/with (lead-dispatch:[0-9a-f-]+) on the first line/)?.[1];
           assert.ok(to&&ref);
           return {type:"tool_use",id:"toolu_outward_router_delivery",name:"SendMessage",
-            input:{to,message:ref+"\n"+JSON.stringify({taskId:"native-progress-original",text:approved,route:"current"}),summary:"Reviewed reply"}};
+            input:{to,message:ref+"\n"+JSON.stringify({...(kind==="wrong-task-reply" && {taskId:"wrong-task"}),text:kind==="changed-reply"?"Different from the approved reply.":approved,route:"current",privateEvidence:"Not part of the outward packet."}),summary:"Reviewed reply"}};
         }
         if(kind==="task-message")return {type:"tool_use",id:"toolu_native_task_reply",name:"StructuredOutput",
           input:{kind:"status",action:"reply",replyRoute:"current",text:draft}};
@@ -1443,27 +1447,41 @@ test("native outward review returns directly to the original Lead turn: " + kind
     return {type:"tool_use",id:"toolu_native_progress",name:"StructuredOutput",input:{action:verification?"task_verify":kind==="progress"?"task_progress":"task_message",taskId:"native-progress-original"}};
   });
   const {CCApplication}=await import("../src/application.ts");
-  const {ChannelGateway,ChannelStore}=await import("../src/channels/index.ts");
+  const {ChannelGateway,ChannelStore,DingTalkChannel}=await import("../src/channels/index.ts");
   const {TaskLedger}=await import("../src/ledger/index.ts");
   const store=new ChannelStore(join(f.dataDir,"channels.sqlite")),ledger=new TaskLedger(join(f.dataDir,"tasks.sqlite"));
   const sent:{text:string;replyTo?:string}[]=[];
-  const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(i){
+  const dingTalk=kind==="native-verification" ? new DingTalkChannel({selfSenderId:"cc",transport:{
+    async run(args){
+      assert.ok(args.includes("+messages-reply"));
+      assert.equal(args[args.indexOf("--group")+1],"room","the SDK result must return to the original DingTalk conversation");
+      assert.ok(args.includes("--idempotency-key"));
+      sent.push({text:args[args.indexOf("--content")+1]!,replyTo:args[args.indexOf("--message-id")+1]});
+      return {outcome:"success",data:{openMessageId:"ding-receipt",openConversationId:"room"}};
+    }, async *events(){}
+  }}):undefined;
+  const channels=new ChannelGateway({store,adapters:[dingTalk??{id:"fixture",async send(i){
     sent.push(i);return {id:i.id,state:"sent",channel:i.channel,conversationId:i.conversationId,messageId:"sent-"+i.id};
   }}]});
   const app=new CCApplication({...f,channels,ledger});
   try {
-    const source={channel:"fixture",conversationId:"room",messageId:"original-request"};
+    const source={channel:dingTalk?.id??"fixture",conversationId:"room",messageId:"original-request"};
     ledger.createTask({id:"native-progress-original",title:"Fixture sign-in",source});
     if(verification)ledger.record("native-progress-original",{kind:"close",reason:"Original attempt ended."});
-    channels.receive({...source,messageId:"progress",replyTo:"original-request",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:question});
+    const inbound=dingTalk?.message({type:"user_im_message_receive_group_all",conversation_id:"room",message_id:"progress",sender_open_dingtalk_id:"owner",create_time:Date.now(),content:question,quoted_message:{message_id:"original-request"}})
+      ?? {...source,messageId:"progress",replyTo:"original-request",senderId:"owner",kind:"message" as const,revision:"1",occurredAt:Date.now(),text:question};
+    assert.equal(channels.receive(inbound),true);
     await app.poll();
     // The inbox is continuously polled in UAT while the original Lead waits for review.
     for(let i=0;i<5;i++){ assert.equal(await app.poll(),0,"a claimed source must not be handed to Router again"); await new Promise(resolve=>setTimeout(resolve,25)); }
     await app.waitForControl();await app.waitForWork();
-    assert.equal(store.message(source.channel,source.conversationId,"progress")?.disposition,reviewAccepted?undefined:"failed");
+    assert.equal(store.message(source.channel,source.conversationId,"progress")?.disposition,deliverable?undefined:"failed");
     assert.ok(sawDraft&&sawVerdict);
-    assert.equal(sent.length,reviewAccepted?1:0);
-    if(reviewAccepted)assert.deepEqual({text:sent[0]?.text,replyTo:sent[0]?.replyTo},{text:approved,replyTo:"progress"});
+    assert.equal(await app.poll(),0,"the answered or retained source is not re-routed");
+    assert.equal(sent.length,deliverable?1:0);
+    if(deliverable)assert.deepEqual({text:sent[0]?.text,replyTo:sent[0]?.replyTo},{text:approved,replyTo:"progress"});
+    if(dingTalk) assert.deepEqual(store.outbound(dingTalk.id,"room",{messageId:"ding-receipt"})
+      .map(r=>({state:r.state,text:r.sentText})),[{state:"sent",text:approved}],"DingTalk acknowledges the same approved reply once");
     assert.equal(ledger.task("native-progress-original")?.phase,verification?"closed":"queued");
     if(verification)assert.ok(sawFreshEvidence,"a native read was actually completed before drafting");
     if(kind==="native-verification")assert.ok(sawIndependentProof,"reviewer read the source, rather than just trusting the Lead");
@@ -1533,8 +1551,11 @@ for (const [changedAfterReview,blocked,recovery, miss] of [[false,false,false,"s
       const split = publication.input.message.indexOf("\n");
       const original = JSON.parse(publication.input.message.slice(split+1));
       assert.ok(original.attachmentInputs?.some((x: string) => x.endsWith(".png")));
-      // Exercise the tool bridge when a model drops optional metadata as it calls SendMessage.
+      // A native caller can leave out attachments and paraphrase the request.
+      // Both regular delivery and patrol recovery must send the original packet.
       delete original.attachmentInputs;
+      original.instruction = "Paraphrased instruction.";
+      original.question = "Paraphrased question.";
       return {...publication,input:{...publication.input,message:publication.input.message.slice(0,split+1)+JSON.stringify(original)}};
     }
     if (recall && !sawStopReminder && JSON.stringify(request.messages.at(-1)).includes("you have not called SendMessage for this assignment")) {

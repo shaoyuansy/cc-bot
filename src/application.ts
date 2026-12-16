@@ -413,13 +413,8 @@ type NativeInquiry = {reference:string; recipient:string; routerSessionId?:strin
 const handoffQuestionPattern = /^lead-question:((?:router-inquiry|router-scheduled):[a-f0-9-]+)\n/;
 const handoffQuestionGuide = "A native message starting with lead-question is a missing-input request from the original task Lead, not a new task or outward reply. Locate the exact requested item in the original source or the handoff you sent. Reply with native SendMessage to the actual SDK peer that asked, beginning with router-supplement: followed by the exact reference from the lead-question first line and a newline. Give only the requested item, or the concrete reason you cannot retrieve it. Do not replay the task, ask the requester to restate accessible material, or share outside the task.";
 const nativeLeadActions = ["work","task_message","task_verify","task_progress"] as const;
-function matchesAssignment(value:unknown, expected:object):boolean {
-  if (!value || typeof value!=="object") return false;
-  const actual=value as Record<string,unknown>, packet=expected as Record<string,unknown>;
-  return ["action","taskId","question","instruction","scheduleId"].every(key=>actual[key]===packet[key]);
-}
 type RouterPublication = { attempted: () => boolean; reminded: boolean; structured: boolean; taskId?: string; traceId: string };
-type RouterIntake = {reference:string; packet:object; accepting:(data:unknown,routerSessionId?:string)=>Promise<boolean>};
+type RouterIntake = {reference:string; packet:object; accepting:()=>Promise<boolean>};
 
 type NativeThreadSend = { to: string; reference: string; sessionId: string; beginSend?: () => boolean };
 type PeerRelay = { to: string; message: string; summary: string };
@@ -427,6 +422,7 @@ type LeadDispatchIntent = {
   reference: string; receiver: string; workEventId: string; taskId: string;
   available: Promise<boolean>;
   observePacket: (text:string) => void;
+  reviewedReply?: boolean;
 };
 type TraceScope = Pick<ConsoleEvent, "traceId" | "taskId">;
 type ControlPeer = { name: string; reference: string };
@@ -581,6 +577,7 @@ export class CCApplication {
     for (const entry of entries) this.#event(refused ? "inbox.refused" : "inbox.failed",
       refused ? "Provider refused this turn; original source retained"
         : replyReviewRejected(error) ? "Reply review rejected the draft; nothing was sent and the source was retained"
+        : error instanceof RoleRunError && error.code==="native-lead-router-reply-mismatch" ? "Lead did not hand off the approved reply; nothing was sent and the source was retained"
         : error instanceof RoleRunError && error.code==="peer-not-received" ? "Router could not commit the native assignment; the source was retained"
         : "The request failed; original source retained", role,
       undefined, undefined, { traceId: traceOf(entry), state: "failed" });
@@ -1716,8 +1713,8 @@ export class CCApplication {
         });
         if (!reservation) return false;
         ready.resolve(true);
-        this.#routerIntakes.set(key,{reference,packet,accepting:async data=>{
-          if (sent || !matchesAssignment(data,packet) || this.#liveWork.get(task.id)!==live || !reservation.beginSend()) return false;
+        this.#routerIntakes.set(key,{reference,packet,accepting:async ()=>{
+          if (sent || this.#liveWork.get(task.id)!==live || !reservation.beginSend()) return false;
           sent=true;return true;
         }});
         try { await this.#publishReadyLead(recipient,reference,packet,traceId,()=>sent,task.id); }
@@ -1747,8 +1744,8 @@ export class CCApplication {
       if(!running) return false;
       running=running.catch(error=>{if(this.#available())this.#recordSourceFailure([entry],error,"work");}).finally(released);
       if (!await this.#waitLeadReady(ready.promise)) return false;
-      this.#routerIntakes.set(key,{reference,packet,accepting:async data=>{
-        if(sent || finished || this.channels.store.message(source.channel,source.conversationId,source.messageId,true)?.sequence!==entry.sequence || !matchesAssignment(data,packet))return false;
+      this.#routerIntakes.set(key,{reference,packet,accepting:async ()=>{
+        if(sent || finished || this.channels.store.message(source.channel,source.conversationId,source.messageId,true)?.sequence!==entry.sequence)return false;
         onSending?.();sent=true;return true;
       }});
       this.#event("lead.ready","Original Lead is ready for native SendMessage","work",task?.id??operation,undefined,{traceId});
@@ -1779,7 +1776,7 @@ export class CCApplication {
 
   async #publishReadyLead(recipient:string,reference:string,packet:object,traceId:string,attempted:()=>boolean,taskId?:string) {
     const publication: RouterPublication = {attempted, reminded:false, structured:false, taskId, traceId};
-    const turn = {objective:routerPublicationPrefix+" Use native SendMessage exactly once with the supplied recipient and packet; do not re-decide, start a session, send an external reply, or call ListAgents. Then return ignore.",
+    const turn = {objective:routerPublicationPrefix+" Use native SendMessage exactly once with the supplied recipient and assignment reference. Copy the reference on the first line; the original packet is already bound to that reference. Do not re-decide, start a session, send an external reply, or call ListAgents. Then return ignore.",
       message:JSON.stringify({to:recipient,message:reference+"\n"+JSON.stringify(packet)})};
     const scope = {taskId,traceId,publication};
     const result = await this.#askRouter(turn,undefined,scope);
@@ -1827,8 +1824,8 @@ export class CCApplication {
     }).finally(()=>{finished=true;ready.resolve(false);});
     try {
       if (!await this.#waitLeadReady(ready.promise)) return false;
-      this.#routerIntakes.set(key,{reference,packet,accepting:async data=>{
-        if(sent||finished||!matchesAssignment(data,packet))return false;
+      this.#routerIntakes.set(key,{reference,packet,accepting:async ()=>{
+        if(sent||finished)return false;
         onSending?.();sent=true;return true;
       }});
       this.#event("lead.ready","Task Lead is ready for the saved assignment","work",task.id,undefined,{traceId:notice.id});
@@ -2323,7 +2320,7 @@ export class CCApplication {
     const team:InTurnReview={receiver:"cc-reply-review-"+suffix,lead:config.incoming?.recipient ?? "cc-progress-lead-"+suffix,
       request:"reply-draft:"+ref,response:"reply-verdict:"+ref,replyOnly:true};
     const ready=Promise.withResolvers<void>(), abort=new AbortController();
-    const dispatch=this.#prepareDispatchIntent(task.id,ref,traceId,"lead-dispatch:"+ref);
+    const dispatch=this.#prepareDispatchIntent(task.id,ref,traceId,"lead-dispatch:"+ref,true);
     const contract=requesterReplyGuide + " " + (config.purpose==="verification" ? "The requester asked for a factual check. Ask which read-only source was checked and what it actually returned; an answer based only on the absence of a record is not a performed check. Separate historical from current evidence." : config.purpose==="progress" ? progressReplyGuide +
       " Distinguish historic results from facts checked now." : " Review this task reply at the chosen audience, not the business operation itself.") +
       " Never claim a new check, a user confirmation or a successful operation unless the record shows it. Report the precise remaining check without turning factual uncertainty into a stock disclaimer.";
@@ -2348,7 +2345,7 @@ export class CCApplication {
           "If you choose to reply, send the draft from this turn using native SendMessage to " + team.receiver +
           ". Put " + team.request + " on the first line, then " + (config.purpose==="task-reply" ? "JSON with text and route (current, current-private, or original)" : "JSON with text and route set to current") + ". Wait for " +
           team.response + " in this same turn. If approved, call native SendMessage to " + dispatch.target.receiver + " with " + dispatch.target.reference +
-          " on the first line, then JSON with taskId, full approved text and the approved route, without internal evidence or credentials. Then return the exact approved text and route. If rejected, do not present the unapproved draft as ready."].filter(Boolean).join(" ")});
+          " on the first line, then JSON with the full approved text and approved route. The task is already bound to this reference; do not include internal evidence or credentials. Then return the exact approved text and route. If rejected, do not present the unapproved draft as ready."].filter(Boolean).join(" ")});
       const proposed=config.extract(lead);
       if (!proposed) return {lead,approvedText:undefined};
       let verdict: ({accepted?:boolean;text?:string;reason?:string}&RouterMemory)|undefined, received: {candidate?:string;route?:string}|undefined;
@@ -2365,7 +2362,7 @@ export class CCApplication {
       try {if(packet)handedOff=JSON.parse(packet.slice(dispatch.target.reference.length+1));} catch {}
       if (!text ||
           handedOff?.taskId!==task.id || handedOff.route!==proposed.route || requesterReadyText(handedOff.text??"")!==text)
-        throw new ReplyDraftRejected("The Lead's native delivery packet did not match the independently approved reply.");
+        throw new RoleRunError("native-lead-router-reply-mismatch");
       if (!lead.dispatchIntentSubmitted)
         throw new RoleRunError("native-lead-router-handoff-missing");
       let timer:ReturnType<typeof setTimeout>|undefined;
@@ -3900,10 +3897,10 @@ export class CCApplication {
     return receipt;
   }
 
-  #prepareDispatchIntent(taskId: string, workEventId: string, traceId?: string, reference = "lead-dispatch:" + randomUUID()) {
+  #prepareDispatchIntent(taskId: string, workEventId: string, traceId?: string, reference = "lead-dispatch:" + randomUUID(), reviewedReply = false) {
     const accepted = Promise.withResolvers<void>();
     let packet:string|undefined;
-    const target: LeadDispatchIntent = {reference,receiver:this.#routerName(),workEventId,taskId,
+    const target: LeadDispatchIntent = {reference,receiver:this.#routerName(),workEventId,taskId,reviewedReply,
       available:this.startRouter().then(() => true, () => false),
       observePacket:text=>{
         packet=text;
@@ -4016,12 +4013,10 @@ export class CCApplication {
           const nativeIntent = input.dispatchIntent;
           const requested = event.tool_input as {to?: string; message?: string} | null;
           const intake=role==="router" && requested?.to && requested.message ? this.#routerIntakes.get(requested.to+"\u0000"+requested.message.split("\n",1)[0]) : undefined;
-          if (intake && requested?.message?.startsWith(intake.reference+"\n")) {
-            let payload:unknown;
-            try {payload=JSON.parse(requested.message.slice(intake.reference.length+1));} catch {}
-            if (!await intake.accepting(payload,event.session_id)) return {decision:"block",reason:"The original Lead is unavailable or the message does not match the current inquiry."};
-            // Preserve the complete prepared input if Router omits supporting
-            // fields when calling the native tool. This neither sends nor starts a turn.
+          if (intake && requested?.message) {
+            if (!await intake.accepting()) return {decision:"block",reason:"The original Lead is no longer ready to receive this assignment."};
+            // The recipient plus one-time reference selects the prepared packet.
+            // Do not transmit a model-written copy in place of the original.
             const message=intake.reference+"\n"+JSON.stringify(intake.packet);
             return requested.message===message ? {} : {hookSpecificOutput:{hookEventName:"PreToolUse",updatedInput:{...event.tool_input as object,message}}};
           }
@@ -4058,9 +4053,23 @@ export class CCApplication {
           if (nativeIntent && requested?.to === nativeIntent.receiver && requested.message?.startsWith(nativeIntent.reference+"\n")) {
             if (dispatchToolUseId) return {decision:"block",reason:"The outward message was already handed off."};
             if (!await nativeIntent.available) return {decision:"block",reason:"The Router intake is unavailable; finish and return the task result."};
+            let message=requested.message.trim();
+            if (nativeIntent.reviewedReply) {
+              const verdictBody=team?.peerVerdict?.slice((team.response.length ?? 0)+1);
+              try {
+                const reply=JSON.parse(message.slice(nativeIntent.reference.length+1));
+                const verdict=verdictBody ? JSON.parse(verdictBody) : undefined;
+                const reviewed = team?.received ? outwardDraft(team.received.slice(team.request.length+1),!!input.liveVerification) : undefined;
+                if (!team?.returned || !verdict?.accepted || typeof verdict.text!=="string" || !reviewed || team.candidate!==reviewed.candidate ||
+                    typeof reply.text!=="string" || requesterReadyText(reply.text)!==requesterReadyText(verdict.text) ||
+                    reply.route!==(reviewed.route??"current") || (reply.taskId!==undefined && reply.taskId!==nativeIntent.taskId))
+                  return {decision:"block",reason:"Send the exact independently approved reply and route, not a different task or draft."};
+                message=nativeIntent.reference+"\n"+JSON.stringify({taskId:nativeIntent.taskId,text:verdict.text,route:reply.route});
+              } catch {return {decision:"block",reason:"Send the approved text and route as a reply payload."};}
+            }
             dispatchToolUseId=event.tool_use_id;
-            nativeIntent.observePacket(requested.message.trim());
-            return {};
+            nativeIntent.observePacket(message);
+            return message===requested.message ? {} : {hookSpecificOutput:{hookEventName:"PreToolUse",updatedInput:{...event.tool_input as object,message}}};
           }
           const residentRelay = input.supplementRelay ?? (role === "router" ? this.#residentRelay : undefined);
           const findings = input.controlPeer && (event.tool_input as { message?: string } | null)?.message;
