@@ -19,7 +19,7 @@ import { historicalFinalReply, nativeReplyText, nativeTranscriptPath } from "./c
 import type { PeerPublisherProgress, RoleRunOptions, RoleResult } from "./role-runner.ts";
 import { workPermissionEvidence, type Role } from "./runtime.ts";
 import type { RouterMemoryChange } from "./knowledge/index.ts";
-import { formatRoleGuidance, formatTurn } from "./turn.ts";
+import { formatRoleGuidance, formatTurn, routerPublicationPrefix } from "./turn.ts";
 import { workCompletion } from "./work-result.ts";
 import { OperationEvidence, handoffFingerprint, meetsOperationGoal, operationCheckpoint, operationReportGuide, operationSummary } from "./operation-evidence.ts";
 import { reviewAgents } from "./review/roles.ts";
@@ -1779,7 +1779,7 @@ export class CCApplication {
 
   async #publishReadyLead(recipient:string,reference:string,packet:object,traceId:string,attempted:()=>boolean,taskId?:string) {
     const publication: RouterPublication = {attempted, reminded:false, structured:false, taskId, traceId};
-    const turn = {objective:"Publish the already decided task assignment to its ready Lead. Use native SendMessage exactly once with the supplied recipient and packet; do not re-decide, start a session, send an external reply, or call ListAgents. Then return ignore.",
+    const turn = {objective:routerPublicationPrefix+" Use native SendMessage exactly once with the supplied recipient and packet; do not re-decide, start a session, send an external reply, or call ListAgents. Then return ignore.",
       message:JSON.stringify({to:recipient,message:reference+"\n"+JSON.stringify(packet)})};
     const scope = {taskId,traceId,publication};
     const result = await this.#askRouter(turn,undefined,scope);
@@ -3960,7 +3960,7 @@ export class CCApplication {
       turn = { ...turn, operatorPrinciples: resources.operatorPrinciples };
     if (role === "router" && !input.relay) {
       const contactFacts = resources?.contactFacts?.(turn.message) ?? [];
-      if (!turn.objective.startsWith("Publish the already decided task assignment")) {
+      if (!turn.objective.startsWith(routerPublicationPrefix)) {
         const [memoryHints, sharedMemoryIndex] = await this.#memoryContext([turn.message]);
         if (memoryHints.length || sharedMemoryIndex) turn = { ...turn, memoryHints, sharedMemoryIndex };
       }

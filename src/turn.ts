@@ -1,6 +1,8 @@
 import { operationStageGuide } from "./operation-evidence.ts";
 import type { Role } from "./runtime.ts";
 
+export const routerPublicationPrefix = "Publish the already decided task assignment to its ready Lead.";
+
 export interface Turn {
   role?: Role;
   objective: string;

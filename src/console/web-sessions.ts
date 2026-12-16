@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { open, readdir, lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { committedNativeUsage } from "./native-usage.ts";
+import { routerPublicationPrefix } from "../turn.ts";
 import { channelOrigin, noticeOrigin, type RouterOrigin } from "./router-origin.ts";
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -205,6 +206,10 @@ function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls:
       } catch {}
       return [];
     }
+    // The publication turn is a host-prepared argument envelope, not another
+    // inbound message. Its actual SendMessage call/result stay in tool history.
+    if (role === "router" && objective.startsWith(routerPublicationPrefix))
+      return [{id:row.uuid,role:"user",kind:"router-packet-boundary",text:"",createdAt,...nativeTurn}];
     if (role === "router" && /^(Communicate the recorded Control operation result|Use the completed Control lookup|The attached work passed temporary review|Deliver the already decided supplement)/.test(objective)) return [];
     const message = payload ? safeText(entity(payload)) : "";
     const workInstruction = role === "work" && content.startsWith("<turn>\n<role>work</role>")

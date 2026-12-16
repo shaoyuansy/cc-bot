@@ -172,3 +172,41 @@ test("the saved Lead conclusion is shown once by native entry identity, with a l
   assert.equal(showsTaskConclusion(messages,"A separate conclusion","latest:0"),false);
   assert.equal(showsTaskConclusion([...messages,{id:"tool",role:"tool",text:"Verified result"}],"Verified result"),false);
 });
+
+test("Router history keeps native SendMessage but does not display its prepared payload as a user message", async t => {
+  const {formatTurn} = await import("../src/turn.ts");
+  const {executionTurns} = await import("../packages/web-console/src/execution-turns.ts");
+  const dataDir=await mkdtemp(join(tmpdir(),"cc-router-publish-history-"));
+  t.after(()=>rm(dataDir,{recursive:true,force:true}));
+  const sessionId="23bbf8a1-3919-4563-b939-1e72f2fa678c";
+  const dir=join(dataDir,"claude","projects","fixture");await mkdir(dir,{recursive:true});
+  const file=join(dir,sessionId+".jsonl");
+  const packet={to:"cc-inquiry-fixture",message:"router-inquiry:fixture\\noriginal question"};
+  const source={channel:"dingtalk",conversationId:"fixture",messageId:"original"};
+  const publish="Publish the already decided task assignment to its ready Lead. Use native SendMessage exactly once.";
+  const row=(id:string,type:"user"|"assistant",content:unknown)=>JSON.stringify({type,uuid:id,sessionId,message:{content}})+"\n";
+  const inlet=formatTurn({role:"router",objective:"Understand and process this channel message.",message:JSON.stringify(packet),
+    evidence:["Original channel request: "+JSON.stringify({source})]});
+  await writeFile(file,row("incoming","user",inlet));
+  const params={dataDir,sessionId,active:false,role:"router" as const,resolveOrigin:()=>"DingTalk"};
+  const initial=await nativeSessionPage({...params,query:new URLSearchParams()});
+  await appendFile(file,[
+    row("prepare","user",formatTurn({role:"router",objective:publish,message:JSON.stringify(packet)})),
+    row("retry","user",formatTurn({role:"router",objective:publish+" You have not called SendMessage for this assignment.",message:JSON.stringify(packet)})),
+    row("send","assistant",[{type:"tool_use",id:"native-send",name:"SendMessage",input:packet}]),
+    row("result","user",[{type:"tool_result",tool_use_id:"native-send",content:"Delivered to Lead"}])
+  ].join(""));
+  const newest=await nativeSessionPage({...params,query:new URLSearchParams()});
+  assert.deepEqual(newest?.items.map(x=>x.id),["incoming","prepare","retry","send:0","result:0"]);
+  assert.equal(newest?.items[0]?.text,JSON.stringify(packet),"identical literal text sent by the user is not hidden");
+  assert.equal(newest?.items[0]?.originLabel,"DingTalk");
+  assert.deepEqual(newest?.items.slice(1,3).map(x=>[x.kind,x.text]),[["router-packet-boundary",""],["router-packet-boundary",""]]);
+  assert.equal(newest?.items[3]?.toolName,"SendMessage");
+  assert.equal(newest?.items[4]?.text,"Delivered to Lead");
+  const more=await nativeSessionPage({...params,query:new URLSearchParams({checkpoint:initial!.checkpoint})});
+  assert.deepEqual(more?.items.map(x=>x.id),["prepare","retry","send:0","result:0"]);
+  const rendered=executionTurns(newest!.items);
+  const bubbles=rendered.flatMap(turn=>turn.kind==="standalone" && turn.row.kind==="message" ? [turn.row.message.id] : []);
+  assert.deepEqual(bubbles,["incoming"]);
+  assert.equal(rendered.find(turn=>turn.kind==="turn")?.toolCount,1);
+});
