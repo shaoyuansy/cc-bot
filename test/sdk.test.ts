@@ -1928,3 +1928,35 @@ for (const accepted of [true,false]) test("ledger recovery uses native Review fo
     finally { reopened.close(); }
   } finally { await app.close();store.close();ledger.close(); }
 });
+
+
+test("resident Router does not consume an older native peer result as the next user turn", {timeout:45000}, async t=>{
+  const peerStarted=Promise.withResolvers<void>(), finishPeer=Promise.withResolvers<void>();
+  const f=await fixture(t,request=>{
+    const last=JSON.stringify(request.messages.at(-1));
+    if(last.includes("toolu_overlap_native_send"))return {type:"text",text:"Handoff sent."};
+    if(last.includes("Send the old native handoff"))return {type:"tool_use",id:"toolu_overlap_native_send",name:"SendMessage",
+      input:{to:"cc-overlap-router",message:"old-native-overlap\nPrevious reply from Lead.",summary:"Previous reply"}};
+    if(last.includes("New requester question"))return {type:"text",text:"Result for the new requester."};
+    if(last.includes("old-native-overlap")) {
+      peerStarted.resolve();
+      return {type:"text",text:"Old peer handling finished.",wait:finishPeer.promise};
+    }
+    return {type:"text",text:"Router is ready."};
+  },{skipThreadPublisher:true});
+  const {openRoleRunner}=await import("../src/role-runner.ts");
+  const peers:string[]=[];
+  const router=openRoleRunner({...f,role:"router",sessionName:"cc-overlap-router"},e=>{if(e.origin?.kind==="peer")peers.push(e.origin.body??"");});
+  const sender=openRoleRunner({...f,role:"work",sessionName:"cc-overlap-lead"});
+  try {
+    await router.run({objective:"Initialize Router.",message:"Router startup."});
+    const send=sender.run({objective:"Send the earlier result.",message:"Send the old native handoff"});
+    void send.catch(()=>{});
+    await peerStarted.promise;
+    const reply=router.run({objective:"Answer the current user.",message:"New requester question."});
+    finishPeer.resolve();
+    assert.equal((await reply).text,"Result for the new requester.");
+    assert.match(peers.join(" "),/old-native-overlap/);
+    await send;
+  } finally {finishPeer.resolve();await Promise.all([router.close(),sender.close()]);}
+});

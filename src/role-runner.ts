@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { SDKControlGetContextUsageResponse, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { openConversation } from "./conversation.ts";
 import type { SessionOptions } from "./runtime.ts";
@@ -73,6 +74,7 @@ type ActiveSupplement = {
 
 interface Pending {
   start: number;
+  inputId?: string;
   first?: number;
   error?: string;
   permissionDenials?: Map<string, string>;
@@ -151,6 +153,14 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
           }
         }
         if (!turn) continue;
+        // The resident Router may still be finishing an unsolicited native Lead
+        // message when the next channel input is queued. Match the SDK result to
+        // this input; the earlier peer receipt still reaches observePeer above.
+        if (turn.inputId && event.type==="result") {
+          const ids = "user_message_uuids" in event && event.user_message_uuids?.length
+            ? event.user_message_uuids : "user_message_uuid" in event && event.user_message_uuid ? [event.user_message_uuid] : [];
+          if (ids.length ? !ids.includes(turn.inputId) : event.origin?.kind==="peer") continue;
+        }
         if (turn.peer && !turn.peer.received) {
           if (event.type === "user" && event.origin?.kind === "peer") {
             for (const reference of turn.peer.remaining) {
@@ -303,9 +313,10 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
       if (closed) return Promise.reject(closed);
       if (pending) return Promise.reject(new Error("A role turn is still running"));
       completedTurn = false;
+      const sentId = inputId ?? (options.role==="router" ? randomUUID() : undefined);
       return new Promise<RoleResult>((resolve, reject) => {
-        pending = { start: performance.now(), dependencies: new Map(), observe, resolve, reject };
-        handle.send(formatTurn(turn), false, inputId);
+        pending = { start: performance.now(), inputId:options.role==="router"?sentId:undefined, dependencies: new Map(), observe, resolve, reject };
+        handle.send(formatTurn(turn), false, sentId);
       });
     },
     reserveSupplement(reference: string, onReceived?: () => void) {
