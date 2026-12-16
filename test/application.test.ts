@@ -919,7 +919,7 @@ test("a quoted permission retry checks current access without resuming a denied 
       return result("router", "", { action: "reply", text: "Workspace metadata is readable. Bash is not verified." });
     }
     assert.equal(turn.message, "\u518d\u8bd5\u8bd5");
-    assert.match(options.guidance ?? "", /runtimeAccess true/);
+    assert.match(options.guidance ?? "", /If a matched task needs checks or history, assign its Lead/);
     assert.ok(turn.evidence?.some(line => line.startsWith("{") && JSON.parse(line).id === f.ledger.tasks()[0]!.id));
     return result("router", "", { action: "control", taskId: f.ledger.tasks()[0]!.id, runtimeAccess: true });
   });
