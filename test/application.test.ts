@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { CCApplication } from "../src/application.ts";
+import { replyTimeLabel } from "../src/reply-time.ts";
 import { ChannelGateway, ChannelStore } from "../src/channels/index.ts";
 import type { ChannelAdapter, SendIntent, InboundMessage } from "../src/channels/index.ts";
 import { TaskLedger } from "../src/ledger/index.ts";
@@ -1500,6 +1501,14 @@ test("an interim verdict goes back to Lead decision and reuses this task's Contr
   assert.equal(router, 1);
 });
 
+test("reply time is conversational Beijing time across local date boundaries", () => {
+  const morning = Date.parse("2026-12-16T01:19:55Z");
+  assert.equal(replyTimeLabel("2026-12-16T01:22:00Z", morning), "9:22");
+  assert.equal(replyTimeLabel("2026-12-16T16:02:00Z", morning), "明天 0:02");
+  assert.equal(replyTimeLabel("2026-12-18T01:22:00Z", morning), "12月18日 9:22");
+  assert.equal(replyTimeLabel("2027-01-02T01:22:00Z", morning), "2027年1月2日 9:22");
+});
+
 test("new task gives an explicit or rough estimate, or a distinct progress check", async t => {
   const expectedAt = new Date(Date.now() + 3_600_000).toISOString();
   let existingTask: string | undefined;
@@ -1511,13 +1520,20 @@ test("new task gives an explicit or rough estimate, or a distinct progress check
     });
     if (role === "work") return result("work", "fixture note");
     return result("review", "", {accepted:true,finalApproved:true,reason:"Verified"});
+  },undefined,undefined,undefined,async (_options,turn) => {
+    if (turn.currentFacts?.includes("Reply purpose: acceptance")) {
+      assert.doesNotMatch(turn.message, /UTC|\d{4}-\d{2}-\d{2}|\u5317\u4eac\u65f6\u95f4/u);
+      const label=turn.currentFacts.find(fact=>fact.startsWith("Preserve the exact deadline shown in the draft: "));
+      assert.ok(label && !label.includes(expectedAt) && !label.includes("T01:22"));
+    }
+    return result("outward-review","",{accepted:true,text:turn.message,reason:"Matches the draft."});
   });
   f.channels.receive(message("with-time", "With estimate"));
   await f.app.poll();
   await f.app.waitForWork();
   const acks = () => f.sent.filter(send => send.id.endsWith(":ack"));
   assert.equal(acks().length, 1);
-  assert.match(acks()[0]!.text, /^ok，我来看看到底哪里卡住了，应该 (?:明天 )?\d{2}:\d{2} 前能做完。$/u);
+  assert.match(acks()[0]!.text, /^ok，我来看看到底哪里卡住了，应该 (?:明天 )?\d{1,2}:\d{2} 前能做完。$/u);
   assert.doesNotMatch(acks()[0]!.text, /预计完成|北京时间|\n/u);
   assert.equal(acks()[0]!.replyTo, "with-time");
   const [task] = f.ledger.tasks();
@@ -1542,7 +1558,7 @@ test("new task gives an explicit or rough estimate, or a distinct progress check
   f.channels.receive(message("rough", "Check log access"));
   await f.app.poll(); await f.app.waitForWork();
   const rough = f.ledger.tasks().find(task => task.source?.messageId === "rough")!;
-  assert.match(acks()[2]!.text, /^好，我来看看，应该 (?:明天 )?\d{2}:\d{2} 前能做完。$/u);
+  assert.match(acks()[2]!.text, /^好，我来看看，应该 (?:明天 )?\d{1,2}:\d{2} 前能做完。$/u);
   assert.equal(f.ledger.receipt(acks()[2]!.id)?.promisedAt, rough.expectedAt);
   assert.ok(Date.parse(rough.expectedAt!) >= before + 180_000);
   assert.ok(Date.parse(rough.expectedAt!) <= Date.now() + 180_000);
@@ -1746,7 +1762,7 @@ test("a planned progress check asks the original Lead and can be replaced by a c
   await f.app.patrol(); await f.app.waitForWork();
   assert.equal(checks,1);
   assert.equal(f.sent.length,1);
-  assert.match(f.sent[0]!.text,/^权限有了，我正在对数据。应该 (?:明天 )?\d{2}:\d{2} 前能做完。$/u);
+  assert.match(f.sent[0]!.text,/^权限有了，我正在对数据。应该 (?:明天 )?\d{1,2}:\d{2} 前能做完。$/u);
   assert.doesNotMatch(f.sent[0]!.text,/预计完成|北京时间|\n/u);
   assert.equal(f.ledger.task(task.id)?.expectedAt,revised);
   assert.equal(f.ledger.task(task.id)?.checkInAt,undefined);

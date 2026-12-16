@@ -1,3 +1,4 @@
+import { replyTimeLabel } from "./reply-time.ts";
 import { retainedOperationDeadline } from "./operation-lifetime.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -269,7 +270,7 @@ const focusedReplyGuide = "Answer the current question, not the whole thread. Fo
 
 const diagnosticReplyGuide = focusedReplyGuide + " In investigations, give the confirmed finding, the exact missing evidence and what it would establish. Distinguish not checked, no match and unavailable. Report an access restriction only if observed for that check.";
 const conversationalReply = "Write like a teammate, in first person (I or 我). Use a name only when useful. Give the result and next step in everyday language.";
-const requesterReplyGuide = conversationalReply + " " + diagnosticReplyGuide + " Keep internal handoffs, local paths, IDs and traces in the task record; a requested shareable link is not an internal locator. For a contact update, read back the saved profile and report who confirmed what changed.";
+const requesterReplyGuide = conversationalReply + " " + diagnosticReplyGuide + " Default to Beijing local time for everyday chat: say the clock time for today, tomorrow plus the clock time for tomorrow, and month/day when farther away. Do not add a time zone unless the requester needs a conversion or asks for one.  Keep internal handoffs, local paths, IDs and traces in the task record; a requested shareable link is not an internal locator. For a contact update, read back the saved profile and report who confirmed what changed.";
 const liveVerificationGuide = "Perform the concrete evidence check needed to answer the current requester. Read the recorded relevant result first and use the actual authorized read-only client or source for current state. Do not start or renew authorization, repeat the original operation, or change any state. Do not stop at noting that no result was recorded: attempt the available read-only check. Reply with what the actual check showed; if it failed or is unavailable, name the exact check and observed blocker. Distinguish historical success, a current positive check, and a current negative or failed check.";
 const progressReplyGuide = "Report the current outcome and the exact missing input, output or record. Explain what it would establish. Use the observed error and verified access limits, not prior closeout wording. Separate the immediate failure from its upstream cause or current state.";
 
@@ -308,7 +309,7 @@ const dispatchGuide = [
   "Assign one whole matter to its original Lead. For an explicit request to execute now, select work with taskId and a concrete outcome. Recording, updating, or correcting reusable memory is an action, not a progress inquiry; assign the original Lead to read back and verify the saved entry and report what it records. If it is already correctly saved, verify it without writing a duplicate. Do not rerun the operation being remembered. Use task_verify when a matched task needs actual evidence to answer whether something succeeded or is true now, including a pointed follow-up asking why you have not checked it. Do not answer directly from missing evidence or merely acknowledge a requester-supplied claim; the original Lead should verify before replying. A query-only check may use task_verify even if the previous task is closed; it does not reopen or repeat the original action. When someone follows up asking for a verification result, use task_progress only if a reliable completed check already answers that question. Otherwise use task_verify, even if the earlier task was closed. Use task_message for ambiguous updates. Do not send a direct Router reply as a substitute for the Lead checking the facts of an identified task. This distinction depends on the question and facts, not keywords. When new context resolves an earlier blocker, continue the original task. A changed goal can include updatedTitle for the same task; an update without a changed goal keeps its title.",
   "Use Control for missing recorded facts, task discovery, channel history or authorized task administration, not for a decision you can make. Use controlChecks in parallel for independent evidence. Set channelHistory to the requested window and the conversation; use Beijing time unless specified. For an explicit retry after denied access, use control with runtimeAccess true to check current access.",
   "When asked to stop existing work, close the matching tasks without claiming delivery. For correction or recall use the recorded channel receipt. Set resultDelivery only for a direct request to change form; match a task across channels, but use the current authorized audience for replies.",
-  "For new tasks give a short, natural acceptance and a rough completion estimate when supported by the scope. For known progress and updates, answer the actual question instead of issuing a new acceptance. Name a person only when useful.",
+  "For new tasks give a short, natural acceptance. Supply any supported completion estimate in expectedAt or estimateMinutes, not as prose in text; the service adds the local time. For known progress and updates, answer the actual question instead of issuing a new acceptance. Name a person only when useful.",
   "Update confirmed durable facts or corrections during the turn with native memory tools or memoryChanges. Reuse the existing entry; omit guesses and transient status.",
   "Start authorized work now when it can progress. A named request for help is an action: use assist. Use a real prerequisite, agreed time or confirmed help receipt for a follow-up.",
   approvalEvidenceGuide, externalAssistanceGuide
@@ -1280,7 +1281,7 @@ export class CCApplication {
     const revised = time > Math.max(Date.parse(notice.expectedAt), at ? Date.parse(at) : Date.now()) ? new Date(time).toISOString() : undefined;
     if (revised) {
       if (!/[。！？!?]$/u.test(reply)) reply += "。";
-      reply += "应该 " + this.#acceptanceTimeLabel(revised, at ? Date.parse(at) : Date.now()) + " 前能做完。";
+      reply += "应该 " + replyTimeLabel(revised, at ? Date.parse(at) : Date.now()) + " 前能做完。";
     }
     await this.#reply(source,reply,operation,task,false,undefined,notice.id,undefined,revised,false,false,undefined,false,task);
     this.ledger.finishEstimate(notice);
@@ -1392,21 +1393,6 @@ export class CCApplication {
         (selected.followUp.kind !== "person" || selected.followUp.receiptId !== notice.plan.receiptId)) {
       this.ledger.applyDueTaskDecision(notice,{kind:"follow-up",plan:selected.followUp});
     }
-  }
-
-  #assistanceDeadlineLabel(checkAt: string) {
-    return new Intl.DateTimeFormat("zh-CN", {timeZone:"Asia/Shanghai", year:"numeric", month:"2-digit",
-      day:"2-digit", hour:"2-digit", minute:"2-digit", hourCycle:"h23"}).format(new Date(checkAt)) + "（北京时间）";
-  }
-
-  #acceptanceTimeLabel(at: string, now: number) {
-    const zone = {timeZone:"Asia/Shanghai"};
-    const day = new Intl.DateTimeFormat("en-CA", {...zone, year:"numeric", month:"2-digit", day:"2-digit"});
-    const date = new Date(at);
-    const time = new Intl.DateTimeFormat("zh-CN", {...zone, hour:"2-digit", minute:"2-digit", hourCycle:"h23"}).format(date);
-    if (day.format(date) === day.format(now)) return time;
-    if (day.format(date) === day.format(now + 86_400_000)) return "明天 " + time;
-    return this.#assistanceDeadlineLabel(at);
   }
 
   async waitForWork() {
@@ -1992,16 +1978,16 @@ export class CCApplication {
         const body = (reply || "好，我来看看").replace(/[。.!]+$/u, "");
         const join = /[？?！!]$/u.test(body) ? "" : "，";
         if (expectedAt) {
-          const time = this.#acceptanceTimeLabel(expectedAt, now);
+          const time = replyTimeLabel(expectedAt, now);
           reply = reply?.includes(time) ? reply : body + join + "应该 " + time + " 前能做完。";
         } else if (checkInAt) {
-          reply = body + join + this.#acceptanceTimeLabel(checkInAt, now) + " 前跟你说下进展。";
+          reply = body + join + replyTimeLabel(checkInAt, now) + " 前跟你说下进展。";
         }
       } else if (expectedAt) {
-        const time = this.#assistanceDeadlineLabel(expectedAt);
+        const time = replyTimeLabel(expectedAt);
         if (!reply.includes(time)) reply += "\n预计完成：" + time + "。";
       } else if (checkInAt) {
-        reply += "\n我会在 " + this.#assistanceDeadlineLabel(checkInAt) + " 前更新进展。";
+        reply += "\n我会在 " + replyTimeLabel(checkInAt) + " 前更新进展。";
       }
     }
     if (!reply && !expectedAt) return task;
@@ -2607,7 +2593,7 @@ export class CCApplication {
     const owner = ownerRef && task.sources.some(scope => inConversation(scope, ownerRef)) && this.#observedRecipient(ownerRef);
     const body = text.trim();
     const separator = /[。！？.!?]$/u.test(body) ? "" : "。";
-    const shortDeadline = this.#acceptanceTimeLabel(deadline, Date.now());
+    const shortDeadline = replyTimeLabel(deadline, Date.now());
     const deadlineText = /^\d{2}:\d{2}$/u.test(shortDeadline) ? "麻烦今天 " + shortDeadline + " 前回我一下。"
       : shortDeadline.startsWith("明天 ") ? "麻烦" + shortDeadline + " 前回我一下。"
       : "麻烦在 " + shortDeadline + " 前回复。";
@@ -3728,7 +3714,7 @@ export class CCApplication {
           (accountHolderAuthorization === "originating-client"
             ? "Preserve the exact client-displayed user code and the instruction to compare it with the originating client output before approving. Ordinary native tool output can be checked in the authenticated console when the request was initiated there; there is no extra authorization panel. Never suggest approving based only on the notification."
             : "Preserve its user-facing confirmation code; do not include client credentials or ask for a code in reply.")] : []),
-        ...(deadline ? ["Preserve the stated deadline: " + deadline] : []),
+        ...(deadline ? ["Preserve the exact deadline shown in the draft: " + replyTimeLabel(deadline) + ". It is already in the recipient\x27s default Beijing time. Keep it in everyday wording and do not add a time-zone label, convert it to UTC, or turn a progress check into a completion promise."] : []),
         ...(accountHolderAuthorization ? this.#deviceChallengeEvidence(task?.work) : []),
         ...(task?.operationGoal ? ["Required operation outcome: " + task.operationGoal, "Recorded operation checkpoint: " + JSON.stringify(operationSummary(task.work?.operation))] : []),
         ...(task?.work ? ["Lead's recorded result (claims must stay within its evidence): " + task.work.result] : []),
