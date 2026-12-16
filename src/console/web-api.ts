@@ -67,10 +67,10 @@ export function createWebChannel(store: ChannelStore, dataDir: string): ChannelA
   };
 }
 
-const taskFilter = (task: Task) => task.phase === "closed" || task.phase === "delivered" ? "finished"
-  : task.followUp || task.interruption ? "follow-up" : "progressing";
+const taskFilter = (task: Task, recovering: boolean) => task.phase === "closed" || task.phase === "delivered" ? "finished"
+  : task.followUp || task.interruption && !recovering ? "follow-up" : "progressing";
 
-function projectTask(task: Task, executionMilliseconds: number | null, ledger: TaskLedger, owned: boolean) {
+function projectTask(task: Task, executionMilliseconds: number | null, ledger: TaskLedger, owned: boolean, recovering: boolean) {
   const waiting = task.followUp?.plan;
   const end = task.delivery?.at ?? task.closure?.at;
   const blockedClose = task.closure?.eventId;
@@ -82,8 +82,8 @@ function projectTask(task: Task, executionMilliseconds: number | null, ledger: T
   const reportStatus = reportOutcome === "failed" ? "（原路汇报发送失败，见回执）"
     : reportOutcome === "unknown" ? "（原路汇报未确认送达，见回执）" : "";
   const status = task.phase === "closed" ? "closed" : task.phase === "delivered" ? "delivered"
-    : task.interruption ? "interrupted" : task.phase;
-  const lifecycleStage = task.interruption ? "attention" : task.phase === "queued" ? "queued"
+    : recovering ? "running" : task.interruption ? "interrupted" : task.phase;
+  const lifecycleStage = recovering ? "recovering" : task.interruption ? "attention" : task.phase === "queued" ? "queued"
     : task.phase === "running" && !waiting ? task.candidateEventId && !owned ? "recovering" : "executing" : undefined;
   return {
     taskId: task.id, title: task.title, state: status, lifecycleStage, createdAt: task.createdAt, updatedAt: task.updatedAt,
@@ -92,7 +92,7 @@ function projectTask(task: Task, executionMilliseconds: number | null, ledger: T
       ...(waiting.kind === "prerequisite" && { waitKind: "prerequisite", waitingFor: waiting.taskId }) },
     closeReason: closeReason && closeReason + reportStatus, closedAt: task.closure?.at,
     result: task.work && { summary: task.work.result, transcriptEntryId: task.work.transcriptEntryId },
-    session: task.sessions.work && { sessionId: task.sessions.work, role: "execution", status: task.phase === "running" && !waiting && !task.interruption ? "running" : "idle" },
+    session: task.sessions.work && { sessionId: task.sessions.work, role: "execution", status: recovering || task.phase === "running" && !waiting && !task.interruption ? "running" : "idle" },
     durations: {
       observedAt: new Date().toISOString(),
       total: { milliseconds: end ? Date.parse(end) - Date.parse(task.createdAt) : 0, activeSince: end ? null : task.createdAt },
@@ -109,7 +109,6 @@ function projectEvent(event: ConsoleEvent) {
     ...(event.failure && { failure: event.failure, status: "failed" }) };
 }
 
-const isExecuting = (task: Task) => task.phase === "running" && !task.interruption && !task.followUp;
 const updatedTime = (task: Task) => Date.parse(task.updatedAt || task.createdAt) || 0;
 const latestFirst = (a: Task, b: Task) => updatedTime(b) - updatedTime(a) || a.id.localeCompare(b.id);
 
@@ -123,7 +122,10 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       conversationName?: (channel: string, conversationId: string) => string | undefined;
       conversationConnected?: (channel: string, conversationId: string) => boolean | undefined }; adapters: readonly ChannelAdapter[]; dataDir: string; workspace: string;
     workLog: Awaited<ReturnType<typeof createWorkLog>>; modelSettings?: ReturnType<typeof openModelSettings> }) {
-  const project = (task:Task, milliseconds:number | null = null) => projectTask(task, milliseconds, ledger, app?.ownsTaskExecution?.(task.id) ?? false);
+  const recovering = (task: Task) => !!task.interruption && !task.followUp && (task.phase==="running" || task.phase==="queued") &&
+    (app?.isRecoveringInterruption?.(task.id,task.interruption.eventId) ?? false);
+  const isExecuting = (task: Task) => recovering(task) || task.phase === "running" && !task.interruption && !task.followUp;
+  const project = (task:Task, milliseconds:number | null = null) => projectTask(task, milliseconds, ledger, app?.ownsTaskExecution?.(task.id) ?? false, recovering(task));
   const appearance = createAppearance(join(dataDir, "console-appearance.json"));
   const operatorSettings = createWebSettings({ dataDir, workspace, env: options.env, model: options.model, skillsDir: knowledge.skillsDir, workLog, modelSettings });
   const namesFile = join(dataDir, "console-conversation-names.json");
@@ -239,13 +241,13 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const tasks = ledger.tasks();
       const recent = tasks.toSorted((a, b) => Number(isExecuting(b)) - Number(isExecuting(a)) || latestFirst(a, b));
       return ok({ tasks: page(recent.map(task => project(task)), 0, 10), running: page(tasks.filter(isExecuting).map(task => project(task)), 0, 30),
-        interrupted: page(tasks.filter(x => x.interruption).map(task => project(task)), 0, 30), channels: await listChannels(),
+        interrupted: page(tasks.filter(x => x.interruption && !recovering(x)).map(task => project(task)), 0, 30), channels: await listChannels(),
         conversations: await listRooms(), timestamp: new Date().toISOString() });
     }
     if (get && path === "/tasks") {
       const requested = query.get("state");
       const state = requested === "closed" || requested === "delivered" ? "finished" : requested;
-      const rows = ledger.tasks().filter(t => !state || (state === "not-running" ? t.phase === "queued" : taskFilter(t) === state));
+      const rows = ledger.tasks().filter(t => !state || (state === "not-running" ? t.phase === "queued" && !recovering(t) : taskFilter(t,recovering(t)) === state));
       rows.sort(latestFirst);
       return ok(page(rows.map(task => project(task)), offset, limit));
     }

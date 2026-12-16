@@ -494,6 +494,9 @@ export class CCApplication {
   get ledger() { return this.#options.ledger; }
   get channels() { return this.#options.channels; }
   ownsTaskExecution(taskId: string) { return this.#patrolTaskActive(taskId); }
+  isRecoveringInterruption(taskId: string, interruptionId: string) {
+    return this.#patrolInterruptions.get(taskId)===interruptionId && this.#inFlight.has(taskId);
+  }
 
   async poll(limit = intakeWindow): Promise<number> {
     if (this.#busy || !this.#available()) return 0;
@@ -930,6 +933,7 @@ export class CCApplication {
   readonly #patrolAttempted = new Set<string>();
   readonly #patrolInFlight = new Map<string, Promise<DueNotice | undefined>>();
   readonly #patrolTasks = new Set<string>();
+  readonly #patrolInterruptions = new Map<string,string>();
   #routerPatrols = 0;
   #estimatePatrol?: Promise<void>;
 
@@ -965,13 +969,18 @@ export class CCApplication {
     if (taskId) this.#patrolTasks.add(taskId);
     this.#patrolAttempted.add(notice.id);
     const before = taskId ? this.ledger.task(taskId) : undefined;
+    if (taskId && notice.kind==="interruption" && before?.interruption)
+      this.#patrolInterruptions.set(taskId,before.interruption.eventId);
     const running = Promise.resolve().then(() => this.#applyPatrol(notice, at)).finally(() => {
       // A delivered breakpoint reminder is not automatically replayed. If
       // the Lead made no material change, preserve the breakpoint as visible
       // and wait for a new event rather than waking an identical turn.
       if (!this.#options.run && notice.kind==="interruption") this.#stopUnchangedPatrol(notice,before);
       if (usesRouter) this.#routerPatrols--;
-      if (taskId) this.#patrolTasks.delete(taskId);
+      if (taskId) {
+        this.#patrolTasks.delete(taskId);
+        this.#patrolInterruptions.delete(taskId);
+      }
       this.#patrolInFlight.delete(notice.id);
     });
     this.#patrolInFlight.set(notice.id, running);

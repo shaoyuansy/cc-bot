@@ -2673,3 +2673,42 @@ test("a verified client workflow is learned even if Lead omitted the marker and 
   await f.app.poll();await f.app.waitForWork();
   assert.ok(used,"Later Lead reads the actual generated index and written entry");
 });
+
+test("a live breakpoint recovery updates detail and lists without clearing the ledger", async t => {
+  const id="recovering-badge", active=Promise.withResolvers<void>(), release=Promise.withResolvers<void>();
+  const f=await fixture(t,async options=>{
+    assert.equal(options.role,"work");
+    active.resolve();
+    await release.promise;
+    return result("recovering-lead","No new evidence.");
+  });
+  const source={channel:"fixture",conversationId:"test-room",messageId:"badge-source"};
+  f.ledger.createTask({id,title:"Recover the original fixture",source});
+  f.ledger.record(id,{kind:"start"});
+  f.ledger.record(id,{kind:"link-session",role:"work",sessionId:"recovering-lead"});
+  const interrupted=f.ledger.record(id,{kind:"interrupted",reason:"disconnected",detail:"The original effect needs verification."});
+  const {api}=createWebAPI({
+    app:f.app,channels:f.channels,ledger:f.ledger,history:{leadExecutionMilliseconds:()=>null},
+    dataDir:".",workspace:".",knowledge:{skillsDir:"."},adapters:[],options:{}
+  } as unknown as Parameters<typeof createWebAPI>[0]);
+  const get=async(path:string,query="")=>(await api({path,query:new URLSearchParams(query),method:"GET",base:"http://127.0.0.1",sessionId:"test",body:async()=>({})}))?.value as
+    {state?:string;lifecycleStage?:string;session?:{status:string};total?:number;running?:{total:number};interrupted?:{total:number}};
+  const detail=()=>get("/tasks/"+id);
+  assert.equal((await detail()).state,"interrupted");
+  const running=f.app.patrol("2030-01-01T00:00:00Z");
+  try {
+    await active.promise;
+    const live=await detail();
+    assert.equal(live.state,"running");
+    assert.equal(live.lifecycleStage,"recovering");
+    assert.equal(live.session?.status,"running");
+    const overview=await get("/overview");
+    assert.equal(overview.running?.total,1);
+    assert.equal(overview.interrupted?.total,0);
+    assert.equal((await get("/tasks","state=progressing")).total,1);
+    assert.equal((await get("/tasks","state=follow-up")).total,0);
+    assert.equal(f.ledger.task(id)?.interruption?.eventId,interrupted.interruption?.eventId,"Do not clear the unresolved ledger entry while its recovery is running.");
+  } finally { release.resolve();await running; }
+  assert.equal((await detail()).state,"interrupted","An unresolved breakpoint reappears when recovery stops.");
+  assert.equal((await get("/overview")).interrupted?.total,1);
+});
