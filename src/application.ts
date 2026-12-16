@@ -400,7 +400,7 @@ const batchObjective =
 
 type WorkObservation = { sessionId: string; observedAt: string; excerpt: string };
 type PeerHandoff = { taskId?: string; sessionId: string; from?: "control" | "work" | "review" };
-type InTurnReview = { receiver:string; lead:string; request:string; response:string; candidate?:string; received?:string; returned?:boolean; peerVerdict?:string; candidateRevised?:boolean; approvedRoute?:"current"|"original"; replyOnly?:boolean; requireHandoff?:boolean; savedCandidate?:string; savedReviewReply?:{to:string;reference:string;requirements:string[]}; reviewSession?:string; requestToolId?:string; submitted?:boolean; reminded?:boolean; dispatchReminded?:boolean; ready?:Promise<void>; inquiryReview?:{lead:string; verdict:string; question:string; history:Turn["history"]; facts:Turn["currentFacts"]; verification:boolean} };
+type InTurnReview = { receiver:string; lead:string; request:string; response:string; candidate?:string; received?:string; returned?:boolean; peerVerdict?:string; candidateRevised?:boolean; approvedRoute?:"current"|"original"; replyOnly?:boolean; requireHandoff?:boolean; savedCandidate?:string; savedReviewReply?:{to:string;reference:string;requirements:string[]}; reviewSession?:string; requestToolId?:string; workReviewReply?:{to:string;firstLine:string}; submitted?:boolean; reminded?:boolean; dispatchReminded?:boolean; ready?:Promise<void>; inquiryReview?:{lead:string; verdict:string; question:string; history:Turn["history"]; facts:Turn["currentFacts"]; verification:boolean} };
 type InquiryReviewSlot = {
   runner: ReturnType<typeof openRoleRunner>;
   prompt?: (line:string)=>void;
@@ -433,7 +433,8 @@ function outwardDraft(body: string, fixedCurrent = false): {candidate:string;rou
     if (typeof candidate==="string" && candidate.trim()) return {candidate,route:value.route};
   } catch {}
 }
-type NativeInquiry = {reference:string; recipient:string; routerSessionId?:string; ready:(onSending?:()=>void, onWait?:()=>void)=>void; received:()=>void; attachments?:readonly string[]; committed?:()=>void; unsentAssignment?:()=>UnsentLeadAssignment|undefined; isRecovery?:boolean; signal:AbortController};
+type WorkReplyWorkflow = {review:{to:string;firstLine:string;waitFor:string};deliver?:{to:string;firstLine:string};use:string};
+type NativeInquiry = {reference:string; bindWorkReply?:(workflow:WorkReplyWorkflow)=>void; recipient:string; routerSessionId?:string; ready:(onSending?:()=>void, onWait?:()=>void)=>void; received:()=>void; attachments?:readonly string[]; committed?:()=>void; unsentAssignment?:()=>UnsentLeadAssignment|undefined; isRecovery?:boolean; signal:AbortController};
 const handoffQuestionPattern = /^lead-question:((?:router-inquiry|router-scheduled):[a-f0-9-]+)\n/;
 const handoffQuestionGuide = "A native message starting with lead-question is a missing-input request from the original task Lead, not a new task or outward reply. Locate the exact requested item in the original source or the handoff you sent. Reply with native SendMessage to the actual SDK peer that asked, beginning with router-supplement: followed by the exact reference from the lead-question first line and a newline. Give only the requested item, or the concrete reason you cannot retrieve it. Do not replay the task, ask the requester to restate accessible material, or share outside the task.";
 const nativeLeadActions = ["work","task_message","task_verify","task_progress"] as const;
@@ -1853,7 +1854,9 @@ export class CCApplication {
       decision.action==="work" || entry.message.attachments?.length || imagePlaceholder.test(entry.message.text) || quoteOf(entry)
         ? this.#materialize(entry, task?.id??operation) : []
     ]);
+    let workReply:WorkReplyWorkflow|undefined;
     const packet={...decision,taskId:task?.id??decision.taskId,question:entry.message.text,
+      get workReply(){return workReply;},
       clarification:this.#handoffClarification(reference),
       ...(attachments.length && {attachmentInputs:attachments}),
       ...(sharedMemoryIndex && {sharedMemoryIndex}),
@@ -1894,7 +1897,7 @@ export class CCApplication {
         return sent;
       }
       const incoming:NativeInquiry={recipient,reference,signal,routerSessionId,ready:(arm,wait)=>{onSending=arm;onWait=wait;ready.resolve(true);},received:markReceived,attachments,
-        ...(decision.action==="work"&&{committed:()=>this.channels.acknowledge([entry.sequence]),
+        ...(decision.action==="work"&&{bindWorkReply:(workflow:WorkReplyWorkflow)=>{workReply=workflow;},committed:()=>this.channels.acknowledge([entry.sequence]),
           unsentAssignment:()=>senderFinished&&!sent ? {source,revision:entry.message.revision,instruction:decision.instruction??entry.message.text} : undefined})};
       if (decision.action==="work") running=this.#applyDecision(entry,[...candidates],decision,undefined,incoming);
       else if (task && decision.action==="task_message") running=this.#finishLeadMessage(task.id,entry,undefined,incoming);
@@ -2004,7 +2007,9 @@ export class CCApplication {
       this.#memoryContext([question, task.title, decision.instruction]),
       continuedEntry ? this.#materialize(continuedEntry,task.id) : []
     ]);
+    let workReply:WorkReplyWorkflow|undefined;
     const packet={action:"work",taskId:task.id,scheduleId:notice.id,title:task.title,instruction:decision.instruction?.trim()||task.title,question,
+      get workReply(){return workReply;},
       clarification:this.#handoffClarification(reference),
       ...(attachments.length && {attachmentInputs:attachments}),
       ...(continuedEntry && {handoffContext:"Router did not send this specific assignment earlier. Its business work did not start. Continue the same task from this exact message, preserving earlier results."}),
@@ -2013,6 +2018,7 @@ export class CCApplication {
     let sent=false,received=false,finished=false,senderFinished=false,onSending:(()=>void)|undefined,onWait:(()=>void)|undefined;
     const running=this.#startWork(task,packet.instruction,undefined,attachments,notice.id,undefined,undefined,continuedEntry ? [continuedEntry] : [],notice,undefined,[],undefined,{
       recipient,reference,signal,routerSessionId:this.#routerId,ready:(arm,wait)=>{onSending=arm;onWait=wait;ready.resolve(true);},received:()=>{received=true;},
+      bindWorkReply:workflow=>{workReply=workflow;},
       isRecovery:notice.kind==="interruption",
       ...(continuedEntry && {unsentAssignment:()=>senderFinished&&!sent ? {
         source:sourceOf(continuedEntry), revision:continuedEntry.message.revision, instruction:packet.instruction
@@ -3367,6 +3373,12 @@ export class CCApplication {
         if (!this.#options.run) {
           const suffix=workEventId.replaceAll("-","");
           const team:InTurnReview = peerReview={receiver:"cc-review-"+suffix,lead:nativeIncoming?.recipient ?? "cc-lead-"+suffix,request:"review-request:"+workEventId,response:"review-verdict:"+workEventId,requireHandoff:!!current.source};
+          team.workReviewReply={to:team.lead,firstLine:team.response};
+          nativeIncoming?.bindWorkReply?.({
+            review:{to:team.receiver,firstLine:team.request,waitFor:team.response},
+            ...(nativeIntent && {deliver:{to:nativeIntent.receiver,firstLine:nativeIntent.reference}}),
+            use:"These addresses belong to this assignment, including on a resumed session. Use native SendMessage to review.to with review.firstLine then JSON {candidate,evidence}. The native verdict on review.waitFor wakes this turn; do not resend a successfully submitted draft or ask Router for protocol details. After independent approval use deliver.to with deliver.firstLine then JSON {text,route} for the exact approved result, choosing the authorized current or original conversation. The inbound assignment and clarification references are not reply routes."
+          });
           const ready=Promise.withResolvers<void>();
           team.ready=ready.promise;
           const needsOutwardText=!!current.source && current.resultDelivery?.kind!=="artifact";
@@ -3375,7 +3387,7 @@ export class CCApplication {
             taskId: task.id, traceId, resume:current.sessions.review, sessionName:team.receiver, publisher:reviewAbort,
             ...(needsOutwardText && {outwardVerdict:{to:team.lead,reference:team.response}}),
             passivePeer:{reference:team.request,ready:()=>ready.resolve(),onReceived:(body,sessionId)=>{team.received=body;team.reviewSession=sessionId;}},
-            guidance: reviewGuide + " Review the exact candidate in the native request, not an earlier result. Task requirement: " + carriedRequirements.join("\n") +
+            guidance: reviewGuide + " Review the exact candidate in the native request, not an earlier result. Use the current native packet\'s workReviewReply for the verdict address and first line; it replaces prior turn addresses. Task requirement: " + carriedRequirements.join("\n") +
               " Verify the concrete tool output and the outward wording; a successful invocation alone proves neither. If the facts are right but the wording needs work, set requesterReply to the natural, ready-to-send rewrite. When marking finalApproved true for a text delivery, always put the exact sendable text in requesterReply, even if the draft needed no changes. A verdict about the work alone does not approve an outward message. If the result reveals a verified workflow or reusable configuration location that is not already remembered, propose one minimal memoryChanges entry with the method and when it applies, not a credential value or a claim that a login stays active. " + memoryBodyGuidance + " Before ending your turn, call SendMessage to " + team.lead +
               " with " + team.response + " on the first line, then a JSON verdict with accepted, finalApproved, reason and requesterReply when approving a text delivery; verifiedOperation and memoryChanges are optional. Use the same review to fix any feedback about the verdict. Send the verdict even when rejected; this native message is the only verdict. Finish after SendMessage succeeds."
           }).catch(()=>undefined).finally(ready.resolve);
@@ -3414,7 +3426,7 @@ export class CCApplication {
           ]
         }, { resume: executionResume, forkSession: forkVerification, taskId: task.id, traceId, handoff, guidance: workGuide + " " + leadReplyRouteGuide + " " + userAuthorizationGuide + " " + requesterReplyGuide +
           (nativeIncoming && peerReview ? " The actual assignment arrives from Router via native SendMessage. Authorized task attachments and earlier recorded requirements, if relevant: " + JSON.stringify({attachments:workAttachments,history:carriedRequirements}) +
-            ". Your Thread Review is available at " + peerReview.receiver + ". Use native SendMessage with " + peerReview.request +
+            ". The workReply field in this native assignment is the current review and delivery contract; it supersedes all addresses and references from previous turns. Your Thread Review is available at " + peerReview.receiver + ". Use native SendMessage with " + peerReview.request +
             " on the first line, then JSON with candidate and evidence. The Review verdict comes directly to you in this turn. If it approves a blocker, append <lead-disposition> with action close and instruction or a real follow_up plan. Only evidence or decisions from authorized sources should change the task." : "") +
           (nativeIncoming && nativeIntent ? " To hand off the independently reviewed outward message to Router from this same turn, use native SendMessage to " +
             nativeIntent.receiver + " with " + nativeIntent.reference + " on the first line and JSON with the full approved text and intended route. Do not forward credentials or private tool output." : ""),
@@ -4342,10 +4354,11 @@ export class CCApplication {
                 team.candidate=candidate;
                 team.requestToolId=event.tool_use_id;
                 (leadRunner ?? this.#liveWork.get(input.taskId!)?.runner)?.reserveSupplement(team.response,()=>{team.returned=true;})?.beginSend();
-                if (team.inquiryReview || privateMemory || staleDraftRoute || team.savedCandidate!==undefined) {
+                if (team.inquiryReview || privateMemory || staleDraftRoute || team.savedCandidate!==undefined || team.workReviewReply) {
                   const message=team.request+"\n"+(team.inquiryReview
                     ? JSON.stringify({...((cleanBody.trim().startsWith("{") && JSON.parse(cleanBody))||{text:candidate,route:"current"}),inquiryReview:team.inquiryReview})
-                    : team.savedCandidate===undefined ? cleanBody : JSON.stringify({...decoded,candidate,savedReviewReply:team.savedReviewReply}));
+                    : team.savedCandidate!==undefined ? JSON.stringify({...decoded,candidate,savedReviewReply:team.savedReviewReply})
+                    : team.workReviewReply ? JSON.stringify({...decoded,workReviewReply:team.workReviewReply}) : cleanBody);
                   return {hookSpecificOutput:{hookEventName:"PreToolUse",updatedInput:{...event.tool_input as object,to:team.receiver,message}}};
                 }
               }

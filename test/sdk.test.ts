@@ -1604,6 +1604,10 @@ for (const [changedAfterReview,blocked,recovery, miss,leadSelfCheck,closingNote]
   let durableRetry = false, missed = 0;
   const learned = "Earlier measured value: signed fixture uses the green status.";
   let memoryPath = "", routerSawHint = false, leadReadMemory = false, missedFirstSend = false, sawStopReminder = false;
+  const supplement="Continue the signed status task: record the updated signed observation.";
+  const resumedCandidate="Updated signed result is amber.";
+  let resumedTask:string|undefined, resumedFlow:{review:{to:string;firstLine:string;waitFor:string};deliver:{to:string;firstLine:string}}|undefined;
+  let originalReviewer:string|undefined;
   let requested=false,reviewed=false,verdictReceived=false,normalHandoff=false;
   const f=await fixture(t,request=>{
     const publication=preparedRouterSend(request, "toolu_owned_assign");
@@ -1617,6 +1621,14 @@ for (const [changedAfterReview,blocked,recovery, miss,leadSelfCheck,closingNote]
     }
     if(publication) {
       nativeLeadAddress = publication.input.to;
+      if(closingNote) {
+        const packet=JSON.parse(publication.input.message.split("\n").slice(1).join("\n"));
+        assert.ok(packet.workReply?.review?.to && packet.workReply?.deliver?.firstLine,"the native Router assignment itself carries the current review and delivery contract");
+        if(resumedTask){
+          resumedFlow=packet.workReply;
+          assert.notEqual(resumedFlow!.review.to,originalReviewer,"the old reviewer address is not reused for a new round");
+        } else originalReviewer=packet.workReply.review.to;
+      }
       if (JSON.stringify(request.messages.at(-1)).includes("Complete the native call now")) sawStopReminder = true;
       if (!hasImage) return publication;
       const split = publication.input.message.indexOf("\n");
@@ -1644,6 +1656,25 @@ for (const [changedAfterReview,blocked,recovery, miss,leadSelfCheck,closingNote]
     }
     if(last.includes("toolu_router_clarifies")) return {type:"text",text:"I supplied the missing date."};
     if(last.includes("Structured output provided successfully"))return {type:"text",text:"Verdict recorded."};
+    if(resumedTask && sys.includes("You are a temporary reviewer")){
+      if(last.includes("toolu_resumed_verdict"))return {type:"text",text:"Verdict sent."};
+      const v=resumedFlow!;
+      assert.ok(last.includes(v.review.firstLine)&&last.includes(resumedCandidate));
+      return {type:"tool_use",id:"toolu_resumed_verdict",name:"SendMessage",input:{to:nativeLeadAddress,
+        message:v.review.waitFor+"\n"+JSON.stringify({accepted:true,finalApproved:true,reason:"Current continuation evidence agrees.",requesterReply:resumedCandidate}),summary:"Review this continuation"}};
+    }
+    if(resumedTask && sys.includes("You are Work")){
+      const v=resumedFlow!;
+      if(last.includes("toolu_resumed_dispatch"))return {type:"text",text:"已交接。"};
+      if(last.includes("Current continuation evidence agrees.") && last.includes(v.review.waitFor)){
+        return {type:"tool_use",id:"toolu_resumed_dispatch",name:"SendMessage",input:{to:v.deliver.to,message:v.deliver.firstLine+"\n"+JSON.stringify({text:resumedCandidate,route:"current"}),summary:"Send the approved continuation result"}};
+      }
+      if(all.includes("toolu_resumed_review"))return {type:"text",text:"已提交审核。"};
+      assert.ok(last.includes(v.review.firstLine)&&last.includes(v.deliver.firstLine),"the resumed Lead receives the new contract with the actual native request: "+last.slice(0,3200)+" expected "+JSON.stringify(v));
+      return {type:"tool_use",id:"toolu_resumed_review",name:"SendMessage",input:{to:v.review.to,message:v.review.firstLine+"\n"+JSON.stringify({candidate:resumedCandidate,evidence:"Latest signed continuation fixture."}),summary:"Review current result"}};
+    }
+    if(resumedTask && last.includes(supplement) && !last.includes("<cross-session-message"))
+      return {type:"tool_use",id:"toolu_resumed_plan",name:"StructuredOutput",input:{action:"work",taskId:resumedTask,instruction:"Record the updated signed observation."}};
     if(sys.includes("You are a temporary reviewer")){
       if(last.includes("toolu_owned_verdict"))return {type:"text",text:"Verdict sent."};
       assert.ok(!request.tools?.some(tool=>tool.name==="StructuredOutput"));
@@ -1800,6 +1831,18 @@ for (const [changedAfterReview,blocked,recovery, miss,leadSelfCheck,closingNote]
       assert.equal(task.work?.result,candidate,"the closing note never replaces the submitted work");
       assert.equal(task.review?.requesterReply,finalReply);
       assert.ok(!ledger.events(task.id).some(e=>e.kind==="interrupted"),"normal delivery goes through without ledger recovery");
+      resumedTask=task.id;
+      channels.receive({channel:"fixture",conversationId:"room",messageId:"continuation",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:supplement});
+      await app.poll();
+      await app.waitForWork();
+      const resumed=ledger.task(task.id)!;
+      assert.equal(ledger.tasks().length,1);
+      assert.equal(resumed.sessions.work,task.sessions.work,"the same Lead resumes the original SDK session");
+      assert.equal(resumed.work?.result,resumedCandidate);
+      assert.equal(resumed.review?.requesterReply,resumedCandidate);
+      assert.equal(resumed.phase,"delivered");
+      assert.equal(sent.filter(text=>text===resumedCandidate).length,1);
+      assert.ok(!ledger.events(task.id).some(e=>e.kind==="interrupted"),"normal continuation needs no ledger recovery");
     }
     if(changedAfterReview)assert.equal(task.interruption?.reason,"unreviewed-result");
     if(blocked)assert.ok(task.closure?.reportReceiptId);
