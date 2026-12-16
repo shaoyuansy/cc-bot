@@ -1868,8 +1868,13 @@ for (const [accepted,empty] of [[true,false],[false,false],[true,true]]) test("l
       if(last.includes("toolu_saved_verdict"))return {type:"text",text:"Verdict sent."};
       assert.match(last,/<cross-session-message/);
       assert.ok(last.includes(candidate));
-      const lead=sys.match(/SendMessage to (cc-lead-[0-9a-f]+)/)?.[1];
-      const ref=sys.match(/(review-verdict:[0-9a-f]+) on the first line/)?.[1];
+      const message=request.messages.at(-1) as {content?:string|{text?:string}[]}|undefined;
+      const body=typeof message?.content==="string"?message.content:message?.content?.map(b=>b.text??"").join("\n")??"";
+      const packet=/(?:^|\n)review-request:[^\n]+\n(\{[^\n]*\})/m.exec(body)?.[1];
+      const route=packet&&JSON.parse(packet).savedReviewReply;
+      const lead=route?.to??sys.match(/SendMessage to (cc-lead-[0-9a-f]+)/)?.[1];
+      const ref=route?.reference??sys.match(/(review-verdict:[0-9a-f]+) on the first line/)?.[1];
+      if(empty) assert.ok(route,"the resumed Review gets the new verdict address from the native packet, not its old system prompt");
       assert.ok(lead && ref);
       verdicts++;
       return {type:"tool_use",name:"SendMessage",id:"toolu_saved_verdict",input:{to:lead,message:ref+"\n"+

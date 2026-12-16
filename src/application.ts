@@ -399,7 +399,7 @@ const batchObjective =
 
 type WorkObservation = { sessionId: string; observedAt: string; excerpt: string };
 type PeerHandoff = { taskId?: string; sessionId: string; from?: "control" | "work" | "review" };
-type InTurnReview = { receiver:string; lead:string; request:string; response:string; candidate?:string; received?:string; returned?:boolean; peerVerdict?:string; replyOnly?:boolean; requireHandoff?:boolean; savedCandidate?:string; reviewSession?:string; requestToolId?:string; submitted?:boolean; reminded?:boolean; dispatchReminded?:boolean; ready?:Promise<void>; inquiryReview?:{lead:string; verdict:string; question:string; history:Turn["history"]; facts:Turn["currentFacts"]; verification:boolean} };
+type InTurnReview = { receiver:string; lead:string; request:string; response:string; candidate?:string; received?:string; returned?:boolean; peerVerdict?:string; replyOnly?:boolean; requireHandoff?:boolean; savedCandidate?:string; savedReviewReply?:{to:string;reference:string;requirements:string[]}; reviewSession?:string; requestToolId?:string; submitted?:boolean; reminded?:boolean; dispatchReminded?:boolean; ready?:Promise<void>; inquiryReview?:{lead:string; verdict:string; question:string; history:Turn["history"]; facts:Turn["currentFacts"]; verification:boolean} };
 type InquiryReviewSlot = {
   runner: ReturnType<typeof openRoleRunner>;
   prompt?: (line:string)=>void;
@@ -978,7 +978,8 @@ export class CCApplication {
       const requestContext=refs.flatMap(ref=>{const row=read(ref);return row && !row.disposition ? [row.message.text] : [];});
       const suffix=randomUUID().replaceAll("-","");
       const team:InTurnReview={receiver:"cc-review-"+suffix,lead:"cc-lead-"+suffix,
-        request:"review-request:"+suffix,response:"review-verdict:"+suffix,requireHandoff:true,savedCandidate:work.result};
+        request:"review-request:"+suffix,response:"review-verdict:"+suffix,requireHandoff:true,savedCandidate:work.result,
+        savedReviewReply:{to:"cc-lead-"+suffix,reference:"review-verdict:"+suffix,requirements:requestContext}};
       const ready=Promise.withResolvers<void>(), abort=new AbortController();
       team.ready=ready.promise;
       const needsText=!!current.source && current.resultDelivery?.kind!=="artifact";
@@ -986,7 +987,7 @@ export class CCApplication {
         taskId:task.id,traceId:notice.id,resume:current.sessions.review,sessionName:team.receiver,publisher:abort,
         ...(needsText && {outwardVerdict:{to:team.lead,reference:team.response}}),
         passivePeer:{reference:team.request,ready:()=>ready.resolve(),onReceived:(body,sessionId)=>{team.received=body;team.reviewSession=sessionId;}},
-        guidance:reviewGuide + " Review only the exact saved candidate received from the original Lead. Use its evidence and these current requirements: " +
+        guidance:reviewGuide + " Review only the exact saved candidate in the current native request. Its savedReviewReply field identifies the current Lead and verdict reference; use those, not a prior address. Use its evidence and these current requirements: " +
           JSON.stringify(requestContext) + ". Do not repeat the original action. SendMessage to " + team.lead + " with " + team.response +
           " on the first line, followed by JSON with accepted, finalApproved, reason and requesterReply. Approve the exact outward wording in requesterReply when text is needed, including for a supported blocker. Send a verdict even if rejected. Then finish."
       }).catch(()=>undefined).finally(ready.resolve);
@@ -4311,10 +4312,10 @@ export class CCApplication {
                 team.candidate=candidate;
                 team.requestToolId=event.tool_use_id;
                 (leadRunner ?? this.#liveWork.get(input.taskId!)?.runner)?.reserveSupplement(team.response,()=>{team.returned=true;})?.beginSend();
-                if (team.inquiryReview || privateMemory || staleDraftRoute || team.savedCandidate!==undefined && candidate!==decoded?.candidate) {
+                if (team.inquiryReview || privateMemory || staleDraftRoute || team.savedCandidate!==undefined) {
                   const message=team.request+"\n"+(team.inquiryReview
                     ? JSON.stringify({...((cleanBody.trim().startsWith("{") && JSON.parse(cleanBody))||{text:candidate,route:"current"}),inquiryReview:team.inquiryReview})
-                    : team.savedCandidate===undefined ? cleanBody : JSON.stringify({...decoded,candidate}));
+                    : team.savedCandidate===undefined ? cleanBody : JSON.stringify({...decoded,candidate,savedReviewReply:team.savedReviewReply}));
                   return {hookSpecificOutput:{hookEventName:"PreToolUse",updatedInput:{...event.tool_input as object,to:team.receiver,message}}};
                 }
               }
