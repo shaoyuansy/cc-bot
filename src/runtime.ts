@@ -102,6 +102,10 @@ export function buildSessionOptions({
   const githubCredential = role !== "router" && !relayOnly && (liveVerification || !readOnlyProgress && !replyReview && !reviewScope)
     ? loadGitHubReadCredential(githubReadTokenFile) : undefined;
   const profile = roles[role];
+  const hasGitHubBearer = !!(sessionEnv.GH_TOKEN || sessionEnv.GITHUB_TOKEN);
+  const githubCapability = githubCredential ? "Current connected capability: authenticated GitHub read-only MCP is configured in this session (get_file_contents, issue_read, pull_request_read and actions_list). Use it first for repository work, including private repositories. Missing git or gh does not prevent this access. An anonymous 404 is not an access check. Report what the authenticated request actually returned." :
+    hasGitHubBearer && role !== "router" && (!readOnlyProgress || liveVerification) && (!replyReview || liveVerification)
+      ? "Current runtime capability: an authenticated GitHub credential is available through environment variables. For authorized repository reads, use the official authenticated GitHub API with that existing credential if a native GitHub tool is not available. Do not read out, log, or copy the credential. An anonymous 404 is not an access check." : undefined;
   const outwardOnly = replyReview || reviewScope === "outward";
   const githubTools = githubCredential ? githubReadTools.map(tool => `mcp__${githubReadServer}__${tool}`) : [];
   const verificationTools = ["Read","Glob","Grep","Bash",...(nativeReplyPeer ? peer : []),...githubTools];
@@ -112,9 +116,7 @@ export function buildSessionOptions({
     ? "You are the original Thread teammate in a send-only turn. Use your own conversation history to write the peer handoff. Call native SendMessage to the specified teammate. Do not repeat the operation or request tools other than SendMessage."
     : relayOnly
     ? "You are " + ({work:"Lead",review:"Review",control:"Control",router:"Router"} as const)[role] + "'s internal publisher. The application selected the internal recipient. Call SendMessage with the supplied recipient and handoff reference, then stop after the native tool result."
-    : [outwardOnly ? "You are the independent outward reply reviewer. Review the proposed outward text against the facts. Send your verdict to the assigned Lead when a native return address is provided; otherwise return your structured verdict. Do not execute the original operation or communicate with the channel." : liveVerification ? "You are the task Lead checking current evidence with the authorized read-only source. Do not change the system, start login or repeat the original action." : readOnlyProgress ? "You are the task Lead answering one progress inquiry using the recorded task facts. Do not execute work or communicate externally. Return the reply text." : profile.instructions, githubCredential
-      ? "Use the native GitHub tools directly for file, Issue, PR and Actions evidence in the authorized repository. Use them if the local workspace has no checkout or a shell command cannot run. Distinguish an actual GitHub response from a local permission denial. Cite the record; a build alone is not deployment evidence."
-      : undefined, guidance].filter(Boolean).join("\n");
+    : [outwardOnly ? "You are the independent outward reply reviewer. Review the proposed outward text against the facts. Send your verdict to the assigned Lead when a native return address is provided; otherwise return your structured verdict. Do not execute the original operation or communicate with the channel." : liveVerification ? "You are the task Lead checking current evidence with the authorized read-only source. Do not change the system, start login or repeat the original action." : readOnlyProgress ? "You are the task Lead answering one progress inquiry using the recorded task facts. Do not execute work or communicate externally. Return the reply text." : profile.instructions, githubCapability, guidance].filter(Boolean).join("\n");
   return {
     cwd: workspace,
     env: { ...sessionEnv, CLAUDE_CONFIG_DIR: join(dataDir, "claude") },

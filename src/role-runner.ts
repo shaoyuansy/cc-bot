@@ -339,7 +339,7 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
       };
     },
     receivePeer(reference: string | readonly string[], send: (publisher: AbortController, progress: PeerPublisherProgress) => Promise<void>, observe?: Observer,
-      waitMs = nativePeerWaitMs, stopOnReceipt?: symbol, receiptOnly = false): Promise<RoleResult> {
+      waitMs = nativePeerWaitMs, stopOnReceipt?: symbol, receiptOnly = false, readyFirst = false): Promise<RoleResult> {
       if (closed) return Promise.reject(closed);
       if (pending) return Promise.reject(new Error("A role turn is still running"));
       return new Promise<RoleResult>((resolve, reject) => {
@@ -359,11 +359,11 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
           clearTimeout(peer.timer);
           if (waitMs > 0) peer.timer = setTimeout(() => fail(new RoleRunError("peer-not-received", undefined, sessionId)), waitMs);
         };
-        waitFor();
+        if (!readyFirst) waitFor();
         peer.sending = handle.session.initializationResult().then(() => {
           if (pending !== turn) return;
           stage = "publisher";
-          waitFor();
+          if (!readyFirst) waitFor();
           return send(peer.publisher, {
             ready() {
               if (stage !== "publisher") return;

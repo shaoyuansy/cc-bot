@@ -396,7 +396,7 @@ const batchObjective =
 type WorkObservation = { sessionId: string; observedAt: string; excerpt: string };
 type PeerHandoff = { taskId?: string; sessionId: string; from?: "control" | "work" | "review" };
 type InTurnReview = { receiver:string; lead:string; request:string; response:string; candidate?:string; received?:string; returned?:boolean; peerVerdict?:string; replyOnly?:boolean; ready?:Promise<void> };
-type PassiveThreadPeer = { reference:string; ready:()=>void; onReceived:(body:string)=>void; waitMs?:number };
+type PassiveThreadPeer = { reference:string; ready:(onSending?:()=>void)=>void; onReceived:(body:string)=>void; waitMs?:number; readyFirst?:boolean };
 function outwardDraft(body: string, fixedCurrent = false): {candidate:string;route?:string} | undefined {
   const text=body.trim();
   if (!text) return;
@@ -407,7 +407,7 @@ function outwardDraft(body: string, fixedCurrent = false): {candidate:string;rou
     if (typeof candidate==="string" && candidate.trim()) return {candidate,route:value.route};
   } catch {}
 }
-type NativeInquiry = {reference:string; recipient:string; routerSessionId?:string; ready:()=>void; received:()=>void; committed?:()=>void; isRecovery?:boolean; signal:AbortController};
+type NativeInquiry = {reference:string; recipient:string; routerSessionId?:string; ready:(onSending?:()=>void)=>void; received:()=>void; committed?:()=>void; isRecovery?:boolean; signal:AbortController};
 const nativeLeadActions = ["work","task_message","task_verify","task_progress"] as const;
 function matchesAssignment(value:unknown, expected:object):boolean {
   if (!value || typeof value!=="object") return false;
@@ -1672,7 +1672,7 @@ export class CCApplication {
     const signal=new AbortController(), ready=Promise.withResolvers<boolean>();
     const routerSessionId=this.#routerId;
     const key=recipient+"\u0000"+reference;
-    let sent=false, received=false, running:Promise<unknown>|undefined, finished=false;
+    let sent=false, received=false, running:Promise<unknown>|undefined, finished=false, onSending:(()=>void)|undefined;
     const markReceived=()=>{received=true;};
     const packet={...decision,taskId:task?.id??decision.taskId,question:entry.message.text,
       ...((decision.action==="task_verify"||decision.action==="task_progress")&&{replyWorkflow:{
@@ -1704,7 +1704,7 @@ export class CCApplication {
         }
         return sent;
       }
-      const incoming:NativeInquiry={recipient,reference,signal,routerSessionId,ready:()=>ready.resolve(true),received:markReceived,
+      const incoming:NativeInquiry={recipient,reference,signal,routerSessionId,ready:arm=>{onSending=arm;ready.resolve(true);},received:markReceived,
         ...(decision.action==="work"&&{committed:()=>this.channels.acknowledge([entry.sequence])})};
       if (decision.action==="work") running=this.#applyDecision(entry,[...candidates],decision,undefined,incoming);
       else if (task && decision.action==="task_message") running=this.#finishLeadMessage(task.id,entry,undefined,incoming);
@@ -1721,7 +1721,7 @@ export class CCApplication {
       if (!await this.#waitLeadReady(ready.promise)) return false;
       this.#routerIntakes.set(key,{reference,accepting:async data=>{
         if(sent || finished || this.channels.store.message(source.channel,source.conversationId,source.messageId,true)?.sequence!==entry.sequence || !matchesAssignment(data,packet))return false;
-        sent=true;return true;
+        onSending?.();sent=true;return true;
       }});
       this.#event("lead.ready","Original Lead is ready for native SendMessage","work",task?.id??operation,undefined,{traceId});
       await this.#publishReadyLead(recipient,reference,packet,traceId,task?.id);
@@ -1735,7 +1735,7 @@ export class CCApplication {
 
   async #waitLeadReady(ready:Promise<boolean>) {
     let timer:ReturnType<typeof setTimeout>|undefined;
-    try{return await Promise.race([ready,new Promise<boolean>(resolve=>{timer=setTimeout(()=>resolve(false),nativePeerWaitMs);})]);}
+    try{return await Promise.race([ready,new Promise<boolean>(resolve=>{timer=setTimeout(()=>resolve(false),90_000);})]);}
     finally{clearTimeout(timer);}
   }
 
@@ -1748,16 +1748,16 @@ export class CCApplication {
     const ref=randomUUID(),recipient="cc-scheduled-"+ref.replaceAll("-",""),reference="router-scheduled:"+ref;
     const key=recipient+"\u0000"+reference,signal=new AbortController(),ready=Promise.withResolvers<boolean>();
     const packet={action:"work",taskId:task.id,scheduleId:notice.id,title:task.title,instruction:decision.instruction?.trim()||task.title,question};
-    let sent=false,received=false,finished=false;
+    let sent=false,received=false,finished=false,onSending:(()=>void)|undefined;
     const running=this.#startWork(task,packet.instruction,undefined,undefined,notice.id,undefined,undefined,[],notice,undefined,[],undefined,{
-      recipient,reference,signal,routerSessionId:this.#routerId,ready:()=>ready.resolve(true),received:()=>{received=true;},
+      recipient,reference,signal,routerSessionId:this.#routerId,ready:arm=>{onSending=arm;ready.resolve(true);},received:()=>{received=true;},
       isRecovery:notice.kind==="interruption"
     }).finally(()=>{finished=true;ready.resolve(false);});
     try {
       if (!await this.#waitLeadReady(ready.promise)) return false;
       this.#routerIntakes.set(key,{reference,accepting:async data=>{
         if(sent||finished||!matchesAssignment(data,packet))return false;
-        sent=true;return true;
+        onSending?.();sent=true;return true;
       }});
       this.#event("lead.ready","Task Lead is ready for the saved assignment","work",task.id,undefined,{traceId:notice.id});
       await this.#publishReadyLead(recipient,reference,packet,notice.id,task.id);
@@ -2253,7 +2253,7 @@ export class CCApplication {
       " Never claim a new check, a user confirmation or a successful operation unless the record shows it. Report the precise remaining check without turning factual uncertainty into a stock disclaimer.";
     const review=this.#role("review", {objective:"Await the Lead's draft.",message:"No draft received yet."}, {
       taskId:task.id,traceId,sessionName:team.receiver,publisher:abort,replyReview:true,nativeReplyPeer:true,liveVerification:config.purpose!=="task-reply",
-      passivePeer:{reference:team.request,ready:ready.resolve,onReceived:body=>{team.received=body;}},
+      passivePeer:{reference:team.request,ready:()=>ready.resolve(),onReceived:body=>{team.received=body;}},
       guidance:contract + " Review the exact candidate and its intended reply route received from the Lead. Edit out unsupported claims and approve the remaining useful message if it answers what is known and what is missing. A supported blocked result is an answer; reject only if the proposed communication cannot safely be repaired in this review. " +
         (config.purpose!=="task-reply" ? "If the native Lead provides a specific read-only check and its reported response, independently verify the smallest necessary observation using the available read-only source. Do not request a Host relay, repeat the original action, inspect credentials, or infer identity from a successful read. Approve a narrowly accurate result after checking it and keep evidence out of the user-facing text. " : "") +
         "Requester question and authorized evidence: " + JSON.stringify({question:turn.message,history:turn.history,facts:turn.currentFacts}) +
@@ -2264,7 +2264,7 @@ export class CCApplication {
       await ready.promise;
       const lead=await this.#role("work",turn,{taskId:task.id,traceId,resume:task.sessions.work,sessionName:team.lead,workSource:source,
         readOnlyProgress:true,liveVerification:config.purpose!=="task-reply",nativeReplyPeer:true,inTurnReview:team,schema:config.schema,ledgerReminder:config.ledgerReminder,dispatchIntent:dispatch.target,
-        ...(config.incoming && {publisher:config.incoming.signal,passivePeer:{reference:config.incoming.reference,ready:config.incoming.ready,onReceived:config.incoming.received,waitMs:nativePeerWaitMs}}),
+        ...(config.incoming && {publisher:config.incoming.signal,passivePeer:{reference:config.incoming.reference,ready:config.incoming.ready,onReceived:config.incoming.received,waitMs:nativePeerWaitMs,readyFirst:true}}),
         guidance:[config.guidance,contract, config.incoming && "Read the actual inbound question in the Router's native message. Use the recorded same-conversation context and facts if useful: " +
           JSON.stringify({facts:turn.currentFacts,history:turn.history}),
           config.purpose!=="task-reply" && "If the question asks for a verification result and the record has no confirmed answer, use the available read-only tools to check the actual source now. A task_progress tag does not forbid that check. Do not repeat the original action. Include the minimal observed result in the draft for the reviewer; if the source is inaccessible, say what specifically you could not retrieve.",
@@ -2939,7 +2939,8 @@ export class CCApplication {
       const workEventId = randomUUID();
       let completed: Task | undefined;
       let operationInputSequence = current.work?.operationInputSequence;
-      let executionResume = current.sessions.work;
+      // No Work ever received this assignment. A session linked by a status lookup is not an executed Lead turn.
+      let executionResume = nativeIncoming?.isRecovery && !current.work ? undefined : current.sessions.work;
       let verificationReceiptId: string | undefined;
       let forkVerification = false;
       let dispatchIntent: { target: LeadDispatchIntent; done: Promise<void>; close: () => void } | undefined;
@@ -3047,7 +3048,7 @@ export class CCApplication {
           reviewAbort=new AbortController();
           reviewResult=this.#role("review", {objective:"Wait for the Lead to ask for review through native SendMessage.",message:"No task assignment has been made."}, {
             taskId: task.id, traceId, resume:current.sessions.review, sessionName:team.receiver, publisher:reviewAbort,
-            passivePeer:{reference:team.request,ready:ready.resolve,onReceived:body=>{team.received=body;}},
+            passivePeer:{reference:team.request,ready:()=>ready.resolve(),onReceived:body=>{team.received=body;}},
             guidance: reviewGuide + " The Lead chooses when to ask. Review the exact candidate in the native request, not an earlier result. Task requirement: " + carriedRequirements.join("\n") +
               " Verify the concrete tool output and the outward wording; a successful invocation alone proves neither. Return finalApproved only when the proposed result can be sent as written. If the result reveals a verified workflow or reusable configuration location that is not already remembered, propose one minimal memoryChanges entry with the method and when it applies, not a credential value or a claim that a login stays active. Before ending your turn, call SendMessage to " + team.lead +
               " with " + team.response + " on the first line, then a JSON verdict with accepted, finalApproved, reason and optional requesterReply, verifiedOperation or memoryChanges. finalApproved is true only when the whole task and outward reply are ready. Send the verdict even when rejected; this native message is the only verdict. Finish after SendMessage succeeds."
@@ -3094,7 +3095,7 @@ export class CCApplication {
           workSource: inputs[0] && sourceOf(inputs[0]), onSupplement: noteProgressRequest, onResult: persistWork, dispatchIntent: nativeIntent,
           ...(peerReview && {inTurnReview:peerReview,sessionName:peerReview.lead}),
           ...(nativeIncoming && {publisher:nativeIncoming.signal,passivePeer:{
-            reference:nativeIncoming.reference,ready:nativeIncoming.ready,onReceived:nativeIncoming.received,waitMs:nativePeerWaitMs
+            reference:nativeIncoming.reference,ready:nativeIncoming.ready,onReceived:nativeIncoming.received,waitMs:nativePeerWaitMs,readyFirst:true
           }}),
           ...(current.operationGoal && {onStandalone: (finish: (deadline?: string) => void) => { finishStandalone = finish; }}) });
       } catch (error) {
@@ -4137,7 +4138,7 @@ export class CCApplication {
         output = {sessionId:this.#routerId ?? this.#routerName(),output:undefined,text:"",usage:{inputTokens:0,outputTokens:0},durationMs:0};
       } else if (input.passivePeer) {
         const receiver=leadRunner ?? openRoleRunner(options);
-        const receive=()=>receiver.receivePeer(input.passivePeer!.reference,async()=>input.passivePeer!.ready(),observe,input.passivePeer!.waitMs??0);
+        const receive=()=>receiver.receivePeer(input.passivePeer!.reference,async(_publisher,progress)=>input.passivePeer!.ready(progress.submitted),observe,input.passivePeer!.waitMs??0,undefined,false,input.passivePeer!.readyFirst);
         output=await finishRoleRun(receive,()=>role==="work"?receiver.closeAfterTurn():receiver.close(),onResult);
       } else if (input.controlTeam) {
         const receiver = openRoleRunner(options);

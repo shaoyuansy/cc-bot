@@ -29,6 +29,17 @@ test("all four roles use native SDK bypass without widening their tool lists", (
   }
 });
 
+test("read-only verification knows the authenticated GitHub capability without exposing a credential", async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"cc-capability-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const key=join(dir,"fixture-token");await writeFile(key,"fixture-secret");
+  const options=buildSessionOptions({role:"work",workspace:dir,dataDir:dir,readOnlyProgress:true,liveVerification:true,env:{CC_BOT_GITHUB_READ_TOKEN_FILE:key}});
+  assert.match(JSON.stringify(options.systemPrompt),/authenticated GitHub read-only MCP is configured/);
+  assert.doesNotMatch(JSON.stringify(options.systemPrompt),/fixture-secret/);
+  assert.ok(options.allowedTools?.includes("mcp__github-read__get_file_contents"));
+  assert.ok(!options.allowedTools?.includes("mcp__github-read__create_issue"));
+});
+
 test("official SDK executes the Work Bash call with no interactive approvals", { timeout: 60000 }, async (t) => {
   const f = await fixture(t, (_, n) => n === 1
     ? { type: "tool_use", id: "toolu_fixture_bash", name: "Bash", input: {
@@ -1481,13 +1492,13 @@ test("Router commits intake once even when cold Lead startup fails", {timeout:65
   const app=new CCApplication({...f,channels,ledger,resources:async role=>{if(role==="work"){reached.resolve();await blocked.promise;}return {sdk:undefined};}});
   try {
     channels.receive({channel:"fixture",conversationId:"room",messageId:"claim",senderId:"owner",kind:"message",revision:"1",occurredAt:Date.now(),text:question});
-    const first=app.poll();await reached.promise;await first;
+    const first=app.poll();await reached.promise;
     assert.equal(await app.poll(),0,"the next poll must not reassign the original source while Lead is still starting");
     assert.equal(await app.poll(),0);assert.equal(routerCalls,1);
     assert.equal(ledger.tasks().length,1);
     assert.equal(store.currentControlSource(store.message("fixture","room","claim")!.sequence),false,"persisted assignment finishes Router intake before Lead receipt");
     blocked.reject(new Error("Fixture Lead startup failed."));
-    await app.waitForWork();await new Promise(res=>setTimeout(res,10));
+    await first;await app.waitForWork();await new Promise(res=>setTimeout(res,10));
     assert.equal(store.message("fixture","room","claim")?.disposition,undefined,"Lead startup failure is a task breakpoint, not a failed inbox message");
     assert.ok(ledger.tasks()[0]?.interruption,"the failed assignment remains recoverable on the same task");
   } finally {blocked.reject(new Error("End fixture"));await app.close();store.close();ledger.close();}
@@ -1540,6 +1551,7 @@ for (const [changedAfterReview,blocked,recovery] of [[false,false,false],[true,f
       const taskId="saved-study";
       ledger.createTask({id:taskId,title:"Verify signed status",source:{channel:"fixture",conversationId:"room",messageId:"owned"}});
       ledger.record(taskId,{kind:"start"});
+      ledger.record(taskId,{kind:"link-session",role:"work",sessionId:"status-observation-session"});
       ledger.record(taskId,{kind:"interrupted",reason:"disconnected",detail:"peer-not-received"});
       const [alreadyAdmitted]=store.nextBatch(1);
       assert.ok(alreadyAdmitted);
