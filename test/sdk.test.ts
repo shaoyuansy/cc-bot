@@ -1392,6 +1392,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
   const f=await fixture(t,request=>{
     const publication=preparedRouterSend(request, "toolu_orig_router_inquiry");
     if(publication){
+      assert.match(JSON.stringify(request.system), /direct replies, acknowledgments and status updates as ready-to-send chat/);
       const ref=publication.input.message.split("\n")[0];
       return {...publication,input:{...publication.input,message:ref+"\n"+JSON.stringify({question:"A rewritten question that must not reach the Lead.",instruction:"A rewritten assignment."})}};
     }
@@ -1413,6 +1414,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
         input:{to:lead,message:"reply-verdict:"+ref+"\n"+JSON.stringify(verdict),summary:"Independent outward review"}};
     }
     if((sys.includes("task Lead answering one progress inquiry")||sys.includes("task Lead checking current evidence"))&&sys.includes("reply-draft:")){
+      assert.match(sys,/first draft as the exact message the requester should receive/);
       if(last.includes("<cross-session-message")&&last.includes("router-inquiry:")) sawOriginalRouter=true;
       if(verification&&!all.includes("toolu_fixture_current_status")){
         assert.ok(request.tools?.some(tool=>tool.name==="Bash"));
