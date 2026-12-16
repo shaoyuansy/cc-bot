@@ -808,6 +808,15 @@ export class TaskLedger {
         task.interruption = undefined;
         return;
       }
+      case "restore-review-candidate": {
+        if (task.phase!=="running" || task.interruption?.reason!=="unreviewed-result" || task.review ||
+            task.candidateEventId!==event.workEventId || task.work?.eventId!==event.workEventId ||
+            task.work.result.trim() || !event.result.trim()) throw new Error("No matching empty review candidate");
+        task.work.result=event.result;
+        if(!task.work.reviewEvidence && event.reviewEvidence) task.work.reviewEvidence=event.reviewEvidence;
+        delete task.work.transcriptEntryId;
+        return;
+      }
       case "lead-verified":
         if (task.phase !== "running" || task.candidateEventId !== event.workEventId || task.operationGoal || !task.work?.leadVerification || task.work.eventId !== event.workEventId)
           throw new Error("Lead verification has no matching work result");

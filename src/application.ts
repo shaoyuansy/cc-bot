@@ -15,7 +15,7 @@ import { windowCategories } from "./console/context-window.ts";
 import { createSdkFailureDiagnostics } from "./console/failures.ts";
 import type { ConsoleEvent, ConsoleSnapshot } from "./console/index.ts";
 import type { ConsoleHistory } from "./console/history.ts";
-import { historicalFinalReply, nativeReplyText, nativeTranscriptPath } from "./console/web-sessions.ts";
+import { historicalFinalReply, nativeReplyText, nativeSavedReviewDraft, nativeTranscriptPath } from "./console/web-sessions.ts";
 import type { WorkToolReceipt } from "./ledger/types.ts";
 import type { PeerPublisherProgress, RoleRunOptions, RoleResult } from "./role-runner.ts";
 import { workPermissionEvidence, type Role } from "./runtime.ts";
@@ -956,12 +956,24 @@ export class CCApplication {
   // result, not a fresh execution or a host-authored review assignment.
   async #recoverSavedReview(task: Task, notice: Extract<DueNotice, {kind:"interruption"}>) {
     await this.#trackWork(task.id, async () => {
-      const current=this.ledger.currentDueTask(notice), work=current?.work;
+      let current=this.ledger.currentDueTask(notice), work=current?.work;
       if (!this.#available() || !current || !work || current.review || !current.sessions.work ||
           current.candidateEventId!==work.eventId || current.followUp) return;
+      if (!work.result.trim()) {
+        const reviewSession=current.sessions.review;
+        const found=reviewSession && await nativeSavedReviewDraft(this.#options.dataDir,work.sessionId,reviewSession,work.eventId,work.at);
+        if (!found) {this.#stopUnchangedPatrol(notice,current);return;}
+        const stillDue=this.ledger.currentDueTask(notice);
+        if(stillDue?.work?.eventId!==work.eventId || stillDue.requirementEventId!==current.requirementEventId || stillDue.review)return;
+        current=this.ledger.record(task.id,{kind:"restore-review-candidate",id:work.eventId+":restore-native-draft",
+          workEventId:work.eventId,result:found.candidate,reviewEvidence:found.evidence,receiptEntry:found.receiptEntry});
+        work=current.work!;
+        this.#event("work.candidate.restored","Recovered the recorded Lead draft received by native Review","work",task.id,undefined,{traceId:notice.id});
+      }
       const read=(ref:SourceRef) => this.channels.store.message(ref.channel,ref.conversationId,ref.messageId,true);
+      const recoveredRequirementId=current.requirementEventId;
       const refs=[...(current.source ? [current.source] : []), ...(current.requirementSources ?? [])];
-      const requirementsKey=()=>id([current.requirementEventId ?? "", ...refs.map(ref=>JSON.stringify([ref,read(ref)?.message.revision ?? null]))]);
+      const requirementsKey=()=>id([recoveredRequirementId ?? "", ...refs.map(ref=>JSON.stringify([ref,read(ref)?.message.revision ?? null]))]);
       const requirements=requirementsKey();
       const requestContext=refs.flatMap(ref=>{const row=read(ref);return row && !row.disposition ? [row.message.text] : [];});
       const suffix=randomUUID().replaceAll("-","");
@@ -3225,6 +3237,7 @@ export class CCApplication {
       let forkVerification = false;
       let dispatchIntent: { target: LeadDispatchIntent; done: Promise<void>; close: () => void } | undefined;
       let peerReview: InTurnReview | undefined;
+      let usedNativeDraft=false;
       let reviewAbort: AbortController | undefined;
       const persistWork = (result: RoleResult, verified = true) => {
         if (completed) return;
@@ -3232,10 +3245,20 @@ export class CCApplication {
         if (active?.phase !== "running" || active.candidateEventId && active.candidateEventId !== workEventId) return;
         this.ledger.record(task.id, {kind:"link-session",role:"work",sessionId:result.sessionId});
         const {rawOperation,roundMemory:_roundMemory,replySelection,leadDisposition:_leadDisposition,...candidate}=workCompletion(result.text, verified && !current.operationGoal);
+        if(!candidate.result.trim() && peerReview?.received && peerReview.candidate) {
+          try {
+            const received=JSON.parse(peerReview.received.slice(peerReview.request.length+1));
+            if(received?.candidate===peerReview.candidate) {
+              candidate.result=peerReview.candidate;
+              if(!candidate.reviewEvidence && typeof received.evidence==="string") candidate.reviewEvidence=received.evidence;
+              usedNativeDraft=true;
+            }
+          } catch {}
+        }
         completed = this.ledger.record(task.id, {id:workEventId, kind:"work-complete", sessionId:result.sessionId,
           ...candidate, ...(peerReview && {reviewOwner:"lead" as const}), operation:operationCheckpoint(rawOperation,result.toolReceipts ?? []), instruction, memoryEvidence:result.memoryEvidence,
           permissionDenials:result.permissionDenials, toolReceipts:result.toolReceipts, progressRequest,
-          resultRequest: replySelection === "original" ? undefined : resultRequest, responseRequest, operationInputSequence, verificationReceiptId, replySelection, transcriptEntryId:result.transcriptEntryId});
+          resultRequest: replySelection === "original" ? undefined : resultRequest, responseRequest, operationInputSequence, verificationReceiptId, replySelection, transcriptEntryId:usedNativeDraft?undefined:result.transcriptEntryId});
         this.#event("work.recorded", "Work result persisted", "work", task.id, undefined, {id:"work:" + workEventId, traceId});
         if (verified) this.#saveVerifiedLeadMemory(result,task.id,traceId);
       };
@@ -3417,7 +3440,7 @@ export class CCApplication {
         if (!hasLaterWork() && !recorded.followUp) {
           let receivedCandidate: unknown;
           try { if(peerReview?.received) receivedCandidate=JSON.parse(peerReview.received.slice(peerReview.request.length+1))?.candidate; } catch {}
-          if (peerReview?.candidate && peerReview.candidate === receivedCandidate && peerReview.returned && recorded.work?.result.trim() === peerReview.candidate.trim() &&
+          if (!usedNativeDraft && peerReview?.candidate && peerReview.candidate === receivedCandidate && peerReview.returned && recorded.work?.result.trim() === peerReview.candidate.trim() &&
               recorded.requirementEventId === current.requirementEventId) {
             const reviewSession = peerReview.reviewSession;
             let verdict: (RouterMemory & {accepted?:boolean; reason?:string; finalApproved?:boolean; requesterReply?:string; verifiedOperation?:{receiptId:string;nextStep:string}}) | undefined;

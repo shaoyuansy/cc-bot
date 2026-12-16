@@ -1855,13 +1855,14 @@ for (const [changedAfterReview,blocked,recovery, miss,leadSelfCheck] of [[false,
 });
 
 
-for (const accepted of [true,false]) test("ledger recovery uses native Review for the saved result; accepted="+accepted,{timeout:65000},async t=>{
+for (const [accepted,empty] of [[true,false],[false,false],[true,true]]) test("ledger recovery uses native Review for the saved result; accepted="+accepted+" empty="+empty,{timeout:65000},async t=>{
   const candidate="Fixer fixture installed; the version command returned 0.7.6.";
   const publicReply="装好了，版本是 0.7.6。";
   const verdictReason=accepted ? "Exact saved version output checked." : "No evidence of the reported version.";
   let requests=0, verdicts=0, leadReceived=false, earlyExit=false;
   const f=await fixture(t,request=>{
     const all=JSON.stringify(request.messages), last=JSON.stringify(request.messages.at(-1)), sys=JSON.stringify(request.system);
+    if(last.includes("Seed an independent SDK Review."))return {type:"text",text:"Review session initialized."};
     if(last.includes("Seed an existing SDK Lead."))return {type:"text",text:candidate};
     if(sys.includes("You are a temporary reviewer")){
       if(last.includes("toolu_saved_verdict"))return {type:"text",text:"Verdict sent."};
@@ -1910,14 +1911,35 @@ for (const accepted of [true,false]) test("ledger recovery uses native Review fo
     channels.acknowledge([store.nextBatch(1)[0]!.sequence]);
     const task=ledger.createTask({id:"saved-review-task",title:"Verify fixture version",source,at:old});
     ledger.record(task.id,{kind:"start",at:old});
-    ledger.record(task.id,{kind:"work-complete",id:"exact-persisted-result",sessionId:originalLead,result:candidate,reviewOwner:"lead",at:old});
+    const workId=empty?"3261c4ef-2b4f-4a31-956f-32ebc6fec391":"exact-persisted-result";
+    if(empty) {
+      let reviewSession:string|undefined;
+      for await(const e of startSession({...f,role:"review",input:"Seed an independent SDK Review.",maxTurns:3}))
+        if(e.type==="result"&&e.subtype==="success")reviewSession=e.session_id;
+      assert.ok(reviewSession);
+      ledger.record(task.id,{kind:"link-session",role:"review",sessionId:reviewSession,at:old});
+      const {nativeTranscriptPath}=await import("../src/console/web-sessions.ts");
+      const {appendFile}=await import("node:fs/promises");
+      const packet="review-request:"+workId+"\n"+JSON.stringify({candidate,evidence:"Recorded version output"});
+      const target="cc-review-"+workId.replaceAll("-","");
+      const leadFile=await nativeTranscriptPath(f.dataDir,originalLead),reviewFile=await nativeTranscriptPath(f.dataDir,reviewSession);
+      assert.ok(leadFile&&reviewFile);
+      await appendFile(leadFile,JSON.stringify({sessionId:originalLead,type:"assistant",timestamp:old,message:{content:[{type:"tool_use",name:"SendMessage",input:{to:target,message:packet}}]}})+"\n");
+      await appendFile(reviewFile,[
+        {sessionId:reviewSession,type:"user",timestamp:old,origin:{kind:"peer",body:packet},message:{role:"user",content:"Saved original draft"}},
+        {sessionId:reviewSession,type:"user",timestamp:old,origin:{kind:"peer",body:packet.replace(candidate,"Wrong unmatched draft")},message:{role:"user",content:"Unmatched draft"}}
+      ].map(x=>JSON.stringify(x)).join("\n")+"\n");
+    }
+    ledger.record(task.id,{kind:"work-complete",id:workId,sessionId:originalLead,result:empty?"":candidate,reviewOwner:"lead",at:old});
     assert.equal(app.auditUntrackedTasks(later),1);
     assert.ok(await app.patrol(later));
     await app.waitForWork();
     assert.deepEqual({requests,verdicts,leadReceived},{requests:1,verdicts:1,leadReceived:true});
     const current=ledger.task(task.id)!;
     assert.equal(current.sessions.work,originalLead);
-    assert.equal(current.work?.eventId,"exact-persisted-result");
+    assert.equal(current.work?.eventId,workId);
+    assert.equal(current.work?.result,candidate);
+    assert.equal(ledger.events(task.id).filter(e=>e.kind==="restore-review-candidate").length,empty?1:0);
     assert.equal(ledger.events(task.id).filter(e=>e.kind==="work-complete").length,1);
     assert.equal(current.phase,accepted?"delivered":"running");
     assert.equal(current.interruption?.reason,accepted?undefined:"unreviewed-result");

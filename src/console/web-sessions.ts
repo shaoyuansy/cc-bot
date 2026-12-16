@@ -18,6 +18,7 @@ type Detail = {
 };
 type NativeRow = {
   uuid?: string; type?: string; sessionId?: string; timestamp?: string; isSidechain?: boolean;
+  origin?: {kind?:string; body?:string; verifiedLocal?:boolean};
   message?: { stop_reason?: string; content?: string | {type: string; text?: string; id?: string; name?: string; tool_use_id?: string; is_error?: boolean; input?: unknown; content?: unknown}[] };
 };
 const entity = (s: string) => s.replace(/&(amp|lt|gt);/g, (_, key: "amp"|"lt"|"gt") => ({ amp: "&", lt: "<", gt: ">" })[key]);
@@ -75,6 +76,47 @@ export async function nativeTranscriptPath(dataDir: string, sessionId: string) {
       throw error;
     });
     if (f?.isFile()) return path;
+  }
+}
+
+/** Recover a lost result only from a native Lead draft also recorded by its Review receiver. */
+export async function nativeSavedReviewDraft(dataDir:string, leadId:string, reviewId:string, workId:string, completedAt:string) {
+  const until=Date.parse(completedAt);
+  if(!uuid.test(workId)||!Number.isFinite(until)) return;
+  const reference="review-request:"+workId+"\n", receiver="cc-review-"+workId.replaceAll("-","");
+  const rows=async (sessionId:string)=>{
+    const p=await nativeTranscriptPath(dataDir,sessionId);
+    if(!p) return [];
+    const file=await open(p,"r");
+    try {
+      const size=(await file.stat()).size, length=Math.min(size,4*1024*1024), buf=Buffer.alloc(length);
+      const {bytesRead}=await file.read(buf,0,length,size-length);
+      return buf.subarray(0,bytesRead).toString("utf8").split("\n").flatMap(line=>{
+        if(!line.includes(workId))return [];
+        try {
+          const row=JSON.parse(line) as NativeRow, ts=Date.parse(row.timestamp??"");
+          return row.sessionId===sessionId && !row.isSidechain && ts<=until && ts>=until-60*60_000 ? [row] : [];
+        } catch {return [];}
+      });
+    } finally {await file.close();}
+  };
+  const [lead,review]=await Promise.all([rows(leadId),rows(reviewId)]);
+  const sent=new Set<string>();
+  for(const row of lead) if(row.type==="assistant" && Array.isArray(row.message?.content))
+    for(const part of row.message.content) {
+      const input=part.input as {to?:string;message?:string}|undefined;
+      if(part.type==="tool_use" && part.name==="SendMessage" && input?.to===receiver && input.message?.startsWith(reference))
+        sent.add(input.message);
+    }
+  for(const row of review.reverse()){
+    const body=row.origin?.body;
+    if(row.type!=="user" || row.origin?.kind!=="peer" || !body?.startsWith(reference) || !sent.has(body))continue;
+    try {
+      const packet=JSON.parse(body.slice(reference.length)) as {candidate?:string;evidence?:string};
+      if(typeof packet.candidate==="string"&&packet.candidate.trim()) return {
+        candidate:packet.candidate, receiptEntry:row.uuid, ...(typeof packet.evidence==="string"&&{evidence:packet.evidence})
+      };
+    } catch {}
   }
 }
 
