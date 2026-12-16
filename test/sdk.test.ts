@@ -1449,6 +1449,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
         assert.ok(request.tools?.some(tool=>tool.name==="Bash"));
         assert.ok(!request.tools?.some(tool=>["Write","Edit"].includes(tool.name)));
         return {type:"tool_use",id:checkId,name:"Bash",
+          ...(inlineVerification && {wait:new Promise<void>(resolve=>setTimeout(resolve,120))}),
           input:{command:process.platform==="win32"?"echo fixture-current-status":"printf '%s' fixture-current-status",description:"Read fixture's current status"}};
       }
       if (verification&&last.includes("fixture-current-status")) sawFreshEvidence=true;
@@ -1580,6 +1581,12 @@ test("native outward review returns directly to the original Lead turn: " + kind
     if (inlineVerification) {
       assert.deepEqual([inlineCalls,publicationTurns],[1,0],"no second Router publication turn");
       const events=app.snapshot().events;
+      const leadAccepted=events.find(x=>x.kind==="lead.input.accepted");
+      const leadObserved=events.find(x=>x.kind==="lead.input.received");
+      const leadResponse=events.filter(x=>x.kind==="model.response"&&x.role==="work").at(-1);
+      assert.ok(leadAccepted&&leadObserved&&leadResponse);
+      assert.ok(Date.parse(leadObserved.at)-Date.parse(leadAccepted.at)>=70,"Lead input timing excludes delayed first model response");
+      assert.ok(Date.parse(leadResponse.at)>=Date.parse(leadObserved.at));
       const submitted=events.find(x=>x.kind==="review.input.accepted");
       const observed=events.find(x=>x.kind==="review.input.received");
       const response=events.filter(x=>x.kind==="model.response"&&x.role==="review").at(-1);

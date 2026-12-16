@@ -4378,19 +4378,22 @@ export class CCApplication {
           } } };
         }] }] } : relayHooks
       };
-      let reviewPromptAt:number|undefined;
+      let peerPromptAt:number|undefined;
       let inquirySlot:InquiryReviewSlot|undefined;
-      const recordReviewPrompt=(line:string)=>{if(line===input.passivePeer?.reference) reviewPromptAt??=Date.now();};
+      const reportLeadInput = role==="work" && !!input.readOnlyProgress &&
+        input.passivePeer?.reference.startsWith("router-inquiry:");
+      const reportReviewInput = role==="review" && !!input.replyReview && !!input.passivePeer;
+      const recordPeerPrompt=(line:string)=>{if(line===input.passivePeer?.reference) peerPromptAt??=Date.now();};
       options.hooks = {
         ...options.hooks,
-        ...(role==="review" && input.replyReview && input.passivePeer && {UserPromptSubmit:[
+        ...((reportLeadInput || reportReviewInput) && {UserPromptSubmit:[
           ...(options.hooks?.UserPromptSubmit??[]),
           {hooks:[async event=>{
             if(event.hook_event_name==="UserPromptSubmit" && (event.source===undefined || event.source==="system")) {
               const peer=/^<cross-session-message(?:\s[^>]+)?>\r?\n/u.exec(event.prompt);
               const line=(peer ? event.prompt.slice(peer[0].length) : event.prompt).split(/\r?\n/,1)[0];
               if(input.reuseInquiryReview) inquirySlot?.prompt?.(line??"");
-              else recordReviewPrompt(line??"");
+              else recordPeerPrompt(line??"");
             }
             return {}; // Observation only; no prompt changes or extra model turn.
           }]}
@@ -4504,10 +4507,11 @@ export class CCApplication {
             event.origin.body?.startsWith(inTurnReview.response+"\n")) inTurnReview.peerVerdict=event.origin.body;
         if (input.passivePeer && event.type === "user" && event.origin?.kind === "peer" && event.origin.body?.startsWith(input.passivePeer.reference+"\n")) {
           input.passivePeer.onReceived(event.origin.body,event.session_id ?? observedSessionId);
-          if(role==="review") {
-            if(reviewPromptAt!==undefined) this.#event("review.input.accepted","Native review draft entered the SDK",role,input.taskId,undefined,
-              {...scope,id:input.passivePeer.reference+":accepted",at:reviewPromptAt,state:"completed"});
-            this.#event("review.input.received","Application observed the SDK review handoff",role,input.taskId,undefined,
+          if(reportLeadInput || role==="review") {
+            const kind=reportLeadInput?"lead":"review";
+            if(peerPromptAt!==undefined) this.#event(kind+".input.accepted",reportLeadInput?"Native Lead inquiry entered the SDK":"Native review draft entered the SDK",role,input.taskId,undefined,
+              {...scope,id:input.passivePeer.reference+":accepted",at:peerPromptAt,state:"completed"});
+            this.#event(kind+".input.received",reportLeadInput?"Application observed the native Lead inquiry":"Application observed the SDK review handoff",role,input.taskId,undefined,
               {...scope,id:input.passivePeer.reference+":received",state:"completed"});
           }
         }
@@ -4603,7 +4607,7 @@ export class CCApplication {
         }
         if(!inquirySlot || this.#closed || abortController?.signal.aborted) throw new RoleRunError("session-cancelled");
         const slot=inquirySlot;
-        slot.prompt=recordReviewPrompt;
+        slot.prompt=recordPeerPrompt;
         const cancel=()=>{void this.#discardInquiryReviewer(sessionName,slot);};
         abortController?.signal.addEventListener("abort",cancel,{once:true});
         const run=slot.runner.receivePeer(peer.reference,async(_publisher,progress)=>peer.ready(progress.submitted,progress.ready),observe,peer.waitMs??0,undefined,false,peer.readyFirst);
