@@ -1476,7 +1476,22 @@ test("native outward review returns directly to the original Lead turn: " + kind
   const {openKnowledge}=await import("../src/knowledge/index.ts");
   const knowledge=await openKnowledge(f.dataDir);
   const savedMemory=Promise.withResolvers<void>();
-  const app=new CCApplication({...f,channels,ledger,stageRouterMemory:async changes=>{
+  const workPreparing=Promise.withResolvers<void>();
+  let reviewPreparing=false, leadOverlappedReview=false;
+  const measureOverlap=kind==="native-verification" && reviewAccepted;
+  const app=new CCApplication({...f,channels,ledger,resources:async role=>{
+    if (measureOverlap && role==="review") {
+      reviewPreparing=true;
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      try { await Promise.race([workPreparing.promise,new Promise<void>(resolve=>{timer=setTimeout(resolve,1000);})]); }
+      finally {clearTimeout(timer);reviewPreparing=false;}
+    }
+    if (measureOverlap && role==="work" && reviewPreparing) {
+      leadOverlappedReview=true;
+      workPreparing.resolve();
+    }
+    return {sdk:undefined};
+  },stageRouterMemory:async changes=>{
     await knowledge.stageRouterMemory(changes);
     savedMemory.resolve();
   }});
@@ -1493,6 +1508,7 @@ test("native outward review returns directly to the original Lead turn: " + kind
     await app.waitForControl();await app.waitForWork();
     assert.equal(store.message(source.channel,source.conversationId,"progress")?.disposition,deliverable?undefined:"failed");
     assert.ok(sawDraft&&sawVerdict);
+    if (measureOverlap) assert.ok(leadOverlappedReview,"Lead prepares while independent Review is still starting");
     assert.equal(await app.poll(),0,"the answered or retained source is not re-routed");
     assert.equal(sent.length,deliverable?1:0);
     if(deliverable)assert.deepEqual({text:sent[0]?.text,replyTo:sent[0]?.replyTo},{text:approved,replyTo:"progress"});

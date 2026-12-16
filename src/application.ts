@@ -2425,6 +2425,8 @@ export class CCApplication {
       request:"reply-draft:"+ref,response:"reply-verdict:"+ref,replyOnly:true,requireHandoff:config.purpose!=="task-reply"};
     const canLearn = config.purpose !== "task-reply";
     const ready=Promise.withResolvers<void>(), abort=new AbortController();
+    // Start both native sessions now; only the actual draft send needs the receiver to be ready.
+    team.ready=ready.promise;
     const dispatch=this.#prepareDispatchIntent(task.id,ref,traceId,"lead-dispatch:"+ref,true);
     const contract=requesterReplyGuide + " " + replyStyleReviewGuide + " " + (config.purpose==="verification" ? "The requester asked for a factual check. Ask which read-only source was checked and what it actually returned; an answer based only on the absence of a record is not a performed check. Separate historical from current evidence." : config.purpose==="progress" ? progressReplyGuide +
       " Distinguish historic results from facts checked now." : " Review this task reply at the chosen audience, not the business operation itself.") +
@@ -2438,7 +2440,6 @@ export class CCApplication {
         "\nSendMessage to " + team.lead + " with " + team.response + " on the first line, then JSON with accepted, text (exact approved reply; empty if rejected) and reason. Send the verdict even when rejected; this native message is the only verdict. Finish after SendMessage succeeds."
     }).catch(()=>undefined).finally(ready.resolve);
     try {
-      await ready.promise;
       const lead=await this.#role("work",turn,{taskId:task.id,traceId,resume:task.sessions.work,sessionName:team.lead,workSource:source,
         readOnlyProgress:true,readAttachments:config.incoming?.attachments?.some(item=>item.startsWith("Use native Read on ")),liveVerification:config.purpose!=="task-reply",nativeReplyPeer:true,inTurnReview:team,schema:config.schema,ledgerReminder:config.ledgerReminder,dispatchIntent:dispatch.target,
         ...(config.incoming && {publisher:config.incoming.signal,passivePeer:{reference:config.incoming.reference,ready:config.incoming.ready,onReceived:config.incoming.received,waitMs:nativePeerWaitMs,readyFirst:true}}),
