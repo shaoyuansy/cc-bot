@@ -231,6 +231,13 @@ test("Router and Lead learn in their current turn, including before task complet
   const knowledge = await openKnowledge(data);
   assert.match(knowledge.session("router").guidance,/user corrects a lasting rule/);
   assert.match(knowledge.session("work").guidance,/even while the task is still in progress/);
+  for (const role of ["router", "work"] as const) {
+    const guidance = knowledge.session(role).guidance;
+    assert.match(guidance, /reusable conclusion/);
+    assert.match(guidance, /one \*\*Clues:\*\* section when there is a known source/);
+    assert.match(guidance, /including for facts the user explicitly asks to remember/);
+    assert.match(guidance, /Leave chronology, routine progress, and raw output in the original records/);
+  }
   assert.doesNotMatch(knowledge.session("review").guidance,/Learn as you execute|Learn from conversations/);
 });
 
