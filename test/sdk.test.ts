@@ -1,3 +1,4 @@
+import { query } from "@anthropic-ai/claude-agent-sdk";
 import { readdirSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -2041,7 +2042,8 @@ for (const [accepted,empty] of [[true,false],[false,false],[true,true]]) test("l
       return {type:"tool_use",name:"SendMessage",id:"toolu_saved_verdict",input:{to:lead,message:ref+"\n"+
         JSON.stringify({accepted,finalApproved:accepted,reason:verdictReason}),summary:"Send independent verdict"}};
     }
-    if(sys.includes("You are Work")){
+    if(sys.includes("You are the task Lead handling a task message or ledger reminder")){
+      assert.doesNotMatch(sys,/You are Work\. Execute/);
       assert.ok(!request.tools?.some(tool=>tool.name==="Bash"),"recovery cannot replay the original execution");
       if(last.includes(verdictReason)){leadReceived=true;return {type:"text",text:"Reviewed the recorded result."};}
       if(all.includes("toolu_review_saved"))return {type:"text",text:"Review requested."};
@@ -2157,4 +2159,50 @@ test("resident Router does not consume an older native peer result as the next u
     assert.match(peers.join(" "),/old-native-overlap/);
     await send;
   } finally {finishPeer.resolve();await Promise.all([router.close(),sender.close()]);}
+});
+
+test("resumed Lead switches between ledger decision and real execution even with a recorded SDK prompt", {timeout:60000}, async t=>{
+  let path:string;
+  const f=await fixture(t,(_body,n)=>n===2
+    ? {type:"tool_use",id:"toolu_execute_read",name:"Read",input:{file_path:path}}
+    : {type:"text",text:"done"});
+  path=join(f.workspace,"status.txt");
+  await writeFile(path,"confirmed-by-native-read");
+  let sessionId:string|undefined;
+  for(const mode of ["decide","execute","decide-again"]) {
+    const decision=mode!=="execute";
+    const options=buildSessionOptions({...f,role:"work",resume:sessionId,readOnlyProgress:decision,guidance:"active-mode-"+mode+"."});
+    // Simulate a session recorded before the fix, then reuse that exact session twice.
+    if(!sessionId) options.systemPrompt={type:"preset",preset:"claude_code",append:"legacy-decision-only",snapshot:true};
+    for await(const e of query({prompt:mode,options})) if(e.type==="result") {
+      assert.equal(e.subtype,"success");
+      sessionId??=e.session_id;
+      assert.equal(e.session_id,sessionId);
+    }
+    assert.ok(sessionId);
+    const request=f.requests.at(-1);
+    if(mode==="decide"){assert.match(JSON.stringify(request.system),/legacy-decision-only/);continue;}
+    assert.ok(JSON.stringify(request.system).includes("active-mode-"+mode+"."));
+    assert.doesNotMatch(JSON.stringify(request.system),/legacy-decision-only/);
+    assert.equal(request.tools.some((tool:{name:string})=>tool.name==="Bash"),!decision);
+    if(!decision)assert.match(JSON.stringify(request.messages),/confirmed-by-native-read/);
+  }
+});
+
+test("resumed reviewer receives the current return address", {timeout:60000}, async t=>{
+  const f=await fixture(t,()=>({type:"text",text:"checked"}));
+  let resume:string|undefined;
+  for(const address of ["prior-review-address","current-review-address"]){
+    for await(const e of startSession({...f,role:"review",resume,guidance:address,input:"Check evidence"})){
+      if(e.type==="result"){
+        assert.equal(e.subtype,"success");
+        resume??=e.session_id;
+        assert.equal(e.session_id,resume);
+      }
+    }
+    assert.ok(resume);
+    const system=JSON.stringify(f.requests.at(-1).system);
+    assert.ok(system.includes(address));
+    if(address==="current-review-address")assert.doesNotMatch(system,/prior-review-address/);
+  }
 });
