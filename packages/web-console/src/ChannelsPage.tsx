@@ -36,7 +36,9 @@ const detailDraft = (value: DingtalkChannelDetail): DingtalkChannelInput => ({ c
 const sameFields = (value: DingtalkChannelDetail, fields: DingtalkChannelEdit) => value.name === fields.name &&
   value.conversationType === fields.conversationType && value.targetKind === fields.targetKind && value.target === fields.target && value.writesAuthorized === fields.writesAuthorized;
 
-function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingressPending, channelStatus, addTriggerRef, managed }: { onSaved: () => void; channelId?: string; onDelete?: (trigger: HTMLButtonElement | null) => void; onIngress?: (trigger: HTMLButtonElement | null) => void; ingressPending?: boolean; channelStatus?: Channel; addTriggerRef?: Ref<HTMLButtonElement>; managed?: boolean }) {
+type ChannelMenuAction = Parameters<typeof ActionMenu>[0]["actions"][number];
+
+function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingressPending, channelStatus, addTriggerRef, managed, fallbackAction }: { onSaved: () => void; channelId?: string; onDelete?: (trigger: HTMLButtonElement | null) => void; onIngress?: (trigger: HTMLButtonElement | null) => void; ingressPending?: boolean; channelStatus?: Channel; addTriggerRef?: Ref<HTMLButtonElement>; managed?: boolean; fallbackAction?: ChannelMenuAction }) {
   const editing = channelId !== undefined;
   const statusNote = channelStatus ? channelCardState(channelStatus).note : '';
   const [open, setOpen] = useState(false);
@@ -202,6 +204,7 @@ function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingress
   return <>
     {editing ? <ActionMenu label={`渠道操作：${channelId}`} actions={[{ label: '编辑配置', onSelect: openDialog, disabled: !managed && channelStatus?.configurationSource === 'runtime' },
       ...(onIngress && channelStatus ? [{ label: ingressPending ? '核对接收状态' : ingressAction(channelStatus), onSelect: onIngress, disabled: !ingressPending && !!ingressUnavailable(channelStatus), description: managed ? undefined : ingressPending ? '上次操作结果未确认，只读核对后才能继续。' : ingressUnavailable(channelStatus) }] : []),
+      ...(fallbackAction ? [fallbackAction] : []),
       ...(onDelete || managed ? [{ label: '删除渠道', onSelect: onDelete ?? (() => {}), danger: true, disabled: managed || channelStatus?.configurationSource === 'runtime' }] : [])]} />
       : <button ref={addTriggerRef} type="button" className="channel-card channel-card--add" aria-haspopup="dialog" onClick={event => openDialog(event.currentTarget)}>
           <span className="channel-symbol" aria-hidden="true"><RiAddLine size={21} /></span><span>添加渠道</span>
@@ -332,16 +335,41 @@ function ChannelCardHealth({ item }: { item: Channel }) {
   </span>;
 }
 
+type AssistanceFallbackSettings = { channelId: string | null; channels: string[]; destinationId?: string };
+const fallbackEndpoint = '/settings/channels/assistance-fallback';
+
 export default function ChannelsPage({ id, onConversationRenamed }: { id?: string; onConversationRenamed: () => void }) {
   const endpoint = id ? `/conversations/${encodeURIComponent(id)}` : null;
   const channels = useResource<{ items: Channel[] }>('/channels', 10000);
   const conversations = useResource<{ items: Conversation[] }>('/conversations', 5000);
   const currentWeb = useResource<CurrentWebConversation>(id ? null : '/chat-current');
+  const fallback = useResource<AssistanceFallbackSettings>(id ? null : fallbackEndpoint);
+  const [fallbackOverride,setFallbackOverride] = useState<AssistanceFallbackSettings>();
+  const [fallbackBusy,setFallbackBusy] = useState(false);
   const [search, setSearch] = useState('');
   const [rename,setRename]=useState<{item:Pick<Conversation, 'id' | 'name' | 'customName'>;choices?:(Pick<Conversation, 'id' | 'name' | 'customName'> & Pick<Conversation, 'type'>)[];trigger:HTMLButtonElement}|null>(null);
   const [channel, setChannel] = useState('');
   const addChannelTrigger = useRef<HTMLButtonElement>(null);
   const [removalRequest, setRemovalRequest] = useState<ChannelRemovalRequest | null>(null), [channelFeedback, setChannelFeedback] = useState<ActionFeedback | null>(null);
+  const currentFallback = fallbackOverride ?? fallback.data;
+  const isFallback = (provider:string,destinationId?:string) =>
+    currentFallback?.channelId === provider && currentFallback.destinationId === destinationId;
+  const fallbackAction = (provider:string,destinationId?:string): ChannelMenuAction => ({
+    label: isFallback(provider,destinationId) ? '取消兜底渠道' : '设为兜底渠道',
+    disabled: fallbackBusy || !currentFallback?.channels.includes(provider),
+    onSelect: () => {
+      if(fallbackBusy || !currentFallback?.channels.includes(provider))return;
+      const channelId=isFallback(provider,destinationId)?null:provider;
+      setFallbackBusy(true);
+      void api<AssistanceFallbackSettings>(fallbackEndpoint,{method:'PUT',body:{channelId,...(channelId && destinationId && {destinationId})}})
+        .then(saved=>{
+          setFallbackOverride(saved);
+          setChannelFeedback({title:channelId?'已设为兜底渠道':'已取消兜底渠道',description:'已生效，无需重启。'});
+        })
+        .catch(()=>setChannelFeedback({title:'未确认兜底渠道是否保存',description:'刷新页面核对当前设置。'}))
+        .finally(()=>setFallbackBusy(false));
+    },
+  });
   const [ingressRequest, setIngressRequest] = useState<ChannelIngressRequest | null>(null);
   const [pendingIngress, setPendingIngress] = useState(() => new Set<string>());
   const selected = conversations.data?.items.find(item => item.id === id);
@@ -367,6 +395,8 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
       onPending={(channelId, pending) => setPendingIngress(previous => { const next = new Set(previous); if (pending) next.add(channelId); else next.delete(channelId); return next; })} />
     {channels.error && <Notice error={channels.error} onRetry={channels.refresh} stale={!!channels.data} />}
     {!channels.data && channels.loading ? <Loading /> : !channels.data && channels.error ? null : null}
+    {currentFallback?.channelId && !currentFallback.destinationId && subscriptions.some(room=>room.channelId===currentFallback.channelId) &&
+      <Badge tone="info">{'当前兜底：'}{currentFallback.channelId==='dingtalk'?'钉钉私聊':currentFallback.channelId}</Badge>}
     <div className="channel-cards">{channelCards.map(item => {
       if (item === sharedDingTalk) return subscriptions.map(room => {
         const state = room.subscriptionState;
@@ -380,12 +410,12 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
             <span className="channel-card-heading">
               <span aria-hidden="true" className="channel-symbol dingtalk"><RiGlobalLine size={21} /></span>
               <span className="channel-card-identity"><strong>{room.name || '未命名会话'}</strong><span>{channelTypeLabel(row)}</span></span>
-              <ChannelCardTag item={row} />
+              <ChannelCardTag item={row} />{isFallback(item.channelId,room.id) && <Badge className="channel-card-tag" tone="info">兜底</Badge>}
             </span>
             <span className="channel-card-bottom"><ChannelCardHealth item={row} /></span>
           </button>
           <div className="channel-card-actions">
-            <ChannelConfiguration channelId={row.channelId} channelStatus={row} managed onSaved={conversations.refresh} onIngress={() => {}} />
+            <ChannelConfiguration channelId={row.channelId} channelStatus={row} managed fallbackAction={fallbackAction(item.channelId,room.id)} onSaved={conversations.refresh} onIngress={() => {}} />
           </div>
         </div>;
       });
@@ -399,21 +429,22 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
         <span className="sr-only">查看渠道会话：</span>
         <span className="channel-card-heading"><span aria-hidden="true" className={`channel-symbol ${item.type === 'dingtalk-dws' ? 'dingtalk' : ''}`}><RiGlobalLine size={21} /></span>
           <span className="channel-card-identity"><strong>{name}</strong><span>{channelTypeLabel(item)}</span></span>
-          <ChannelCardTag item={item} />
+          <ChannelCardTag item={item} />{isFallback(item.channelId) && <Badge className="channel-card-tag" tone="info">兜底</Badge>}
         </span>
         <span className="channel-card-bottom"><ChannelCardHealth item={item} /></span>
         {channelRecoveryError(item.runningErrorCode ?? item.errorCode) && <span className="channel-card-error">{channelRecoveryError(item.runningErrorCode ?? item.errorCode)}</span>}
-      </button>{(isWeb || item.type === 'dingtalk-dws' || item.savedVersion) && <div className="channel-card-actions">{isWeb
+      </button>{<div className="channel-card-actions">{isWeb
         ? <ActionMenu label={`渠道操作：${item.channelId}`} actions={[{
           label: '编辑设置', disabled: !webTarget || !!currentWeb.error,
           description: currentWeb.error ? '会话设置暂不可用。' : undefined,
           onSelect: trigger => { if (webTarget && trigger) setRename({item:{id:webTarget.groupId,name,customName:webTarget.customName},trigger}); },
-        }]} />
+        }, fallbackAction(item.channelId)]} />
         : item.type === 'dingtalk-dws'
-        ? <ChannelConfiguration channelId={item.channelId} channelStatus={item} onSaved={channels.refresh} onDelete={trigger => setRemovalRequest({ item, trigger })} onIngress={trigger => setIngressRequest({ item, trigger })} ingressPending={pendingIngress.has(item.channelId)} />
+        ? <ChannelConfiguration channelId={item.channelId} channelStatus={item} fallbackAction={fallbackAction(item.channelId)} onSaved={channels.refresh} onDelete={trigger => setRemovalRequest({ item, trigger })} onIngress={trigger => setIngressRequest({ item, trigger })} ingressPending={pendingIngress.has(item.channelId)} />
         : <ActionMenu label={`渠道操作：${item.channelId}`} actions={[
           { label: pendingIngress.has(item.channelId) ? '核对接收状态' : ingressAction(item), disabled: !pendingIngress.has(item.channelId) && !!ingressUnavailable(item), description: pendingIngress.has(item.channelId) ? '上次操作结果未确认，只读核对后才能继续。' : ingressUnavailable(item), onSelect: trigger => setIngressRequest({ item, trigger }) },
           { label: '编辑会话名称', disabled: !own.length, description: !conversations.data ? '会话列表暂不可用。' : undefined, onSelect: trigger => { if (trigger && own.length) setRename({ item: own[0], choices: own.length > 1 ? own : undefined, trigger }); } },
+          fallbackAction(item.channelId),
           { label: '删除渠道', danger: true, disabled: item.configurationSource === 'runtime', onSelect: trigger => setRemovalRequest({ item, trigger }) }]} />}</div>}
     </div>;})}<ChannelConfiguration addTriggerRef={addChannelTrigger} onSaved={() => { channels.refresh(); conversations.refresh(); }} /></div>
     <div className="section-heading"><div><h2>渠道会话 <span>{!conversations.data ? '—' : items.length}</span></h2>{channel && <Badge>{selectedSubscription?.name || channel}</Badge>}</div><Search value={search} onChange={setSearch} label="搜索会话" /></div>

@@ -90,6 +90,7 @@ function projectTask(task: Task, executionMilliseconds: number | null, ledger: T
   return {
     taskId: task.id, title: task.title, state: status, lifecycleStage, createdAt: task.createdAt, updatedAt: task.updatedAt,
     pendingFollowUp: !!waiting,
+    recoveryCheckAt: status !== "closed" && status !== "delivered" ? task.expectedAt ?? task.checkInAt : undefined,
     followUpPlan: waiting && { action: waiting.nextStep, owner: assistance?.recipientName ?? waiting.assignee, expectedAt: waiting.checkAt,
       ...(typeof condition==="string" && condition.trim() && {waitingFor:condition.trim()}),
       ...(waiting.kind === "prerequisite" && { waitKind: "prerequisite", waitingFor: waiting.taskId }) },
@@ -222,12 +223,10 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     const { path, query, method, body, sessionId } = request;
     const get = method === "GET" || method === "HEAD", ok = (value: unknown, status?: number) => ({value, status});
     const offset = number(query.get("offset"), 0), limit = Math.min(Math.max(number(query.get("limit"), 20), 1), 500);
-    const principles = /^\/settings\/(router|execution)-principles$/.exec(path);
-    if (principles && (get || method === "PUT")) {
-      const role = principles[1] as "router" | "execution";
+    if (path === "/settings/bot-profile" && (get || method === "PUT")) {
       try {
-        return ok(get ? await knowledge.operatorPrinciples.read(role)
-          : await knowledge.operatorPrinciples.save(role, await body()));
+        return ok(get ? await knowledge.operatorPrinciples.read("bot")
+          : await knowledge.operatorPrinciples.save("bot", await body()));
       } catch (error) {
         if (error instanceof OperatorPrinciplesError) return webError(error.status, error.code);
         throw error;
@@ -281,6 +280,25 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       return ok(page(rows, Math.min(offset, Math.floor(Math.max(rows.length - 1, 0) / limit) * limit), limit));
     }
     if (get && path === "/channels") return ok({ items: await listChannels() });
+    if (path === "/settings/channels/assistance-fallback" && (get || method === "PUT")) {
+      if (!get) {
+        const value = await body();
+        if (!value || typeof value !== "object" || !("channelId" in value) ||
+            (value.channelId !== null && (typeof value.channelId !== "string" || !value.channelId.trim())))
+          return webError(400, "INVALID_ASSISTANCE_FALLBACK");
+        const requested = "destinationId" in value ? value.destinationId : undefined;
+        const room = typeof requested === "string" ? decodeRoom(requested) : undefined;
+        if (requested !== undefined && (!room || room[0] !== value.channelId ||
+            !(room[0] === webChannel && room[1] === webRoom) &&
+            !configuredRooms(room[0]).some(item => item.id === room[1])))
+          return webError(422, "ASSISTANCE_FALLBACK_CHANNEL_UNAVAILABLE");
+        if (!app.setAssistanceFallbackChannel(value.channelId,room?.[1],!!room && roomType(room[0],room[1])==="chat"))
+          return webError(422, "ASSISTANCE_FALLBACK_CHANNEL_UNAVAILABLE");
+      }
+      const {channelId, channels: fallbackChannels, conversationId, privateConversation} = app.assistanceFallbackSettings();
+      return ok({channelId, channels:fallbackChannels,
+        ...(channelId && conversationId && {destinationId:roomKey(channelId,conversationId),privateConversation})});
+    }
     if (get && path === "/settings/channels") {
       const rows = await listChannels();
       return ok({ version: revisionOf(JSON.stringify(rows.map(x => x.channelId))),

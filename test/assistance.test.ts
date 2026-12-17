@@ -527,3 +527,111 @@ test("original Lead replaces an unconfirmed timer with reviewed assistance to a 
   assert.equal(ledger.task("case")?.followUp?.plan.checkAt,agreed);
   assert.equal(ledger.receipt(plan.receiptId)?.assistance?.checkAt,"2090-01-01T00:00:00.000Z");
 });
+
+test("one configured assistance fallback routes the named person privately and waits only after provider confirmation", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "cc-assist-fallback-"));
+  const store = new ChannelStore(join(dir,"channels.sqlite"));
+  const ledger = new TaskLedger(join(dir,"tasks.sqlite"));
+  t.after(async()=>{store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
+  const sent: SendIntent[] = [];
+  let confirmed = false;
+  const fallback: ChannelAdapter = {id:"helper-chat",
+    async resolveDirectAssistanceRecipient(name) {
+      return name==="Release Coordinator" ? {channel:"helper-chat",conversationId:"private-verified",recipientId:"coordinator"} : undefined;
+    },
+    async send(intent) {sent.push(intent);return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"pending",providerId:"accepted-only"};},
+    async status(receipt) {return confirmed ? {...receipt,state:"sent",messageId:"remote-message"} : receipt;}
+  };
+  const inbound: ChannelAdapter = {id:"fixture",async send(intent){return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"original-channel-only"};}};
+  const channels=new ChannelGateway({store,adapters:[inbound,fallback]});
+  const run:ApplicationOptions["run"]=async ({role},turn)=>{
+    assert.equal(role,"router");
+    assert.ok(turn.evidence?.some(x=>x.includes('Outbound assistance fallback')&&x.includes('Release Coordinator')));
+    return decision({action:"assist",title:turn.message,assistance:{text:"Who owns release verification?",nextStep:"Verify release",checkAt:date(30),
+      recipientName:turn.message==="Named fallback"?"Release Coordinator":"Missing Person",privateOnly:true,
+      ...(turn.message==="Unconfigured route"&&{channelId:"not-configured"})}});
+  };
+  const app=new CCApplication({dataDir:dir,workspace:dir,ledger,channels,run:withReplyReview(run),
+    env:{CC_ASSISTANCE_FALLBACK_CHANNEL:"helper-chat",CC_ASSISTANCE_FALLBACK_RECIPIENT:"Release Coordinator"}});
+  for(const [i,text] of ["Named fallback","Missing contact","Unconfigured route"].entries()){
+    channels.receive(incoming("fallback-"+i,text)); await app.poll(); await app.waitForControl();
+  }
+  assert.equal(sent.length,1);assert.equal(sent[0].conversationId,"private-verified");
+  assert.deepEqual(sent[0].mentions,["coordinator"]);
+  const task=ledger.tasks().find(x=>x.title==="Named fallback")!;
+  assert.equal(ledger.task(task.id)?.followUp,undefined);
+  assert.equal(ledger.receipt(sent[0].id)?.outcome,"unknown");
+  confirmed=true;await app.reconcileAssistance();
+  assert.equal(ledger.task(task.id)?.followUp?.plan.kind,"person");
+  assert.equal(sent.length,1);
+});
+
+import { createWebAPI } from "../src/console/web-api.ts";
+
+test("channel settings show the deployment default and persist a live UI override including Off", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "cc-assist-settings-"));
+  const ledger = new TaskLedger(join(dir,"tasks.sqlite"));
+  const fixture = (id: string, outbound: boolean): ChannelAdapter => ({id,
+    async send() {assert.fail("changing settings must not send messages");},
+    ...(outbound && {async resolveDirectAssistanceRecipient(){assert.fail("changing settings must not contact people");}})});
+  const env = {CC_ASSISTANCE_FALLBACK_CHANNEL:"dingtalk",CC_DINGTALK_SUBSCRIPTIONS:JSON.stringify([{kind:"group",conversationId:"known-group"},{kind:"direct",conversationId:"known-dm"}])};
+  const adapters = [fixture("dingtalk",true),fixture("private-chat",true),fixture("fixer",false),fixture("web",false)];
+  function open() {
+    const store = new ChannelStore(join(dir,"channels.sqlite"));
+    const channels = new ChannelGateway({store,adapters});
+    const app = new CCApplication({dataDir:dir,workspace:dir,ledger,channels,env});
+    const {api} = createWebAPI({app,channels,ledger,adapters,dataDir:dir,workspace:dir,options:{env},knowledge:{skillsDir:dir}} as unknown as Parameters<typeof createWebAPI>[0]);
+    const call = async (method: string, value?: unknown) => (await api({method,path:"/settings/channels/assistance-fallback",
+      query:new URLSearchParams(),base:"http://127.0.0.1",sessionId:"test",body:async()=>value}))?.value;
+    return {store,app,call};
+  }
+  let f = open();
+  t.after(async()=>{f.store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
+  assert.deepEqual(await f.call("GET"),{channelId:"dingtalk",channels:["dingtalk","private-chat","fixer","web"]});
+  await assert.rejects(f.call("PUT",{channelId:"unconfigured"}),/ASSISTANCE_FALLBACK_CHANNEL_UNAVAILABLE/);
+  for (const [channelId,room,isPrivate] of [["dingtalk","known-group",false],["dingtalk","known-dm",true],["web","primary",true]] as const){
+    const destinationId=JSON.stringify([channelId,room]);
+    assert.deepEqual(await f.call("PUT",{channelId,destinationId}),{channelId,channels:["dingtalk","private-chat","fixer","web"],destinationId,privateConversation:isPrivate});
+  }
+  assert.deepEqual(await f.call("PUT",{channelId:"fixer"}),{channelId:"fixer",channels:["dingtalk","private-chat","fixer","web"]});
+  await assert.rejects(f.call("PUT",{channelId:"dingtalk",destinationId:JSON.stringify(["dingtalk","unconfigured"])}),/ASSISTANCE_FALLBACK_CHANNEL_UNAVAILABLE/);
+  await assert.rejects(f.call("PUT",{channelId:[]}),/INVALID_ASSISTANCE_FALLBACK/);
+  assert.deepEqual(await f.call("PUT",{channelId:"private-chat"}),{channelId:"private-chat",channels:["dingtalk","private-chat","fixer","web"]});
+  assert.equal(f.app.assistanceFallbackSettings().channelId,"private-chat");
+  f.store.close();f=open();
+  assert.equal(f.app.assistanceFallbackSettings().channelId,"private-chat");
+  assert.deepEqual(await f.call("PUT",{channelId:null}),{channelId:null,channels:["dingtalk","private-chat","fixer","web"]});
+  f.store.close();f=open();
+  assert.equal(f.app.assistanceFallbackSettings().channelId,null);
+});
+
+test("a configured group can be the fallback for named outreach but not a private request", async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"cc-group-fallback-"));
+  const store=new ChannelStore(join(dir,"channels.sqlite"));
+  const ledger=new TaskLedger(join(dir,"tasks.sqlite"));
+  t.after(async()=>{store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
+  const sends:SendIntent[]=[];
+  const make=(id:string):ChannelAdapter=>({id,async send(intent){
+    sends.push(intent);return {id:intent.id,channel:id,conversationId:intent.conversationId,state:"sent",messageId:intent.id+"-remote"};
+  }});
+  const channels=new ChannelGateway({store,adapters:[make("dingtalk"),make("fixture")]});
+  const run:ApplicationOptions["run"]=async({role},turn)=>{
+    assert.equal(role,"router");
+    if(turn.message==="First observed message")return decision({action:"ignore"});
+    return decision({action:"assist",title:turn.message,assistance:{recipientName:"Group Helper",text:"Can you confirm the release?",
+      nextStep:"Confirm release",checkAt:date(30),privateOnly:turn.message==="Must be private"}});
+  };
+  const app=new CCApplication({dataDir:dir,workspace:dir,ledger,channels,run:withReplyReview(run)});
+  assert.equal(app.setAssistanceFallbackChannel("dingtalk","known-group"),true);
+  channels.receive({...incoming("observed","First observed message","known-group"),channel:"dingtalk",senderId:"group-helper-id",senderName:"Group Helper"});
+  await app.poll();
+  channels.receive(incoming("group-allowed","Group is fine"));
+  await app.poll();await app.waitForControl();
+  channels.receive(incoming("group-forbidden","Must be private"));
+  await app.poll();await app.waitForControl();
+  const groupSends=sends.filter(x=>x.conversationId==="known-group");
+  assert.equal(groupSends.length,1);
+  assert.deepEqual(groupSends[0]?.mentions,["group-helper-id"]);
+  assert.equal(ledger.tasks().find(x=>x.title==="Group is fine")?.followUp?.plan.kind,"person");
+  assert.equal(ledger.tasks().find(x=>x.title==="Must be private")?.followUp,undefined);
+});
