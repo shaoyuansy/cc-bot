@@ -173,6 +173,40 @@ test("the saved Lead conclusion is shown once by native entry identity, with a l
   assert.equal(showsTaskConclusion([...messages,{id:"tool",role:"tool",text:"Verified result"}],"Verified result"),false);
 });
 
+test("task details use the adopted reviewed text without duplicating the Lead's final message", async t => {
+  const { createWebAPI } = await import("../src/console/web-api.ts");
+  const { taskConclusion, taskConclusionEntryId, showsTaskConclusion } = await import("../packages/web-console/src/task-conclusion.ts");
+  const dataDir = await mkdtemp(join(tmpdir(), "cc-reviewed-conclusion-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const at = "2026-12-17T01:22:50Z";
+  const task = {
+    id: "fixture", title: "Fixture", phase: "closed", createdAt: at, updatedAt: at,
+    closure: { at }, sources: [], sessions: { work: "lead" }, requirementEventId: "requirements",
+    work: { eventId: "candidate", result: "Draft result", transcriptEntryId: "draft", at },
+    review: { eventId: "review", requirementEventId: "requirements", accepted: true, finalApproved: false },
+    reviewDisposition: { workEventId: "candidate", reviewId: "review", nativeReviewedText: "Reviewed result" }
+  };
+  const { api } = createWebAPI({
+    dataDir, workspace: dataDir, adapters: [], options: {}, knowledge: { skillsDir: dataDir },
+    ledger: { task: () => task }, history: { leadExecutionMilliseconds: () => null }
+  } as unknown as Parameters<typeof createWebAPI>[0]);
+  const details = async () => (await api({ path: "/tasks/fixture", query: new URLSearchParams(), method: "GET",
+    base: "http://127.0.0.1", sessionId: "test", body: async () => ({}) }))?.value as Parameters<typeof taskConclusion>[0];
+
+  const reviewed = await details();
+  const text = taskConclusion(reviewed);
+  assert.equal(text, "Reviewed result");
+  assert.equal(taskConclusionEntryId(reviewed), undefined); // The old ID belongs to the draft only.
+  assert.equal(showsTaskConclusion([{ id: "final", role: "assistant", text: "Reviewed result" }], text), true);
+  assert.equal(showsTaskConclusion([{ id: "other", role: "assistant", text: "Different result" }], text), false);
+  assert.equal(task.work.result, "Draft result");
+  task.reviewDisposition.reviewId = "earlier-review";
+  assert.equal(taskConclusion(await details()), "Draft result");
+  task.reviewDisposition.reviewId = "review";
+  task.requirementEventId = "revised-requirements";
+  assert.equal(taskConclusion(await details()), "Draft result");
+});
+
 test("Router history keeps native SendMessage but does not display its prepared payload as a user message", async t => {
   const {formatTurn} = await import("../src/turn.ts");
   const {executionTurns} = await import("../packages/web-console/src/execution-turns.ts");
@@ -209,4 +243,25 @@ test("Router history keeps native SendMessage but does not display its prepared 
   const bubbles=rendered.flatMap(turn=>turn.kind==="standalone" && turn.row.kind==="message" ? [turn.row.message.id] : []);
   assert.deepEqual(bubbles,["incoming"]);
   assert.equal(rendered.find(turn=>turn.kind==="turn")?.toolCount,1);
+});
+
+test("a factual ledger wake does not display a Work execution instruction", async t => {
+  const {formatTurn}=await import("../src/turn.ts");
+  const dir=await mkdtemp(join(tmpdir(),"cc-work-wake-only-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const sessionId="23bbf8a1-3919-4563-b939-1e72f2fa678c";
+  const work=join(dir,"claude","projects","fixture");
+  await mkdir(work,{recursive:true});
+  const message=JSON.stringify({id:"interruption:one",kind:"interruption",taskId:"task",dueAt:"2026-12-17T16:11:45Z",reason:"review-decision-missing"});
+  const requests=[
+    formatTurn({role:"work",objective:"Continue the original task.",message}),
+    formatTurn({role:"work",objective:"Prepare the sample",message:"Original user request"})
+  ];
+  await writeFile(join(work,sessionId+".jsonl"),requests.map((content,i)=>JSON.stringify({
+    type:"user",uuid:"wake-"+i,sessionId,message:{content}
+  })).join("\n")+"\n");
+  const page=await nativeSessionPage({dataDir:dir,sessionId,query:new URLSearchParams(),active:false,role:"work"});
+  assert.equal(page?.items[0]?.text,message);
+  assert.doesNotMatch(page?.items[0]?.text??"",/本轮执行指令|Continue the original task/);
+  assert.match(page?.items[1]?.text??"",/Prepare the sample/);
 });
