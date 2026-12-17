@@ -1487,13 +1487,14 @@ export class CCApplication {
       return ["No confirmed assistance receipt identifies a conversation to check."];
     const until = Date.parse(deadline);
     const from = Math.min(Date.parse(request.requestedAt ?? receipt.at ?? deadline), until);
+    const history = await this.channels.readHistory(request, from, until + 1).catch(() => undefined);
     const rows = new Map(this.channels.store.assistanceCandidates(request.channel, request.conversationId,
       receipt.recipientId, from, until, receipt.messageId).map(row => [row.messageId,row]));
-    const history = await this.channels.readHistory(request, from, until + 1).catch(() => undefined);
     for (const row of history ?? []) {
       if (row.channel !== request.channel || row.conversationId !== request.conversationId || row.kind !== "message" ||
           row.own || row.senderId !== receipt.recipientId || row.occurredAt < from || row.occurredAt > until) continue;
       const stored = this.channels.store.message(row.channel,row.conversationId,row.messageId,true);
+      if (!stored && this.channels.store.isRecalled(row.channel,row.conversationId,row.messageId)) continue;
       if (!stored?.disposition) rows.set(row.messageId,stored?.message ?? row);
     }
     return [
@@ -1556,11 +1557,12 @@ export class CCApplication {
         selected.blockedOwnerRef ?? request?.ownerRef,notice,privateSource,true,
         ["This is the task Lead's response to the recorded follow-up deadline, not a successful operation delivery.", ...facts]);
     } else if (selected.action === "assist" && current.source && selected.assistance) {
-      // The Lead has acted on the old wait. Only a successful new send may
-      // establish the replacement person wait.
-      if (!this.ledger.applyDueTaskDecision(notice,{kind:"follow-up",plan:null})) return;
-      const advanced = this.ledger.task(current.id);
-      if (advanced?.source) await this.#assist(advanced,advanced.source,selected.assistance,notice.id+":assistance",notice.id,undefined,undefined,true);
+      try {
+        await this.#assist(current,current.source,selected.assistance,notice.id+":assistance",notice.id,undefined,undefined,true,notice);
+      } catch (error) {
+        if (!replyReviewRejected(error)) throw error;
+        this.ledger.interruptDueReply(notice,"The new assistance draft was rejected before sending. Correct it before contacting the next helper.");
+      }
     } else if (selected.action === "follow_up" && selected.followUp &&
         (selected.followUp.kind !== "person" || selected.followUp.receiptId !== notice.plan.receiptId)) {
       this.ledger.applyDueTaskDecision(notice,{kind:"follow-up",plan:selected.followUp});
@@ -2904,14 +2906,15 @@ export class CCApplication {
     if (failure) throw failure;
   }
 
-  async #assist(task: Task, source: SourceRef, request: Assistance, operation: string, traceId?: string, renewedFrom?: SourceRef, handoff?: AuthorizationHandoff, fromLead = false) {
+  async #assist(task: Task, source: SourceRef, request: Assistance, operation: string, traceId?: string, renewedFrom?: SourceRef, handoff?: AuthorizationHandoff, fromLead = false,
+    replacing?: Extract<DueNotice,{kind:"follow-up"}>) {
     const { ownerRef, text, replyTo, nextStep, checkAt } = request;
     const deadlineExpired = request.accountHolderAuthorization && !(Date.parse(checkAt) > Date.now());
     const target = deadlineExpired ? undefined : await this.#resolveAssistanceRecipient(task, source, request);
     if (request.accountHolderAuthorization && !target) {
       const blocker = deadlineExpired ? "这次登录确认已过期。需要重新登录时告诉我，我再发起。"
         : "我找不到能单独把登录确认发给你的会话。你可以从已接入的私聊发一条消息，我再接着处理。";
-      await this.#reportAssistanceBlocker(task, blocker, operation, traceId, undefined, undefined, undefined, undefined, fromLead);
+      await this.#reportAssistanceBlocker(task, blocker, operation, traceId, undefined, undefined, replacing, undefined, fromLead);
       return;
     }
     if (!target) {
@@ -2921,7 +2924,7 @@ export class CCApplication {
       if (renewedFrom && (task.phase === "closed" || task.phase === "delivered"))
         await this.#reply(renewedFrom, blocker, operation.replace(/:assistance$/, ":reply"), task, false, undefined, traceId,
           undefined, undefined, false, false, undefined, false, fromLead ? task : undefined);
-      else await this.#reportAssistanceBlocker(task, blocker, operation, traceId, undefined, undefined, undefined, undefined, fromLead);
+      else await this.#reportAssistanceBlocker(task, blocker, operation, traceId, undefined, undefined, replacing, undefined, fromLead);
       return;
     }
     const existing = this.ledger.receipt(operation);
@@ -2986,8 +2989,8 @@ export class CCApplication {
         ...(request.expectedReply?.trim() && {expectedReply: request.expectedReply.trim()}),
         ...(request.blockingReason?.trim() && {blockingReason: request.blockingReason.trim()}),
         ...(request.recipientName?.trim() && {recipientName: request.recipientName.trim()}), ...(owner && {ownerRef}) }
-    });
-    if (pending.outcome !== "unknown") return;
+    }, false, replacing);
+    if (pending?.outcome !== "unknown") return;
     this.#event("channel.send", "Channel assistance send requested", "router", task.id, undefined,
       { id: "send:" + operation, traceId });
     const receipt = await this.channels.send({ id: operation, channel, conversationId,
@@ -3502,7 +3505,7 @@ export class CCApplication {
               if (verdict.finalApproved===false && updated.review?.eventId && disposition &&
                   (disposition.action==="close" || disposition.action==="follow_up" && disposition.followUp)) {
                 const approved=requesterReadyText(verdict.requesterReply ?? peerReview.candidate);
-                if (approved && approved===requesterReadyText(recorded.work?.result ?? "")) this.ledger.record(task.id,{
+                if (approved) this.ledger.record(task.id,{
                   kind:"review-disposition", workEventId, reviewId:updated.review.eventId, requirements,
                   decision:{...disposition,text:approved}, nativeReviewedText:approved
                 });

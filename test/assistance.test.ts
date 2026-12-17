@@ -94,7 +94,7 @@ test("Router asks before Work, records only confirmed assistance and associates 
   assert.equal(sends.length, 5);
   assert.equal(sends[0].conversationId, source.conversationId);
   assert.deepEqual(sends[0].mentions, ["helper"]);
-  assert.match(sends[0].text,/麻烦在 2027.+18:30（北京时间） 前回复/);
+  assert.match(sends[0].text,/麻烦在 2027年1月3日 18:30 前回复/);
   assert.doesNotMatch(sends[0].text,/\r?\n/,"the deadline stays on the same line as a short support request");
   assert.match(sends[0].text,/。麻烦在 /);
   assert.equal(sends[0].replyTo, undefined);
@@ -201,6 +201,7 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
         ...incoming(messageId,text,crossRef.conversationId,"assistance-message"),senderId,occurredAt:at
       });
       return [
+        incomingAt("withdrawn","helper",Date.parse(date(15)),"withdrawn evidence"),
         incomingAt("wrong-person","unrelated",Date.parse(date(12)),"unrelated contact text"),
         incomingAt("late","helper",Date.parse(date(31)),"late reply"),
         ...(timely?[incomingAt("correct","helper",Date.parse(date(22)),"Verified fixture evidence")]:[])
@@ -210,6 +211,9 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
   t.after(async()=>{store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
   for(const ref of [source,ownerRef])
     channels.receive({...incoming(ref.messageId,"Stored reference",ref.conversationId),senderId:ref===ownerRef?"owner":"requester"});
+  const withdrawn={...incoming("withdrawn","withdrawn evidence",crossRef.conversationId),senderId:"helper",occurredAt:Date.parse(date(15))};
+  channels.receive(withdrawn);
+  channels.receive({...withdrawn,kind:"recall",revision:"r",occurredAt:Date.parse(date(16))});
   const task=ledger.createTask({id:"deadline-fixture",title:"Verify controlled fixture",source});
   ledger.record(task.id,{kind:"add-source",source:ownerRef});
   const responsibility={...source,messageId:"database-responsibility"};
@@ -242,7 +246,7 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
     }
     assert.equal(reads,1,"Lead requested the evidence before choosing the disposition");
     const evidence=JSON.stringify(turn.currentFacts);
-    assert.doesNotMatch(evidence,/unrelated contact text|late reply/);
+    assert.doesNotMatch(evidence,/unrelated contact text|late reply|withdrawn evidence/);
     if(timely){
       assert.match(evidence,/Verified fixture evidence/);
       return decision({action:"work",instruction:"Use the verified response"});
@@ -276,7 +280,7 @@ for (const timely of [false, true]) test("assistance deadline " + (timely ? "con
   }
 });
 
-for (const found of [false,true]) test("the original Lead uses linked responsibility to choose a helper or notify the owner: "+found,async t=>{
+for (const found of [false,true,"reject","disconnect"] as const) test("the original Lead uses linked responsibility to choose a helper or notify the owner: "+found,async t=>{
   const dir=await mkdtemp(join(tmpdir(),"cc-lead-duty-"));
   const ledger=new TaskLedger(join(dir,"tasks.sqlite")), store=new ChannelStore(join(dir,"channels.sqlite"));
   const deadline=date(30),ownerRef={...source,messageId:"task-owner"};
@@ -300,7 +304,8 @@ for (const found of [false,true]) test("the original Lead uses linked responsibi
       assert.match(options.guidance??"",/Directory:/);
       return decision(found?{action:"assist",assistance:{recipientName:"Alice",text:"Can you confirm the missing migration timestamp?",nextStep:"Compare the migration timestamp",checkAt:"2090-01-01T00:00:00Z"}}
         :{action:"close",blockedOwnerRef:ownerRef,blockedSummary:{blocker:"I can't reach the owner of the migration database.",ask:"Who has read access and can provide the migration timestamp?"}});
-    })});
+    }, found==="disconnect" ? async()=>{throw new Error("Review disconnected");}
+      : found==="reject" ? async()=>decision({accepted:false,text:"",reason:"Missing evidence"}) : undefined)});
   t.after(async()=>{await app.close();store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
   channels.receive(incoming(source.messageId,"Check the migration."));
   channels.receive({...incoming(ownerRef.messageId,"I own this task."),senderId:"owner"});
@@ -311,7 +316,21 @@ for (const found of [false,true]) test("the original Lead uses linked responsibi
   ledger.record(task.id,{kind:"link-session",role:"work",sessionId:"original-lead"});
   ledger.recordReceipt({id:"previous-wait",taskId:task.id,source,outcome:"sent",purpose:"assistance",messageId:"old-help",recipientId:"different-helper",
     assistance:{channel:"fixture",conversationId:"old-room",nextStep:"Get the missing timestamp",checkAt:deadline,requestedAt:date(1)}});
+  if(found==="disconnect"){
+    await assert.rejects(app.patrol(deadline),/Review disconnected/);
+    assert.equal(sends.length,0);
+    assert.equal(ledger.nextDue(deadline)?.kind,"follow-up");
+    assert.equal(ledger.task(task.id)?.followUp?.plan.assignee,"different-helper");
+    return;
+  }
   assert.equal((await app.patrol(deadline))?.taskId,task.id);
+  if(found==="reject"){
+    assert.equal(ledger.nextDue("2090-01-01T00:00:00Z")?.kind,"interruption");
+    assert.equal(sends.length,0);
+    assert.equal(ledger.task(task.id)?.interruption?.reason,"reply-review-rejected");
+    assert.equal(ledger.task(task.id)?.followUp,undefined);
+    return;
+  }
   assert.equal(sends.length,1);
   if(found){
     assert.equal(sends[0]?.conversationId,"verified-alice-room");

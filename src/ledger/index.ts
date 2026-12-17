@@ -512,8 +512,18 @@ export class TaskLedger {
     return rows.map(row => bodyOf<RecordedReceipt>(row)!);
   }
 
-  recordReceipt(receipt: Receipt, channelRecorded = false): RecordedReceipt {
+  recordReceipt(receipt: Receipt, channelRecorded?: boolean): RecordedReceipt;
+  recordReceipt(receipt: Receipt, channelRecorded: false, replacing: Extract<TaskDue, {kind:"follow-up"}> | undefined): RecordedReceipt | undefined;
+  recordReceipt(receipt: Receipt, channelRecorded = false, replacing?: Extract<TaskDue, {kind:"follow-up"}>): RecordedReceipt | undefined {
     return this.#transaction(() => {
+      // Commit the old wait and its replacement intent together, before channel I/O.
+      if (replacing) {
+        const prior = this.currentDueTask(replacing);
+        if (!prior || prior.id !== receipt.taskId || prior.followUp?.plan.kind !== "person" ||
+            receipt.purpose !== "assistance" || !receipt.assistance || this.receipt(receipt.id)) return;
+        this.#record(prior, {kind:"follow-up",plan:null});
+        this.#acknowledgeDue(replacing.id, timestamp());
+      }
       const task = this.#requireTask(receipt.taskId);
       const current = this.receipt(receipt.id);
       const next: RecordedReceipt = { ...receipt, purpose: receipt.purpose ?? "reply", at: timestamp(receipt.at) };
