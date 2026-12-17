@@ -1588,13 +1588,13 @@ test("Router commits intake once even when cold Lead startup fails", {timeout:65
   } finally {blocked.reject(new Error("End fixture"));await app.close();store.close();ledger.close();}
 });
 
-for (const [changedAfterReview,blocked,recovery, miss,leadSelfCheck,closingNote] of [[false,false,false,undefined,false,true],[false,false,false,undefined,true],[false,false,false,"structured"],[false,false,false,"stop"],[false,false,false,"durable"],[true,false,false,undefined],[false,true,false,undefined],[false,false,true,undefined]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked + " recovery=" + recovery + (miss ? " " + miss : leadSelfCheck ? " self check still needs native Review" : closingNote ? " closing note" : ""), {timeout:75000}, async t => {
+for (const [changedAfterReview,blocked,recovery, miss,leadSelfCheck,closingNote,editedBlocker] of [[false,false,false,undefined,false,true],[false,false,false,undefined,true],[false,false,false,"structured"],[false,false,false,"stop"],[false,false,false,"durable"],[true,false,false,undefined],[false,true,false,undefined],[false,true,false,undefined,false,false,true],[false,false,true,undefined]] as const) test("Lead chooses review in the original turn: " + changedAfterReview + " " + blocked + " recovery=" + recovery + (miss ? " " + miss : leadSelfCheck ? " self check still needs native Review" : closingNote ? " closing note" : editedBlocker ? " edited blocker" : ""), {timeout:75000}, async t => {
   const rewriteStyle = miss==="structured";
   let askedForExactReply=false;
   const candidate=blocked?"The current status could not be verified from the available signed fixture.":rewriteStyle
     ? "已记录并回读确认发布记录入口，已区分入口信息与既往验证过的范围；本次未重复部署。"
     : "Status is green from the signed fixture.";
-  const finalReply=rewriteStyle?"记下了。以后查发布记录就看发布页。":candidate;
+  const finalReply=editedBlocker?"The signed fixture does not confirm the current status.":rewriteStyle?"记下了。以后查发布记录就看发布页。":candidate;
   const recall = !!miss;
   const hasImage = miss==="structured" || miss==="durable" || recovery;
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jPuoAAAAASUVORK5CYII=", "base64");

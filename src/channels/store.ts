@@ -209,6 +209,12 @@ export class ChannelStore {
     return { items: rows.map(entry), total, revision };
   }
 
+  isRecalled(channel: string, conversationId: string, messageId: string): boolean {
+    return !!this.#db.prepare(`SELECT 1 FROM channel_inbox
+      WHERE channel=? AND conversation_id=? AND message_id=? AND kind='recall' LIMIT 1`)
+      .get(channel, conversationId, messageId);
+  }
+
   assistanceCandidates(channel: string, conversationId: string, senderId: string, from: number, through: number, requestMessageId: string) {
     const rows = this.#db.prepare(`SELECT sequence, body, received_at, stored_at, handed_off_at, acknowledged
       FROM channel_inbox AS inbox
