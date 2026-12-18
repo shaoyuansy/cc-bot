@@ -139,3 +139,25 @@ test("provider defaults persist without changing effective protocol or redirecti
     assert.equal(route().useDefaultApi,false);
   }
 });
+
+const original = { ANTHROPIC_BASE_URL:"https://fixture.example/api", CC_BOT_MODEL:"original" };
+const bridged = { ...original, CC_BOT_OPENAI_MODEL:"chat", CC_BOT_OPENAI_BRIDGE_URL:"http://bridge:4000",
+  CC_BOT_OPENAI_BRIDGE_TOKEN:"fixture-bridge-secret" };
+
+test("removing the bridge requires releasing explicit role references, not deleting the saved catalog", async t => {
+  const dir=await mkdtemp(join(tmpdir(),"cc-bridge-off-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const store=openModelSettings(dir,bridged);
+  await store.saveRole({role:"router",provider:"openai-chat",model:"chat",expectedVersion:store.catalog().version});
+  assert.throws(()=>openModelSettings(dir,original),/OpenAI/);
+  for (const role of ["router","control","review","task"]) {
+    await store.saveRole({role,provider:"claude",model:"original",expectedVersion:store.catalog().version});
+  }
+  const restarted=openModelSettings(dir,bridged);
+  assert.ok(restarted.project().roleModels.roles.every(r=>r.running.provider==="claude"));
+  const disabled=openModelSettings(dir,original);
+  assert.deepEqual(disabled.catalog().providers.map(p=>p.provider),["claude"]);
+  assert.ok(disabled.project().roleModels.roles.every(r=>r.running.provider==="claude"));
+  assert.equal(disabled.forRole("work").env?.ANTHROPIC_BASE_URL,original.ANTHROPIC_BASE_URL);
+  assert.equal(disabled.project().restartRequired,false);
+});

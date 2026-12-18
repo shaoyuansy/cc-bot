@@ -99,4 +99,4 @@ Set these variables on CC Bot and restart:
 - `CC_BOT_OPENAI_BRIDGE_URL` points to the translator base, e.g. `http://cc-openai:4000` on a private Docker network.
 - `CC_BOT_OPENAI_BRIDGE_TOKEN` authenticates the SDK to that translator.
 
-The model catalog shows the upstream URL for the deployment-managed `openai-chat` route. Add model IDs there and select them per role. The original `claude` route remains selectable. Keep the bridge configuration while the saved catalog contains this route. Verify streaming and tool use before switching models. The CLI probe uses the Work role settings.
+The model catalog shows the upstream URL for the deployment-managed `openai-chat` route. Add model IDs there and select them per role. The original `claude` route remains selectable. To disable the bridge, first move any roles explicitly assigned to `openai-chat` to another route. Remove the three bridge variables and restart. Unassigned roles use the original Claude default. The inactive route disappears from the catalog and is omitted on the next settings save. Verify streaming and tool use before switching models. The CLI probe uses the Work role settings.

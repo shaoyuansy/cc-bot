@@ -60,7 +60,9 @@ export function openModelSettings(dataDir: string, env: NodeJS.ProcessEnv = proc
     if (!route.models.some(m => m.id === bridgeModel)) route.models.push(entry(modelName(bridgeModel)));
     if (!existing) saved.providers.push(route);
   } else if (existing?.api) {
-    throw new Error("Saved OpenAI route requires CC_BOT_OPENAI_MODEL and bridge credentials");
+    if (Object.values(saved.roles).some(role => role.provider === bridgeId))
+      throw new Error("A saved role still requires the OpenAI bridge");
+    saved.providers = saved.providers.filter(p => p !== existing);
   }
   const running = structuredClone(saved);
   let queue = Promise.resolve();
