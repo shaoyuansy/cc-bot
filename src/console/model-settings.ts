@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Role, SessionOptions } from "../runtime.ts";
-import { webError } from "./web.ts";
+import { revisionOf, webError } from "./web.ts";
 
 const roles = { router: "router", control: "control", review: "review", task: "work" } as const;
 type RoleName = keyof typeof roles;
@@ -64,6 +64,11 @@ export function openModelSettings(dataDir: string, env: NodeJS.ProcessEnv = proc
       throw new Error("A saved role still requires the OpenAI bridge");
     saved.providers = saved.providers.filter(p => p !== existing);
   }
+  // The file revision covers console edits. Include deployment inputs that can change
+  // the effective catalog or routing without rewriting that file. Never hash credentials.
+  const version = () => revisionOf(JSON.stringify([
+    saved.version, defaultEndpoint, defaultModel, bridgeModel, bridgeModel ? bridgeURL : undefined
+  ]));
   const running = structuredClone(saved);
   let queue = Promise.resolve();
   const auth = (p: Provider): {name: "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"; value: string; source: string} | undefined => {
@@ -108,11 +113,11 @@ export function openModelSettings(dataDir: string, env: NodeJS.ProcessEnv = proc
       references:references(config,p.id,m.id)}))}));
   const role = (r: RoleName) => ({role:r,editable:true,saved:selection(saved,r),savedExplicit:!!saved.roles[r],
     running:selection(running,r),nextStart:selection(saved,r),environmentOverrides:[],restartRequired:affects(r)});
-  const catalog = () => ({version:saved.version,editable:true,providers:entries(saved)});
+  const catalog = () => ({version:version(),editable:true,providers:entries(saved)});
   function project() {
     const route=selection(running,"router"), provider=getProvider(running,route.provider)!;
     const limit=Number(runtime(running,"router").env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW);
-    return { modelVersion:saved.version, model:{...route,api:provider.api??"anthropic-messages",baseURL:provider.endpoint,
+    return { modelVersion:version(), model:{...route,api:provider.api??"anthropic-messages",baseURL:provider.endpoint,
       contextWindow:Number.isSafeInteger(limit)&&limit>0?limit:null},
       roleModels:{catalog:entries(saved),roles:(Object.keys(roles) as RoleName[]).map(role)},
       secrets:{model:secretState(getProvider(saved,"claude")!),github:{configured:false,writable:false,source:"not-configured"}},
@@ -120,7 +125,7 @@ export function openModelSettings(dataDir: string, env: NodeJS.ProcessEnv = proc
   }
   async function change(input: Record<string,unknown>, update: (draft: Config) => void) {
     const next = queue.then(async () => {
-      if (input.expectedVersion!==saved.version) webError(409,"SETTINGS_VERSION_CONFLICT");
+      if (input.expectedVersion!==version()) webError(409,"SETTINGS_VERSION_CONFLICT");
       const draft=structuredClone(saved);
       update(draft);
       if (comparable(draft,saved)) return false;
@@ -134,7 +139,7 @@ export function openModelSettings(dataDir: string, env: NodeJS.ProcessEnv = proc
     queue=next.then(()=>{},()=>{});
     return next;
   }
-  const savedReceipt = (changed: boolean) => ({ok:true,changed,checkOnly:false,version:saved.version,restartRequired:restart(),liveApplied:false});
+  const savedReceipt = (changed: boolean) => ({ok:true,changed,checkOnly:false,version:version(),restartRequired:restart(),liveApplied:false});
   async function saveProvider(b: Record<string,unknown>) {
     return savedReceipt(await change(b,c=>{
       if (typeof b.provider!=="string"||!(/^[a-z][a-z0-9-]{0,63}$/).test(b.provider)) return invalid();

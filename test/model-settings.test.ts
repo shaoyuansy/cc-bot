@@ -161,3 +161,28 @@ test("removing the bridge requires releasing explicit role references, not delet
   assert.equal(disabled.forRole("work").env?.ANTHROPIC_BASE_URL,original.ANTHROPIC_BASE_URL);
   assert.equal(disabled.project().restartRequired,false);
 });
+
+test("deployment changes invalidate stale role edits even when the saved file has not changed", async t => {
+  const dir=await mkdtemp(join(tmpdir(),"cc-bridge-version-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const settings=openModelSettings(dir,bridged);
+  const edit={role:"review",provider:"claude",model:"original"};
+  const initial=settings.catalog().version;
+  const other={...bridged,CC_BOT_OPENAI_MODEL:"other"};
+  assert.notEqual(openModelSettings(dir,other).catalog().version,initial);
+  const saved=await settings.saveRole({...edit,expectedVersion:initial});
+  const file=join(dir,"credentials.model-settings.json");
+  const before=await readFile(file,"utf8");
+  assert.equal(openModelSettings(dir,bridged).catalog().version,saved.version);
+  assert.equal(openModelSettings(dir,{...bridged,CC_BOT_OPENAI_BRIDGE_TOKEN:"rotated"}).catalog().version,saved.version);
+  for (const env of [other, {...bridged,ANTHROPIC_BASE_URL:"https://new.example/api"},
+    {...bridged,CC_BOT_OPENAI_BRIDGE_URL:"http://next:4000"}, original]) {
+    const reopened=openModelSettings(dir,env);
+    const version=reopened.catalog().version;
+    assert.notEqual(version,saved.version);
+    assert.equal(reopened.project().modelVersion,version);
+    assert.doesNotMatch(version,/fixture-bridge-secret|https?:/);
+    await assert.rejects(reopened.saveRole({...edit,role:"router",expectedVersion:saved.version}),/SETTINGS_VERSION_CONFLICT/);
+    assert.equal(await readFile(file,"utf8"),before);
+  }
+});
