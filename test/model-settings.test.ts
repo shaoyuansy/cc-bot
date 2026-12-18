@@ -83,3 +83,31 @@ test("context window is saved per model and becomes the selected role's effectiv
   await reopened.saveCatalog({action:"edit",provider:"claude",id:"default-router",model:"default-router",contextWindow:null,expectedVersion:reopened.catalog().version});
   assert.equal(openModelSettings(dataDir,env).project().model.contextWindow,472000);
 });
+
+test("OpenAI Chat uses a fixed Messages bridge and keeps explicit Claude roles and secrets isolated", async t => {
+  const dir=await mkdtemp(join(tmpdir(),"cc-chat-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const env={ANTHROPIC_BASE_URL:"https://fixture.example/api",ANTHROPIC_AUTH_TOKEN:"upstream-secret",
+    CC_BOT_MODEL:"original",CC_BOT_OPENAI_MODEL:"chat-model",CC_BOT_OPENAI_BRIDGE_URL:"http://bridge:4000",
+    CC_BOT_OPENAI_BRIDGE_TOKEN:"bridge-secret",ANTHROPIC_CUSTOM_HEADERS:"other-secret"};
+  const settings=openModelSettings(dir,env);
+  for (const role of ["router","control","work","review"] as const) {
+    const route=settings.forRole(role);
+    assert.equal(route.model,"chat-model");
+    assert.equal(route.env?.ANTHROPIC_BASE_URL,env.CC_BOT_OPENAI_BRIDGE_URL);
+    assert.equal(route.env?.ANTHROPIC_AUTH_TOKEN,"bridge-secret");
+    assert.equal(route.env?.ANTHROPIC_CUSTOM_HEADERS,undefined);
+  }
+  assert.equal(settings.project().model.api,"openai-completions");
+  assert.equal(settings.project().model.baseURL,env.ANTHROPIC_BASE_URL);
+  assert.doesNotMatch(JSON.stringify(settings.project()),/bridge-secret|upstream-secret/);
+  const change={expectedVersion:settings.catalog().version,provider:"openai-chat"};
+  await assert.rejects(settings.saveProvider({...change,baseURL:"https://other.example"}));
+  await assert.rejects(settings.saveSecret({...change,action:"replace",confirm:true,value:"other"}));
+  await settings.saveRole({...change,provider:"claude",role:"review",model:"original"});
+  const restarted=openModelSettings(dir,env);
+  assert.equal(restarted.forRole("review").env?.ANTHROPIC_AUTH_TOKEN,"upstream-secret");
+  assert.equal(restarted.forRole("work").model,"chat-model");
+  assert.doesNotMatch(await readFile(join(dir,"credentials.model-settings.json"),"utf8"),/bridge-secret|upstream-secret/);
+  assert.throws(()=>openModelSettings(dir,{...env,CC_BOT_OPENAI_BRIDGE_TOKEN:""}),/OpenAI bridge/);
+});
