@@ -1,6 +1,6 @@
 import { withReplyReview } from "./fixtures/reply-review.ts";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -156,4 +156,45 @@ test("a separately sent addressed request receives the same-room screenshot and 
   await work.promise;
   assert.equal(ledger.tasks().length,1);
   assert.equal(store.pendingCount(),0);
+});
+
+for (const readable of [true, false]) test("Router direct reply review and revision use source image evidence, readable=" + readable, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "cc-review-image-"));
+  const workspace = dir + "-alias";
+  await symlink(dir, workspace, "junction");
+  t.after(async()=>{ await rm(workspace,{force:true}); });
+  const store = new ChannelStore(":memory:"), ledger = new TaskLedger(":memory:");
+  const sent:string[] = [];
+  let downloads=0, reviews=0;
+  const channels = new ChannelGateway({store, adapters:[{
+    id:"fixture",
+    async receiveResource() { downloads++; return readable ? image : Buffer.from("invalid"); },
+    async send(intent) {
+      sent.push(intent.text);
+      return {id:intent.id,state:"sent",channel:intent.channel,conversationId:intent.conversationId,messageId:"sent"};
+    }
+  }]});
+  const app = new CCApplication({workspace,dataDir:dir,ledger,channels,run:async (options,turn)=>{
+    let output:Record<string,unknown>;
+    if (options.role === "review") {
+      reviews++;
+      if (readable) assert.deepEqual(turn.reviewImages,[{origin:"Current request",media_type:"image/gif",data:image.toString("base64")}]);
+      else {
+        assert.equal(turn.reviewImages,undefined);
+        assert.match(turn.currentFacts!.join(" "),/unsupported image/);
+      }
+      output = reviews===1 ? {accepted:false,reason:"Check visual claim"} : {accepted:true,reason:"Verified"};
+    } else {
+      assert.equal(options.role,"router");
+      output = {action:"reply",text:turn.event==="reply-revision" ? "Updated reply" : "First draft"};
+    }
+    return {sessionId:options.role+"-fixture",text:"",output,durationMs:1,usage:{inputTokens:1,outputTokens:1}};
+  }});
+  t.after(async()=>{ await app.close(); store.close(); ledger.close(); await rm(dir,{recursive:true,force:true}); });
+  channels.receive({channel:"fixture",conversationId:"room",messageId:"request",senderId:"user",revision:"1",
+    kind:"message",occurredAt:Date.now(),text:"[图片消息] 图中是什么？",attachments:[{id:"file",kind:"image",name:"misleading.png"}]});
+  assert.equal(await app.poll(),1);
+  assert.equal(reviews,2);
+  assert.equal(downloads,1);
+  assert.deepEqual(sent,["Updated reply"]);
 });
