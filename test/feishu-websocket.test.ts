@@ -5,7 +5,7 @@ import { FeishuChannel } from "../src/channels/feishu.ts";
 import { WSClient } from "@larksuiteoapi/node-sdk";
 import { feishuDispatcher, listenFeishu } from "../src/channels/feishu-websocket.ts";
 
-const env = { CC_FEISHU_APP_ID: "app", CC_FEISHU_APP_SECRET: "secret" };
+const env = { CC_FEISHU_APP_ID: "cli_0123456789abCDEF", CC_FEISHU_APP_SECRET: "secret" };
 const ws = { ...env, CC_FEISHU_MODE: "websocket" };
 
 test("Feishu defaults to verified webhooks and requires explicit WebSocket selection", async () => {
@@ -19,8 +19,16 @@ test("Feishu defaults to verified webhooks and requires explicit WebSocket selec
   assert.equal((await config.adapter.webhook("{}", new Headers(), assert.fail)).status, 401);
 });
 
+test("WebSocket rejects invalid app IDs before SDK startup without echoing the value", () => {
+  for (const id of ["app", "misplaced-secret", "cli_0123456789abcdef0", "cli_0123456789abcdeg"]) {
+    assert.throws(() => configuredFeishu({ ...ws, CC_FEISHU_APP_ID: id }),
+      { message: "Invalid CC_FEISHU_APP_ID" });
+  }
+  assert.equal(configuredFeishu({ ...env, CC_FEISHU_APP_ID: "app", CC_FEISHU_VERIFICATION_TOKEN: "token" })?.websocket, false);
+});
+
 test("SDK dispatch preserves message, recall and reaction identity and propagates receive failures", async () => {
-  const adapter = new FeishuChannel({ appId: "app", appSecret: "secret",
+  const adapter = new FeishuChannel({ appId: env.CC_FEISHU_APP_ID, appSecret: env.CC_FEISHU_APP_SECRET,
     fetch: async url => Response.json(String(url).includes("/auth/")
       ? { code: 0, tenant_access_token: "fake" }
       : { code: 0, data: { items: [{ message_id: "m", chat_id: "room" }] } }) });
@@ -55,7 +63,7 @@ test("WebSocket status follows SDK reconnects and service shutdown closes the cl
   const start = t.mock.method(WSClient.prototype, "start", async () => {});
   const close = t.mock.method(WSClient.prototype, "close", () => {});
   t.mock.method(WSClient.prototype, "getConnectionStatus", () => ({ state }));
-  const status = listenFeishu({ appId: "app", appSecret: "secret" },
+  const status = listenFeishu({ appId: env.CC_FEISHU_APP_ID, appSecret: env.CC_FEISHU_APP_SECRET },
     configuredFeishu(ws)!.adapter, assert.fail, controller.signal);
   assert.equal(start.mock.callCount(), 1);
   assert.equal(status().connected, false);

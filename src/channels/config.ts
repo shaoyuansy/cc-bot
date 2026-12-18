@@ -25,6 +25,9 @@ export function configuredFeishu(env: NodeJS.ProcessEnv) {
     if (mode === "websocket") throw new Error("Feishu WebSocket requires app ID and secret");
     return undefined;
   }
+  // WSClient.start logs the raw invalid ID and returns without connecting.
+  if (mode === "websocket" && !/^cli_[0-9a-fA-F]{16}$/.test(env.CC_FEISHU_APP_ID))
+    throw new Error("Invalid CC_FEISHU_APP_ID");
   if (mode === "webhook" && !env.CC_FEISHU_VERIFICATION_TOKEN) return undefined;
   const adapter = new FeishuChannel({
     appId: env.CC_FEISHU_APP_ID, appSecret: env.CC_FEISHU_APP_SECRET,
