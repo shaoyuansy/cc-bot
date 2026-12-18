@@ -111,3 +111,31 @@ test("OpenAI Chat uses a fixed Messages bridge and keeps explicit Claude roles a
   assert.doesNotMatch(await readFile(join(dir,"credentials.model-settings.json"),"utf8"),/bridge-secret|upstream-secret/);
   assert.throws(()=>openModelSettings(dir,{...env,CC_BOT_OPENAI_BRIDGE_TOKEN:""}),/OpenAI bridge/);
 });
+
+test("provider defaults persist without changing effective protocol or redirecting bridge credentials",async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"cc-provider-save-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const env={ANTHROPIC_BASE_URL:"https://fixture.example/api",CC_BOT_MODEL:"original",
+    CC_BOT_OPENAI_MODEL:"chat",CC_BOT_OPENAI_BRIDGE_URL:"http://bridge:4000",CC_BOT_OPENAI_BRIDGE_TOKEN:"private"};
+  for (const [provider,api] of [["openai-chat","openai-completions"],["claude","anthropic-messages"]]) {
+    const settings=openModelSettings(dir,env);
+    const body={provider,api:"",baseURL:env.ANTHROPIC_BASE_URL,expectedVersion:settings.catalog().version};
+    const receipt=await settings.saveProvider(body);
+    assert.equal(receipt.changed,true);
+    assert.equal(receipt.restartRequired,false);
+    const reopened=openModelSettings(dir,env);
+    const route=()=>reopened.catalog().providers.find(p=>p.provider===provider)!;
+    assert.equal(route().api,api);
+    assert.equal(route().useDefaultApi,true);
+    assert.equal(reopened.forRole("work").env?.ANTHROPIC_BASE_URL,env.CC_BOT_OPENAI_BRIDGE_URL);
+    await assert.rejects(reopened.saveProvider(body),/SETTINGS_VERSION_CONFLICT/);
+    const current={...body,expectedVersion:receipt.version};
+    assert.equal((await reopened.saveProvider(current)).changed,false);
+    if(provider==="openai-chat"){
+      await assert.rejects(reopened.saveProvider({...current,baseURL:"https://other.example"}),/SETTINGS_ENDPOINT_MANAGED/);
+      await assert.rejects(reopened.saveProvider({...current,api:"anthropic-messages"}),/SETTINGS_INPUT_INVALID/);
+    }
+    assert.equal((await reopened.saveProvider({...current,api})).changed,true);
+    assert.equal(route().useDefaultApi,false);
+  }
+});

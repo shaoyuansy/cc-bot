@@ -11,7 +11,7 @@ const supported = ["low", "medium", "high", "xhigh", "max"] as const;
 type Effort = typeof supported[number];
 type Selection = { provider: string; model: string; reasoningEffort?: Effort };
 type Model = { id: string; name: string | null; input: ("text" | "image")[] | null; contextWindow?: number | null; efforts: false | Record<string,string | null> | null };
-type Provider = { id: string; api?: "openai-completions"; endpoint: string; secret?: string | null; models: Model[] };
+type Provider = { id: string; api?: "openai-completions"; useDefaultApi?: boolean; endpoint: string; secret?: string | null; models: Model[] };
 type Config = { version: string; providers: Provider[]; roles: Partial<Record<RoleName, Selection>> };
 
 const invalid = () => webError(400, "SETTINGS_INPUT_INVALID");
@@ -100,7 +100,7 @@ export function openModelSettings(dataDir: string, env: NodeJS.ProcessEnv = proc
     ...(Object.keys(roles) as RoleName[]).filter(role=>selection(config,role).provider===provider&&selection(config,role).model===id).map(role=>"role:"+role)
   ];
   const entries = (config: Config) => config.providers.map(p=>({provider:p.id,name:p.api?"OpenAI Chat Completions":p.id==="claude"?"Claude Agent SDK":p.id,
-    api:p.api??"anthropic-messages",baseURL:p.endpoint,baseURLConfigured:!!p.endpoint,secret:secretState(p),
+    api:p.api??"anthropic-messages",useDefaultApi:p.useDefaultApi===true,baseURL:p.endpoint,baseURLConfigured:!!p.endpoint,secret:secretState(p),
     models:p.models.map(m=>({id:m.id,name:m.name??m.id,configuredName:m.name,configuredInput:m.input,input:m.input??[],
       configuredContextWindow:m.contextWindow??null,configuredReasoningEfforts:m.efforts,reasoningEfforts:m.efforts?Object.keys(m.efforts).filter(x=>effortSet.has(x)):[],
       references:references(config,p.id,m.id)}))}));
@@ -135,10 +135,20 @@ export function openModelSettings(dataDir: string, env: NodeJS.ProcessEnv = proc
   const savedReceipt = (changed: boolean) => ({ok:true,changed,checkOnly:false,version:saved.version,restartRequired:restart(),liveApplied:false});
   async function saveProvider(b: Record<string,unknown>) {
     return savedReceipt(await change(b,c=>{
-      if (b.api!==undefined&&b.api!=="anthropic-messages"&&b.api!=="") return invalid();
       if (typeof b.provider!=="string"||!(/^[a-z][a-z0-9-]{0,63}$/).test(b.provider)) return invalid();
       const p=getProvider(c,b.provider);
-      if (p?.api) return invalid();
+      const protocol=p?.api??"anthropic-messages";
+      if (b.api!==undefined && b.api!=="" && b.api!==protocol) return invalid();
+      if (p?.api) {
+        if (b.action==="create") return webError(409,"SETTINGS_MODEL_EXISTS");
+        if (b.baseURL!==undefined && endpoint(b.baseURL,true)!==p.endpoint)
+          return webError(400,"SETTINGS_ENDPOINT_MANAGED");
+      }
+      if (p && b.api!==undefined) {
+        if (b.api==="") p.useDefaultApi=true;
+        else delete p.useDefaultApi;
+      }
+      if (p?.api) return;
       if (b.action==="create") {
         if (p) return webError(409,"SETTINGS_MODEL_EXISTS");
         if (!b.baseURL) return invalid();
