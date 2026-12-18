@@ -1,16 +1,28 @@
 import { EventDispatcher, LoggerLevel, WSClient } from "@larksuiteoapi/node-sdk";
+import { fields } from "./values.ts";
 import type { FeishuChannel } from "./feishu.ts";
 import type { InboundMessage } from "./types.ts";
 
 type Receive = (message: InboundMessage) => void | Promise<void>;
 
+class FeishuDispatcher extends EventDispatcher {
+  override invoke(data: unknown, params?: { needCheck?: boolean }) {
+    const envelope = fields(data);
+    if (params?.needCheck === false && "schema" in envelope) {
+      // The SDK flattens header and event. Only event.app_id identifies a reaction operator.
+      const { app_id: _recipient, ...header } = fields(envelope.header);
+      return super.invoke({ ...envelope, header }, params);
+    }
+    return super.invoke(data, params);
+  }
+}
+
 export function feishuDispatcher(adapter: FeishuChannel, receive: Receive) {
-  // The SDK flattens the v2 header and event into a single object.
   const dispatch = async (data: Record<string, unknown>) => {
     const result = await adapter.handleEvent(data, data, receive);
     if (!result.ok) throw new Error("Feishu event failed with status " + result.status);
   };
-  return new EventDispatcher({ loggerLevel: LoggerLevel.error }).register({
+  return new FeishuDispatcher({ loggerLevel: LoggerLevel.error }).register({
     "im.message.receive_v1": dispatch,
     "im.message.recalled_v1": dispatch,
     "im.message.reaction.created_v1": dispatch,

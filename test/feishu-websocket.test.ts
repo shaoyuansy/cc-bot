@@ -112,3 +112,23 @@ test("SDK frames fail on missing message keys but acknowledge durable duplicates
   assert.equal(store.isRecalled("feishu", "room", "m"), true);
   assert.deepEqual(codes, [500, 500, 200, 200, 200, 200]);
 });
+
+test("reaction frames require the operator app ID in the body, independent of the recipient", async t => {
+  const adapter = new FeishuChannel({ appId: env.CC_FEISHU_APP_ID, appSecret: env.CC_FEISHU_APP_SECRET,
+    fetch: async url => Response.json(String(url).includes("/auth/")
+      ? { code: 0, tenant_access_token: "fake" }
+      : { code: 0, data: { items: [{ message_id: "m", chat_id: "room" }] } }) });
+  const actors = [];
+  const send = frameSender(t, adapter, m => { actors.push([m.senderId, !!m.own]); });
+  const reaction = { message_id: "m", operator_type: "app", reaction_type: { emoji_type: "OK" } };
+  const other = "cli_aaaaaaaaaaaaaaaa";
+  for (const action of ["created", "deleted"]) {
+    const type = "im.message.reaction." + action + "_v1";
+    const missing = await send(type, reaction);
+    assert.deepEqual(actors, []);
+    assert.equal(missing, 500);
+    assert.equal(await send(type, { ...reaction, app_id: other }), 200);
+    assert.equal(await send(type, { ...reaction, app_id: env.CC_FEISHU_APP_ID }), 200);
+    assert.deepEqual(actors.splice(0), [[other, false], [env.CC_FEISHU_APP_ID, true]]);
+  }
+});
