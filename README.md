@@ -94,3 +94,17 @@ Lead 在决定等待前先检查依赖和时间。新跟进计划无需依赖任
 - 优先找该事项的负责人；没有合适的原渠道时，才用兜底私聊。私聊找不到不发群聊。渠道接收或结果未知不等于请求已发出；仅有实际外发回执和检查时间才进入等人回复。
 
 The channel card overflow menu can set or clear the single fallback. A subscription card binds its actual conversation; a provider card binds the provider. This override takes effect immediately and never grants outbound permission or chooses a recipient. A private-only request still cannot use a group fallback.
+
+### OpenAI Chat Completions through a local gateway
+
+The Claude Agent SDK still uses Messages for sessions and tools. To run Chat Completions models, deploy a private translator such as LiteLLM with a Messages endpoint. Configure its OpenAI upstream with the same gateway base as `ANTHROPIC_BASE_URL`, appending `/v1` once, and supply the upstream key to the translator. Keep its port private and require a separate bridge token. For example, a LiteLLM model entry can map `model_name: "*"` to `model: "openai/*"` with `api_base: os.environ/OPENAI_API_BASE` and `api_key: os.environ/OPENAI_API_KEY`.
+
+In LiteLLM, explicitly set `litellm_settings.use_chat_completions_url_for_anthropic_messages: true` to route Messages to Chat Completions. Without this setting, some versions use the Responses endpoint. Set `litellm_settings.drop_params: true` for unsupported optional parameters and `router_settings.num_retries: 0` to avoid additional proxy retries. Configure the proxy master key separately from the upstream API key.
+
+Set these variables on CC Bot and restart:
+
+- `CC_BOT_OPENAI_MODEL` sets the default model for roles without explicit selections.
+- `CC_BOT_OPENAI_BRIDGE_URL` points to the translator base, e.g. `http://cc-openai:4000` on a private Docker network.
+- `CC_BOT_OPENAI_BRIDGE_TOKEN` authenticates the SDK to that translator.
+
+The model catalog shows the upstream URL for the deployment-managed `openai-chat` route. Add model IDs there and select them per role. The original `claude` route remains selectable. To disable the bridge, first move any roles explicitly assigned to `openai-chat` to another route. Remove the three bridge variables and restart. Unassigned roles use the original Claude default. The inactive route disappears from the catalog and is omitted on the next settings save. Verify streaming and tool use before switching models. The CLI probe uses the Work role settings.
