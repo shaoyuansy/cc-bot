@@ -5,6 +5,7 @@ import {join} from "node:path";
 import test from "node:test";
 import {openModelSettings} from "../src/console/model-settings.ts";
 import {createWebSettings} from "../src/console/web-settings.ts";
+import {createWebAPI} from "../src/console/web-api.ts";
 
 test("model settings persist route credentials and four role assignments; activation is on restart", async t=>{
   const dataDir=await mkdtemp(join(tmpdir(),"cc-model-settings-"));
@@ -184,5 +185,36 @@ test("deployment changes invalidate stale role edits even when the saved file ha
     assert.doesNotMatch(version,/fixture-bridge-secret|https?:/);
     await assert.rejects(reopened.saveRole({...edit,role:"router",expectedVersion:saved.version}),/SETTINGS_VERSION_CONFLICT/);
     assert.equal(await readFile(file,"utf8"),before);
+  }
+});
+
+test("feedback drafts redact upstream and bridge credentials on creation, edit and readback", async t => {
+  const dataDir=await mkdtemp(join(tmpdir(),"cc-feedback-"));
+  t.after(()=>rm(dataDir,{recursive:true,force:true}));
+  const env={...bridged,ANTHROPIC_AUTH_TOKEN:"fixture-upstream-token"};
+  const modelSettings=openModelSettings(dataDir,env);
+  const {api}=createWebAPI({dataDir,workspace:dataDir,options:{env},adapters:[],knowledge:{skillsDir:dataDir},
+    modelSettings} as unknown as Parameters<typeof createWebAPI>[0]);
+  const request=(method:string,path:string,input={})=>api({method,path,body:async()=>input,
+    query:new URLSearchParams(),sessionId:"fixture",base:"http://localhost"});
+  const pair=env.ANTHROPIC_AUTH_TOKEN+" "+env.CC_BOT_OPENAI_BRIDGE_TOKEN;
+  const created=await request("POST","/feedback/draft",{title:"title "+pair,description:"body "+pair});
+  assert.equal(created?.status,201);
+  const draft=created!.value as {id:string;title:string;body:string};
+  const path="/feedback/"+draft.id;
+  // A newly saved credential can share a prefix with the still-running one.
+  const replacement=env.ANTHROPIC_AUTH_TOKEN+"-replacement";
+  await modelSettings.saveSecret({provider:"claude",action:"replace",value:replacement,confirm:true,
+    expectedVersion:modelSettings.catalog().version});
+  const updated=pair+" "+replacement;
+  const edited=await request("PATCH",path,{title:"edited "+updated,body:"updated "+updated});
+  const read=await request("GET",path);
+  const masked="[redacted] [redacted]";
+  assert.equal(draft.title,"title "+masked);
+  assert.equal(draft.body,"body "+masked);
+  for (const response of [edited,read]) {
+    const value=response?.value as typeof draft;
+    assert.equal(value.title,"edited "+masked+" [redacted]");
+    assert.equal(value.body,"updated "+masked+" [redacted]");
   }
 });
