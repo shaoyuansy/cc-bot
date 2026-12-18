@@ -91,6 +91,8 @@ The channel card overflow menu can set or clear the single fallback. A subscript
 
 The Claude Agent SDK still uses Messages for sessions and tools. To run Chat Completions models, deploy a private translator such as LiteLLM with a Messages endpoint. Configure its OpenAI upstream with the same gateway base as `ANTHROPIC_BASE_URL`, appending `/v1` once, and supply the upstream key to the translator. Keep its port private and require a separate bridge token. For example, a LiteLLM model entry can map `model_name: "*"` to `model: "openai/*"` with `api_base: os.environ/OPENAI_API_BASE` and `api_key: os.environ/OPENAI_API_KEY`.
 
+In LiteLLM, explicitly set `litellm_settings.use_chat_completions_url_for_anthropic_messages: true` to route Messages to Chat Completions. Without this setting, some versions use the Responses endpoint. Set `litellm_settings.drop_params: true` for unsupported optional parameters and `router_settings.num_retries: 0` to avoid additional proxy retries. Configure the proxy master key separately from the upstream API key.
+
 Set these variables on CC Bot and restart:
 
 - `CC_BOT_OPENAI_MODEL` sets the default model for roles without explicit selections.
