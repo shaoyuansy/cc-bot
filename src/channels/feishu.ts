@@ -8,7 +8,7 @@ interface FeishuOptions {
   id?: string;
   appId: string;
   appSecret: string;
-  verificationToken: string;
+  verificationToken?: string;
   encryptKey?: string;
   botOpenId?: string;
   fetch?: typeof fetch;
@@ -115,6 +115,7 @@ export class FeishuChannel implements ChannelAdapter {
 
   // Pass the raw HTTP body so signature verification covers exactly what Feishu sent.
   async webhook(raw: string, headers: Headers, receive: (message: InboundMessage) => void | Promise<void>): Promise<Response> {
+    if (!this.#options.verificationToken) return new Response(null, { status: 401 });
     let envelope: Record<string, unknown>;
     try {
       envelope = fields(JSON.parse(raw));
@@ -139,7 +140,13 @@ export class FeishuChannel implements ChannelAdapter {
     const header = fields(envelope.header);
     if (!equal(text(header.token, envelope.token), this.#options.verificationToken)) return new Response(null, { status: 401 });
     if (envelope.type === "url_verification") return Response.json({ challenge: envelope.challenge });
-    const event = fields(envelope.event), type = header.event_type;
+    return this.handleEvent(header, fields(envelope.event), receive);
+  }
+
+  // Only called after webhook verification or by the authenticated WebSocket dispatcher.
+  async handleEvent(header: Record<string, unknown>, event: Record<string, unknown>,
+    receive: (message: InboundMessage) => void | Promise<void>): Promise<Response> {
+    const type = header.event_type;
     if (type === "im.message.reaction.created_v1" || type === "im.message.reaction.deleted_v1") {
       const messageId = text(event.message_id), revision = text(header.event_id);
       const name = text(fields(event.reaction_type).emoji_type);

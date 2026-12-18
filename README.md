@@ -42,7 +42,9 @@ npm run probe -- "Reply with CC Bot ready."
 ## Optional channels
 
 - **DingTalk:** install the official DWS CLI and configure its account outside CC Bot. Set `CC_DINGTALK_SELF_ID`, optionally `CC_DINGTALK_BINARY` and `CC_DINGTALK_PROFILE`, and set `CC_DINGTALK_SUBSCRIPTIONS` to a JSON array. The supported shapes are shown in [Channel adapters](docs/channels.md).
-- **Feishu:** set `CC_FEISHU_APP_ID`, `CC_FEISHU_APP_SECRET`, `CC_FEISHU_VERIFICATION_TOKEN`, and optionally `CC_FEISHU_ENCRYPT_KEY` and `CC_FEISHU_BOT_ID`. Set `CC_FEISHU_WEBHOOK_PORT`, expose `POST /feishu/events` through the intended HTTPS endpoint, and configure that callback in Feishu.
+- **Feishu:** set `CC_FEISHU_APP_ID` and `CC_FEISHU_APP_SECRET`, optionally `CC_FEISHU_BOT_ID`. Subscribe to `im.message.receive_v1` in Feishu and choose one delivery method.
+  - **Long connection** for custom apps: set `CC_FEISHU_MODE=websocket`, leave `CC_FEISHU_WEBHOOK_PORT` unset and select long connection in Feishu. The official SDK connects outbound and handles reconnects. No public endpoint or verification token is needed.
+  - **Webhook** (default): set `CC_FEISHU_VERIFICATION_TOKEN`, `CC_FEISHU_WEBHOOK_PORT` and, for encrypted events, `CC_FEISHU_ENCRYPT_KEY`. Expose `POST /feishu/events` through HTTPS and configure that callback in Feishu.
 - With neither configured, the service and console start on empty data. They do not contact channels.
 
 The Dockerfile packages the runtime and console. The console listens on container loopback unless explicitly configured. Supply secrets at runtime and mount a fresh data directory writable by the container's `node` user. If using DingTalk, supply the official DWS executable separately. No other Bot's databases, credentials or logs are needed for a fresh install.
