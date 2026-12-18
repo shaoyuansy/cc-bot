@@ -161,12 +161,12 @@ export class FeishuChannel implements ChannelAdapter {
         text: "", occurredAt: timestamp(event.action_time, header.create_time), origin: "live",
         reaction: { name, operation: type === "im.message.reaction.created_v1" ? "add" : "remove" },
         ...(event.operator_type === "app" && senderId === this.#options.appId ? { own: true } : {}) });
-    } else if (type === "im.message.receive_v1") {
-      const message = this.#normalize(event.message, event.sender);
-      if (message) await receive({ ...message, origin: "live" });
-    } else if (header.event_type === "im.message.recalled_v1") {
-      const message = this.#normalize({ ...event, deleted: true, create_time: event.recall_time });
-      if (message) await receive({ ...message, origin: "live" });
+    } else if (type === "im.message.receive_v1" || type === "im.message.recalled_v1") {
+      const message = type === "im.message.receive_v1"
+        ? this.#normalize(event.message, event.sender)
+        : this.#normalize({ ...event, deleted: true, create_time: event.recall_time });
+      if (!message) return new Response(null, { status: 400 });
+      await receive({ ...message, origin: "live" });
     }
     return Response.json({});
   }

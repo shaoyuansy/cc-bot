@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ChannelStore } from "../src/channels/store.ts";
 import { configuredFeishu } from "../src/channels/config.ts";
 import { FeishuChannel } from "../src/channels/feishu.ts";
 import { WSClient } from "@larksuiteoapi/node-sdk";
@@ -73,4 +74,41 @@ test("WebSocket status follows SDK reconnects and service shutdown closes the cl
   assert.deepEqual(status(), { connected: false, degraded: true });
   controller.abort();
   assert.equal(close.mock.callCount(), 1);
+});
+
+// Exercise the pinned SDK's frame assembly, dispatcher and ACK generation without opening a socket.
+function frameSender(t, adapter, receive) {
+  const client = new WSClient({ appId: env.CC_FEISHU_APP_ID, appSecret: env.CC_FEISHU_APP_SECRET });
+  t.after(() => client.close({ force: true }));
+  client.eventDispatcher = feishuDispatcher(adapter, receive);
+  const replies = [];
+  client.sendMessage = frame => replies.push(JSON.parse(new TextDecoder().decode(frame.payload)).code);
+  return async (event_type, event) => {
+    const header = { event_type, app_id: env.CC_FEISHU_APP_ID, event_id: "revision" };
+    await client.handleEventData({
+      headers: Object.entries({ message_id: "frame", type: "event", sum: "1", seq: "0" })
+        .map(([key, value]) => ({ key, value })),
+      payload: Buffer.from(JSON.stringify({ schema: "2.0", header, event }))
+    });
+    assert.equal(replies.length, 1);
+    return replies.shift();
+  };
+}
+
+test("SDK frames fail on missing message keys but acknowledge durable duplicates", async t => {
+  const store = new ChannelStore(":memory:");
+  t.after(() => store.close());
+  const inserts = [];
+  const send = frameSender(t, configuredFeishu(ws).adapter, m => { inserts.push(store.receive(m)); });
+  const receive = "im.message.receive_v1", recall = "im.message.recalled_v1";
+  const message = { chat_id: "room", message_id: "m", content: '{"text":"hello"}' };
+  const codes = [
+    await send(receive, { message: { message_id: "m" } }),
+    await send(recall, { chat_id: "room" }),
+    await send(receive, { message }), await send(receive, { message }),
+    await send(recall, message), await send(recall, message)
+  ];
+  assert.deepEqual(inserts, [true, false, true, false]);
+  assert.equal(store.isRecalled("feishu", "room", "m"), true);
+  assert.deepEqual(codes, [500, 500, 200, 200, 200, 200]);
 });
