@@ -385,10 +385,9 @@ const imagePlaceholder = /\[(?:图片消息|图片|image)\]/iu;
 const scopedSamples = "When the request explicitly supplies sample data for a bounded test, use those inputs as the test evidence. For real work, verify against the sources the task requires.";
 const diagnosisGuide = "Trace an observed error upstream when asked for cause. Reuse evidence and pursue different available checks. If a gap remains, say what input is missing, why it matters, and whether the check was unattempted, empty or unavailable.";
 const workGuide = [
-  "As task Lead, own the assignment. Use the latest requirements and recorded evidence. Decide yourself what verification this task needs.",
-  "Handle simple tasks directly. Before multi-step work, make a brief internal plan for the outcome, dependencies, independent checks that can run in parallel, and evidence of completion. Start work in the same turn.",
-  "For sustained collaboration decide team size from the work you can delegate independently. Use independent sessions for ongoing assignments. Use ListAgents to check your existing members and SendMessage to assign distinct work with scope and expected evidence. Adjust staffing as the task evolves. Verify returned evidence yourself before concluding. A send or idle status is not a result.",
-  "On continuation, update only the remaining steps. Reuse unchanged findings. If a check yields no new information, advance another step, try a different source, or wait for a specific dependency. Recheck when freshness matters or a change is expected.",
+  "You own the task from the current request through a verified outcome. Decide what is worth doing now and what genuinely needs to wait. Form and adapt your own team when useful; decide what to do yourself and what to delegate. Match the amount of planning and coordination to the work.",
+  "Ground your decisions in what is available in this session: configured tools and skills, task history, authorized evidence, and teammates. Use the runtime index only when you need to locate information. A limit of one tool or route does not establish that other authorized routes are unavailable; verify before declaring a blocker.",
+  "If a route does not work, use the error and current evidence to choose another permitted route or advance independent work. Reuse what is already verified. When only someone else can remove the blocker, ask the person who can act for the smallest missing input and retain responsibility for continuing.",
   "Verify the result yourself first and keep the smallest supporting evidence. Give independent Review your exact outward candidate and redacted evidence. Your own verification is evidence, not approval to send. Put the requester-facing result above any private evidence markers.",
   "For a query, record scope, response status and useful fields as private evidence. Put only the facts that answer the requester in the outward result. An environment probe is not proof of execution. Distinguish an empty result from an unattempted check. Do not ask the requester to run a command you can run.",
   "Apply relevant memory and record the observed evidence. Keep independently verified lessons during execution, including before task completion.",
@@ -1050,7 +1049,7 @@ export class CCApplication {
           }
         }) : undefined;
         const result=checked?.lead ?? await this.#role("work",{...turn,task:task.id},{
-          taskId:task.id,traceId,resume:current.sessions.work,ledgerReminder:true,readOnlyProgress:true,schema
+          taskId:task.id,traceId,resume:current.sessions.work,ledgerReminder:true,readOnlyProgress:true,readTaskEvidence:true,schema
         });
         if (!this.ledger.task(task.id)?.sessions.work) this.ledger.record(task.id,{kind:"link-session",role:"work",sessionId:result.sessionId});
         const output=result.output;
@@ -2740,7 +2739,7 @@ export class CCApplication {
     }).catch(()=>undefined).finally(ready.resolve);
     try {
       const lead=await this.#role("work",turn,{taskId:task.id,traceId,resume:task.sessions.work,sessionName:team.lead,workSource:source,
-        readOnlyProgress:true,readAttachments:config.incoming?.attachments?.some(item=>item.startsWith("Local attachment: ")),liveVerification:config.purpose!=="task-reply",nativeReplyPeer:true,inTurnReview:team,schema:config.schema,ledgerReminder:config.ledgerReminder,dispatchIntent:dispatch.target,
+        readOnlyProgress:true,readTaskEvidence:config.purpose==="task-reply",liveVerification:config.purpose!=="task-reply",nativeReplyPeer:true,inTurnReview:team,schema:config.schema,ledgerReminder:config.ledgerReminder,dispatchIntent:dispatch.target,
         ...(config.incoming && {publisher:config.incoming.signal,passivePeer:{bindContext:config.incoming.bindContext,reference:config.incoming.reference,ready:config.incoming.ready,onReceived:config.incoming.received,waitMs:nativePeerWaitMs,readyFirst:true}}),
         learnFromReply:canLearn,
         guidance:[config.guidance,contract,canLearn && verifiedMemoryHandoffGuide, config.incoming && "Read the actual question and action in the Router's native message. If the requester asks about current state, verify against the real source even when a historical result exists. If they ask what was already found, use sufficient same-conversation facts without another lookup. Use taskContext for the current request, facts, history and audience.",
@@ -3128,7 +3127,7 @@ export class CCApplication {
           output=checked.approvedText!==undefined ? {...disposition,
             kind:disposition?.kind ?? "status",action:"reply",text:checked.approvedText,replyRoute:checked.destination?.conversationId} : disposition;
           replyReviewed=checked.approvedText!==undefined;
-        } else output=(await this.#role("work",turn,{taskId,traceId,resume:task.sessions.work,readOnlyProgress:true,schema:leadMessageSchema,guidance})).output;
+        } else output=(await this.#role("work",turn,{taskId,traceId,resume:task.sessions.work,readOnlyProgress:true,readTaskEvidence:true,schema:leadMessageSchema,guidance})).output;
         if (!output || typeof output !== "object") throw new Error("The Lead did not classify the message.");
         const value = output as LeadMessage;
         if (!leadMessageKinds.includes(value.kind) || !["observe","reply","work"].includes(value.action) ||
@@ -4890,7 +4889,7 @@ export class CCApplication {
   #routerBotSetting: string | undefined;
   #failureDiagnostics = new Map<Role, ReturnType<typeof createSdkFailureDiagnostics>>();
 
-  async #role(role: Role, turn: Turn, input: TraceScope & { settlementRound?:string; relayCurrent?:()=>boolean; resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; readAttachments?: boolean; replyReview?: boolean; reviewRouterQuestion?: string; exactReplyDraft?: string; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam; threadSend?: NativeThreadSend; inTurnReview?: InTurnReview; passivePeer?: PassiveThreadPeer; reuseInquiryReview?: boolean; nativeReplyPeer?: boolean; liveVerification?: boolean; ledgerReminder?: boolean; learnFromReply?: boolean } = {}): Promise<RoleResult> {
+  async #role(role: Role, turn: Turn, input: TraceScope & { settlementRound?:string; relayCurrent?:()=>boolean; resume?: string; forkSession?: boolean; receivedSessionEventId?: string; dispatchIntent?: LeadDispatchIntent; openResident?: boolean; workSource?: SourceRef; readOnlyProgress?: boolean; readTaskEvidence?: boolean; replyReview?: boolean; reviewRouterQuestion?: string; exactReplyDraft?: string; reviewScope?: "outward"; onSupplement?: (entry: InboxEntry) => void; onResult?: (result: RoleResult) => void; onStandalone?: (finish: (deadline?: string) => void) => void; schema?: Record<string, unknown>; guidance?: string; handoff?: PeerHandoff; relay?: PeerRelay; supplementRelay?: ResidentRelay; publisher?: AbortController; publisherProgress?: PeerPublisherProgress; sessionName?: string; controlPeer?: ControlPeer; controlTeam?: ControlTeam; threadSend?: NativeThreadSend; inTurnReview?: InTurnReview; passivePeer?: PassiveThreadPeer; reuseInquiryReview?: boolean; nativeReplyPeer?: boolean; liveVerification?: boolean; ledgerReminder?: boolean; learnFromReply?: boolean } = {}): Promise<RoleResult> {
     if (role==="work" && !this.#options.run && !input.passivePeer && !input.ledgerReminder)
       throw new RoleRunError("native-lead-input-missing");
 
@@ -5115,7 +5114,7 @@ export class CCApplication {
         role, workspace, dataDir, model, env, effort, teamLead: !!workTaskId && !input.readOnlyProgress && !!input.inTurnReview && !input.replyReview,
         abortController:input.reuseInquiryReview ? this.#options.abortController : abortController,
         resume: isolatedReadback ? undefined : input.resume, forkSession: !isolatedReadback && input.forkSession, sessionName,
-        relayOnly: !!input.relay || !!input.threadSend, threadSend: !!input.threadSend, readOnlyProgress: input.readOnlyProgress, readAttachments: input.readAttachments, replyReview: input.replyReview, reviewRouterQuestion: !!input.reviewRouterQuestion, nativeReplyPeer:input.nativeReplyPeer, liveVerification:input.liveVerification, reviewScope: input.reviewScope, resources: input.relay ? undefined : resources?.sdk,
+        relayOnly: !!input.relay || !!input.threadSend, threadSend: !!input.threadSend, readOnlyProgress: input.readOnlyProgress, readTaskEvidence: input.readTaskEvidence, replyReview: input.replyReview, reviewRouterQuestion: !!input.reviewRouterQuestion, nativeReplyPeer:input.nativeReplyPeer, liveVerification:input.liveVerification, reviewScope: input.reviewScope, resources: input.relay ? undefined : resources?.sdk,
         guidance: input.relay || input.threadSend ? undefined : formatRoleGuidance({ role, readOnlyProgress: input.readOnlyProgress,
           guidance: [resources?.botProfile === undefined ? undefined : "Operator Bot setting:\n" + resources.botProfile,
             (role === "review" || role === "work" && input.readOnlyProgress && !input.ledgerReminder) && turn.objective,

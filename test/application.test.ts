@@ -1759,10 +1759,10 @@ test("Lead selects verification scope and keeps its direct check out of the outw
     calls.push(options.role);
     if (options.role === "router") return result("router","",{action:"work",title:"更新测试条目",instruction:"Update the requested item."});
     assert.equal(options.role,"work");
-    assert.match(options.guidance ?? "",/Handle simple tasks directly.*Before multi-step work, make a brief internal plan.*Start work in the same turn/);
-    assert.match(options.guidance ?? "",/independent sessions.*ListAgents.*SendMessage.*Verify returned evidence/);
-    assert.match(options.guidance ?? "",/update only the remaining steps.*Reuse unchanged findings/);
-    assert.match(options.guidance ?? "",/Decide yourself what verification this task needs/);
+    assert.match(options.guidance ?? "",/own the task.*verified outcome.*Form and adapt your own team.*what to delegate/);
+    assert.match(options.guidance ?? "",/configured tools and skills, task history, authorized evidence, and teammates/);
+    assert.match(options.guidance ?? "",/choose another permitted route or advance independent work\. Reuse what is already verified/);
+    assert.match(options.guidance ?? "",/Verify the result yourself first/);
     return result("lead",final + "\n<lead-verified>Fixture value was saved and returned on readback.</lead-verified>");
   });
   f.channels.receive(message("request","更新测试条目"));
@@ -2376,7 +2376,7 @@ test("Router and its reply reviewer see relevant participants in the source conv
 
 test("the original Lead classifies same-task messages across channels before changing requirements or replying", async t => {
   const taskId="task-message-transfer", origin={...message("original-intake","Deploy revision A."),channel:"web",conversationId:"primary",senderId:"console-operator"};
-  const status="Is work still queued?", context="Here is the reference note, no action needed.", clarification="Does this still use revision A?", change="Switch to revision B.";
+  const status="Is work still queued?", context="Here is the reference note, no action needed.", clarification="Does this still use revision A?", change="Switch to revision B.", resume="The blocker is resolved. Continue revision B.";
   let executions=0;const classifications:string[]=[];
   const f=await fixture(t,async (o,turn)=>{
     if(o.role==="router"){
@@ -2388,12 +2388,13 @@ test("the original Lead classifies same-task messages across channels before cha
     assert.equal(o.role,"work");assert.equal(o.resume,"task-lead");
     if(o.readOnlyProgress){
       classifications.push(turn.message);
+      if(turn.message===resume){assert.equal(o.readTaskEvidence,true);return result("task-lead","",{kind:"request",action:"work",instruction:"Continue revision B."});}
       if(turn.message===status)return result("task-lead","",{kind:"status",action:"reply",text:"It is queued.",replyRoute:"fixture-private"});
       if(turn.message===context)return result("task-lead","",{kind:"supplement",action:"observe"});
       if(turn.message===clarification)return result("task-lead","",{kind:"clarification",action:"reply",text:"Yes, revision A.",replyRoute:"fixture-private"});
       assert.fail("A clearly assigned action must not start a classification turn");
     }
-    executions++;assert.equal(turn.objective,"Use revision B.");
+    executions++;assert.ok(["Use revision B.","Continue revision B."].includes(turn.objective));
     return result("task-lead","Revision B verified.\n<lead-verified>Verified the synthetic outcome.</lead-verified>\n<reply-route>fixture-private</reply-route>");
   },undefined,undefined,undefined,undefined,undefined,true,{},true);
   f.channels.receive(origin);await f.app.poll();
@@ -2409,6 +2410,9 @@ test("the original Lead classifies same-task messages across channels before cha
   assert.deepEqual(classifications,[status,context,clarification]);assert.equal(executions,1);assert.equal(f.ledger.tasks().length,1);
   const task=f.ledger.task(taskId);assert.equal(task?.title,"Deploy revision B");
   assert.deepEqual(task?.requirementSources?.map(x=>x.messageId),["change"]);
+  await add("resume",resume);
+  assert.deepEqual(classifications,[status,context,clarification,resume]);
+  assert.equal(executions,2);assert.equal(f.ledger.tasks().length,1);
 });
 
 for (const informational of [true,false]) test("reply review separates an environment probe from execution and an unfinished action from delivery: "+informational, async t => {
