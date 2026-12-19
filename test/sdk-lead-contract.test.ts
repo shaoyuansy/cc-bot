@@ -149,7 +149,7 @@ for (const scenario of ["local-only-report","artifact","native-artifact","mismat
     }
     if(last.includes("toolu_router_clarifies")) return {type:"text",text:"I supplied the missing date."};
     if(last.includes("Structured output provided successfully"))return {type:"text",text:"Verdict recorded."};
-    if(resumedTask && sys.includes("You are a temporary reviewer")){
+    if(resumedTask && sys.includes("You are the independent Thread reviewer")){
       if(last.includes("toolu_resumed_verdict"))return {type:"text",text:"Verdict sent."};
       const v=resumedFlow!;
       assert.ok(last.includes(v.review.firstLine)&&last.includes(resumedCandidate));
@@ -176,7 +176,7 @@ for (const scenario of ["local-only-report","artifact","native-artifact","mismat
           kind:"person",assignee:groupFallback?"helper-room":"alice",receiptId,
           checkAt:assistance.assistance.checkAt,nextStep:assistance.assistance.nextStep}}}};
     }
-    if(sys.includes("You are a temporary reviewer")){
+    if(sys.includes("You are the independent Thread reviewer")){
       if(last.includes("toolu_owned_verdict"))return {type:"text",text:"Verdict sent."};
       assert.ok(!request.tools?.some(tool=>tool.name==="StructuredOutput"));
       const reference=all.match(/review-request:([0-9a-f-]+)/)?.[1];
@@ -195,7 +195,7 @@ for (const scenario of ["local-only-report","artifact","native-artifact","mismat
       }
       assert.ok(reference && lead && all.includes(candidate),"Review receives the original Lead's candidate through the SDK");
       if(help) assert.ok(last.includes(groupFallback?"helper":"Alice") && last.includes("Verify the timestamp"),"Review sees the recipient, not just the question");
-      assert.match(sys,/adversarial critic/);
+      assert.match(sys,/Independently challenge the exact current candidate against the original request/);
       assert.doesNotMatch(sys,/Rewrite report-like wording directly|set requesterReply/);
       sawRequirements=(sys+all).includes("Verify the signed status.");
       reviewed=true;
@@ -646,7 +646,7 @@ for (const [accepted,empty] of [[true,false],[false,false],[true,true]]) test("l
     const all=JSON.stringify(request.messages), last=JSON.stringify(request.messages.at(-1)), sys=JSON.stringify(request.system);
     if(last.includes("Seed an independent SDK Review."))return {type:"text",text:"Review session initialized."};
     if(last.includes("Seed an existing SDK Lead."))return {type:"text",text:candidate};
-    if(sys.includes("You are a temporary reviewer")){
+    if(sys.includes("You are the independent Thread reviewer")){
       if(last.includes("toolu_saved_verdict"))return {type:"text",text:"Verdict sent."};
       assert.match(last,/<cross-session-message/);
       assert.ok(last.includes(candidate));
