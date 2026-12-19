@@ -1,11 +1,13 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { RiArrowRightLine, RiLayoutRightLine } from '@remixicon/react';
+import { useEffect, useState } from 'react';
+import { RiArrowRightLine } from '@remixicon/react';
 import { ApiError, type Page, type Task } from './api';
 import { dateTime, navigate, textOf, useResource } from './hooks';
-import { Button, EmptyState, IconButton } from './components/BoardPrimitives';
+import { Button, EmptyState } from './components/BoardPrimitives';
 import { Loading, Notice, Pagination, Search } from './components/Shared';
 import { ConversationFrame } from './components/ConversationFrame';
 import { ExecutionHistory } from './components/ExecutionHistory';
+import { SlidingFilterNav } from './components/SlidingFilterNav';
+import { ExecutionHeaderTools } from './components/ExecutionHeaderTools';
 import { ExecutionSearchToolbar } from './components/ExecutionSearch';
 import { taskDurationText } from './task-duration';
 import { taskConclusion, taskConclusionDuration, taskConclusionEntryId } from './task-conclusion';
@@ -42,8 +44,7 @@ export function TaskList({ route }: { route: URL }) {
   const changePage = (next: number) => navigate(`/tasks?state=${encodeURIComponent(state)}&offset=${next}${search ? `&q=${encodeURIComponent(search)}` : ''}`);
   const items = (query.data?.items || []).filter(task => `${task.title || ''} ${task.objective || ''}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
   return <div className="page-content tasks-page">
-    <div className="list-toolbar"><div className="task-filter-groups"><nav className="filter-tabs" aria-label="任务状态">{taskListFilters.map(([value, label]) =>
-      <a key={value} href={`#/tasks${value ? `?state=${value}` : ''}`} aria-current={state === value ? 'page' : undefined}>{label}</a>)}</nav>
+    <div className="list-toolbar"><div className="task-filter-groups"><SlidingFilterNav active={state} label="任务状态" items={taskListFilters.map(([value,label])=>({value,label,href:'#/tasks' + (value ? '?state=' + value : '')}))}/>
       {legacyFilter && <nav className="filter-tabs task-exception-filters" aria-label="历史任务筛选"><a href="#/tasks?state=not-running" aria-current="page">历史筛选</a></nav>}
     </div>
       <Search value={search} onChange={value => { setSearch(value); const url = new URL(route); value ? url.searchParams.set('q', value) : url.searchParams.delete('q'); history.replaceState(null, '', '#' + url.pathname + url.search); }} />
@@ -61,32 +62,32 @@ export function TaskList({ route }: { route: URL }) {
   </div>;
 }
 
-export function TaskDetail({ id, header }: { id: string; header?: ReactNode }) {
+export function TaskDetail({ id, headerTools }: { id: string; headerTools: HTMLElement | null }) {
   const query = useResource<Task>(`/tasks/${encodeURIComponent(id)}`, TASK_SIDEBAR_REFRESH_MS, {pauseWhenHidden:true,quiet:true});
   const forbidden = query.error instanceof ApiError && [401, 403, 404].includes(query.error.status);
   const [denied, setDenied] = useState(false);
   const [tokenTarget, setTokenTarget] = useState<HTMLDivElement | null>(null);
   const [commitStatus, setCommitStatus] = useState<HTMLDivElement | null>(null);
   const [searchToolbar, setSearchToolbar] = useState<HTMLDivElement | null>(null);
-  const [rail, setRail] = useState(true);
   useEffect(() => { if (forbidden) setDenied(true); }, [forbidden]);
   useEffect(() => { if (!query.error) setDenied(false); }, [query.updatedAt]);
   const task = forbidden || denied ? undefined : query.data;
-  const context = useResource<ContextWindowSnapshot>(rail && task && !query.error
+  const context = useResource<ContextWindowSnapshot>(task && !query.error
     ? `/tasks/${encodeURIComponent(id)}/context-window` : null, task?.state === 'running' ? TASK_SIDEBAR_REFRESH_MS : 0, {pauseWhenHidden:true,quiet:true,refreshKey:task?.session?.sessionId});
-  return <div className={`task-workspace${rail ? '' : ' task-rail-hidden'}`}>
+  return <div className="task-workspace">
+    <ExecutionHeaderTools target={headerTools} search={setSearchToolbar} sync={setCommitStatus} task/>
+    <aside className="task-info-stack" tabIndex={0} aria-label="任务信息卡片">
+      {!task ? <section className="detail-section"><p className="muted">{query.loading ? '正在读取任务信息…' : '任务信息暂不可读。'}</p></section> : <>
+        <TaskOverview task={task} />
+        <ContextWindow task snapshot={context.error ? undefined : context.data ?? undefined} loading={context.loading} />
+        <div ref={setTokenTarget} />
+      </>}
+    </aside>
     <ConversationFrame label="任务执行记录">
-      {header}
-      <div className="conversation-tools task-panel-tools"><div className="topbar-actions"><div ref={setCommitStatus} className="execution-sync-status" role="status"/><div className="conversation-search-slot" ref={setSearchToolbar}/><IconButton label={rail ? '隐藏任务面板' : '显示任务面板'} aria-expanded={rail} aria-controls="task-info-panel" onClick={() => setRail(value => !value)}><RiLayoutRightLine size={18} /></IconButton></div></div>
       {query.error && <Notice error={query.error} onRetry={query.refresh} stale={!!task} />}
       {!task ? query.loading ? <Loading>正在读取任务…</Loading> : query.error ? null : <EmptyState title="无法读取任务" /> :
         <div className="task-dialogue"><ExecutionSearchToolbar.Provider value={searchToolbar}><ExecutionHistory key={id} endpoint={`/tasks/${encodeURIComponent(id)}/session`} status={task.session?.status} taskTitle={task.title} taskState={task.state} controlsTarget={null} commitStatusTarget={commitStatus} tokenTarget={tokenTarget} taskError={query.error} taskRetry={query.refresh} conclusion={!query.error ? taskConclusion(task) : null} conclusionEntryId={taskConclusionEntryId(task)} conclusionDuration={taskConclusionDuration(task)} /></ExecutionSearchToolbar.Provider>
         </div>}
     </ConversationFrame>
-    <aside id="task-info-panel" hidden={!rail} className="task-info-rail" aria-label="任务详情">
-      <div className="task-info-content" tabIndex={0} aria-label="任务信息卡片">
-        {!task ? <p className="muted">{query.loading ? '正在读取任务信息…' : '任务信息暂不可读。'}</p> : <><TaskOverview task={task} /><ContextWindow task snapshot={context.error ? undefined : context.data ?? undefined} loading={context.loading} /><div ref={setTokenTarget} /></>}
-      </div>
-    </aside>
   </div>;
 }

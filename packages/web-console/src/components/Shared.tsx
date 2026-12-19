@@ -9,22 +9,18 @@ import { Badge, Button, EmptyState, IconButton, Spinner } from './BoardPrimitive
 import { isTaskState, TaskStateBadge } from './TaskState';
 import { ApiError, errorText, operationErrorText, type ExecutionLive, type HistoryReader, type Message, type MessageBodyPage, type MessageSource } from '../api';
 import { dateTime, useResource } from '../hooks';
-import { executionItems, toolState, type ExecutionItem, type ToolItem } from '../execution-items';
-import { mdiCheck, mdiAlertCircle, mdiLoading, mdiChevronRight, mdiHeadLightbulb, mdiFileDocumentOutline, mdiConsoleLine, mdiPencil, mdiMagnify, mdiWrenchOutline } from '@mdi/js';
+import { toolState, type TranscriptItem, type ToolItem } from '../execution-items';
+import { mdiAlertCircle, mdiLoading, mdiChevronRight, mdiHeadLightbulb, mdiFileDocumentOutline, mdiConsoleLine, mdiPencil, mdiMagnify, mdiWrenchOutline } from '@mdi/js';
 import { ThreeLineMessage } from './ThreeLineMessage';
 import { executionTurns, type ExecutionTurn } from '../execution-turns';
 import '../styles/execution-turns.css';
 import { PiIcon } from './PiIcon';
-import { codeLanguage, highlightedLines } from './PiPresentation';
-import {EditDiff} from './EditDiff';
-import {parsePiEditDiff, requestedEditRows} from '../edit-diff';
 import '../styles/execution-groups.css';
 import '../styles/pi-web-tools.css';
-import {mergeResidentTaskAction, residentTaskActionLabel, type ResidentAction} from '../resident-activity-presentation';
+import {residentTaskActionLabel} from '../resident-activity-presentation';
 import {toolDetailNotice, type ToolDetailPhase} from '../tool-detail-state';
-import {sameTodoCounts, taskToolPresentation, todoReceiptCounts} from '../task-tool-presentation';
-import {mergeResidentPlan, pairedPublicResult, residentInputRemainder, wholeToolMessage, type ResidentPlan} from '../resident-tool-content';
-import SpecializedToolContent, {hasSpecializedToolContent, specializedToolLabel, specializedToolSummary} from './SpecializedToolContent';
+import {wholeToolMessage} from '../resident-tool-content';
+import {hasSpecializedToolContent, specializedToolLabel, specializedToolSummary} from './SpecializedToolContent';
 
 const states: Record<string, [string, 'neutral' | 'success' | 'warning' | 'danger' | 'info']> = {
   running: ['执行中', 'info'], active: ['进行中', 'info'], queued: ['排队中', 'neutral'], pending: ['处理中', 'info'],
@@ -94,8 +90,10 @@ const markdownComponents: Components = {
   a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
   img: ({ src, alt }) => <a href={typeof src === 'string' ? src : undefined} target="_blank" rel="noopener noreferrer">查看图片：{alt || '附件'}</a>,
 };
-export function Markdown({ text }: { text: string }) {
-  return <div className="markdown"><ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>{text}</ReactMarkdown></div>;
+export function Markdown({ text, preview = false }: { text: string; preview?: boolean }) {
+  return <div className={preview ? 'markdown markdown-preview' : 'markdown'} title={preview ? text : undefined}><ReactMarkdown
+    remarkPlugins={[remarkGfm]} components={markdownComponents}
+    allowedElements={preview ? ['strong', 'em', 'del', 'code'] : undefined} unwrapDisallowed={preview}>{text}</ReactMarkdown></div>;
 }
 
 function MessageProvenance({ source }: { source?: MessageSource }) {
@@ -177,7 +175,7 @@ function toolObject(item: ToolItem): string {
   if (!item.call || item.call.truncated || item.call.textNextOffset != null) return '';
   try {
     const args = JSON.parse(item.call.text);
-    const field = ['bash', 'pwsh'].includes(name) ? args.command
+    const field = isCommandTool(name) ? args.command
       : ['read', 'read_window', 'read_image', 'write', 'edit'].includes(name) ? args.path
       : ['grep', 'find'].includes(name) ? args.pattern || args.glob
       : name === 'web_fetch' ? args.url : undefined;
@@ -210,83 +208,8 @@ function ToolElapsed({ item, running }: { item: ToolItem; running: boolean }) {
   return <span className="pi-web-tool-duration" aria-label={`${running ? '已用时' : '用时'} ${label}`}>{label}</span>;
 }
 
-function toolFieldsPresentation(args: Record<string, unknown>): ReactNode {
-  return <table className="pi-web-tool-fields"><tbody>{Object.entries(args).map(([key, value]) => {
-    const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
-    return <tr key={key}><th scope="row">{key}</th><td>{text?.includes('\n')
-      ? <pre className="tool-content" tabIndex={0}><code>{text}</code></pre> : <code>{text}</code>}</td></tr>;
-  })}</tbody></table>;
-}
-function toolInputPresentation(name: string, text: string, complete: boolean): ReactNode {
-  if (!complete) return plainOutputPresentation(text);
-  try {
-    const args = JSON.parse(text);
-    if (!args || typeof args !== 'object' || Array.isArray(args)) return plainOutputPresentation(text);
-    const keys = Object.keys(args);
-    if (['read', 'read_window'].includes(name) && typeof args.path === 'string' && keys.every(key => ['path', 'offset', 'limit'].includes(key))) {
-      return <div className="pi-read-path"><code>{args.path}</code>{Number.isInteger(args.offset) && <small>从第 {args.offset} 行</small>}{Number.isInteger(args.limit) && <small>{args.limit} 行</small>}</div>;
-    }
-    if (['bash', 'pwsh'].includes(name) && typeof args.command === 'string') {
-      const timeout = typeof args.timeoutMs === 'number' ? args.timeoutMs / 1000 : args.timeout;
-      const extra = Object.fromEntries(Object.entries(args).filter(([key]) => !['command', 'timeoutMs', 'timeout', 'description'].includes(key)));
-      return <><div className="pi-shell-command"><span aria-hidden="true">$</span><code>{args.command}</code>{typeof timeout === 'number' && <small>(timeout: {timeout}s)</small>}</div>{typeof args.description === 'string' && args.description.trim() && args.description.trim() !== args.command.trim() && <p className="pi-shell-description">{args.description}</p>}{Object.keys(extra).length > 0 && toolFieldsPresentation(extra)}</>;
-    }
-    if (name === 'write' && typeof args.path === 'string' && typeof args.content === 'string' && keys.every(key => ['path', 'content'].includes(key))) {
-      return <><div className="pi-read-path"><code>{args.path}</code></div>{readOutputPresentation(args.content, 0, text)}</>;
-    }
-    if (name === 'edit' && typeof args.path === 'string' && Array.isArray(args.edits) && args.edits.length > 0
-      && keys.every(key => ['path', 'edits'].includes(key)) && args.edits.every((edit: unknown) => edit && typeof edit === 'object'
-        && Object.keys(edit).every(key => ['oldText', 'newText'].includes(key)) && typeof (edit as {oldText?: unknown}).oldText === 'string' && typeof (edit as {newText?: unknown}).newText === 'string')) {
-      return <><div className="pi-read-path"><code>{args.path}</code><small>请求修改</small></div>
-        <div className="pi-web-edit-list">{args.edits.map((edit: {oldText: string; newText: string}, index: number) => {
-          const rows = requestedEditRows(edit.oldText, edit.newText);
-          return <div key={index}>{args.edits.length > 1 && <p className="pi-web-edit-label">第 {index + 1} 处</p>}
-            {rows?.length ? <EditDiff rows={rows} path={args.path} applied={false} /> : toolFieldsPresentation(edit)}</div>;
-        })}</div></>;
-    }
-    return keys.length ? toolFieldsPresentation(args) : <pre className="tool-content"><code>{text}</code></pre>;
-  } catch { return plainOutputPresentation(text); }
-}
-function plainOutputPresentation(text: string): ReactNode {
-  const lines = text.split('\n');
-  return <pre className="tool-content pi-plain-output" tabIndex={0}><code>{lines.map((line, index) => <span className="pi-code-line" key={index}><span>{line}{index < lines.length - 1 ? '\n' : ''}</span></span>)}</code></pre>;
-}
-function readOutputPresentation(text: string, offset: number, input?: string): ReactNode {
-  let start = 1;
-  let language: string | undefined;
-  try { const args = JSON.parse(input || '{}'); language = codeLanguage(args.path); const n = args.offset; if (Number.isInteger(n) && n > 0) start = n; } catch { /* no supplied source offset */ }
-  // Body page offsets count characters, not source lines. Never invent a line.
-  const lines = highlightedLines(text, language);
-  return <pre className="tool-content pi-read-output" tabIndex={0}><code>{lines.map((line, index) => <span className="pi-code-line" key={index}>{offset === 0 && <span className="pi-line-number" data-line={start + index} aria-hidden="true" />}<span>{line}{index < lines.length - 1 ? '\n' : ''}</span></span>)}</code></pre>;
-}
-function isAppliedEditResult(output: Message) {
-  return output.editDiff === true && output.toolName === 'edit' && output.status === 'completed' && !output.isError
-    && !output.transient && !output.truncated && output.textNextOffset == null;
-}
-
-function isGuidanceDocument(output?: Message): boolean {
-  return output?.toolName === 'communication_guidance_read' && output.resourceContent === true
-    && output.status === 'completed' && !output.isError && !output.transient;
-}
-
-function toolOutputPresentation(name: string, text: string, offset: number, output: Message, input?: string, plan?: ResidentPlan | null, action?: ResidentAction | null): ReactNode {
-  if (name === 'communication_guidance_read' && isGuidanceDocument(output)) {
-    return <div className="pi-tool-document"><Markdown text={text} /></div>;
-  }
-  if (hasSpecializedToolContent(name)) return <SpecializedToolContent toolName={name} phase="output" text={text} offset={offset} status={output.status} isError={output.isError || ['error','failed'].includes(output.status || '')} complete={wholeToolMessage(output)} plan={offset === 0 ? plan : undefined} action={offset === 0 ? action : undefined} />;
-  if (!output.isError && !['error', 'failed'].includes(output.status || '') && ['read', 'read_window'].includes(name)) return readOutputPresentation(text, offset, input);
-  if (name === 'edit' && offset === 0 && isAppliedEditResult(output)) {
-    const rows = parsePiEditDiff(text);
-    if (rows) {
-      let path: string | undefined;
-      try {const candidate = JSON.parse(input || '{}')?.path; if (typeof candidate === 'string') path = candidate;} catch { /* no approved source path */ }
-      return <EditDiff rows={rows} path={path} applied />;
-    }
-  }
-  return plainOutputPresentation(text);
-}
-
 const shellToolNames = ['bash', 'pwsh'];
+const isCommandTool = (name?: string) => shellToolNames.includes(name?.toLowerCase() ?? '');
 const showsResourceContent = (item: ToolItem) => item.results.some(result => result.resourceContent === true && !result.isError && !!result.text.trim());
 const foldedResourceTools = new Set(['skill', 'memory_read', 'communication_guidance_read']);
 const defaultToolOpen = (item: ToolItem, disclosures?: Map<string, boolean>) => disclosures?.get(item.id)
@@ -296,7 +219,7 @@ function ToolDetailState({phase, text}: {phase: ToolDetailPhase; text: string}) 
   return <p className="pi-tool-detail-state"><strong>{phase === 'input' ? '输入' : '输出'}</strong><span>{text}</span></p>;
 }
 
-function ToolActivity({ item, history, compact = false, disclosures, onRecordUnavailable }: { item: ToolItem; history?: HistoryReader; compact?: boolean; disclosures?: Map<string, boolean>; onRecordUnavailable?: (id: string) => void }) {
+function ToolActivity({ item, history, disclosures, onRecordUnavailable }: { item: ToolItem; history?: HistoryReader; disclosures?: Map<string, boolean>; onRecordUnavailable?: (id: string) => void }) {
   const [manualOpen, setOpen] = useState(() => disclosures?.get(item.id));
   const open = manualOpen ?? defaultToolOpen(item);
   const [opened, setOpened] = useState(open);
@@ -312,6 +235,7 @@ function ToolActivity({ item, history, compact = false, disclosures, onRecordUna
   const result = item.results.at(-1);
   const name = message.toolName || '工具';
   const shell = shellToolNames.includes(name);
+  const commandRow = isCommandTool(name);
   const state = toolState(item);
   const running = ['running', 'active'].includes(state);
   const nativeTool = (item.call || item.results[0])?.nativeTool === true;
@@ -325,92 +249,46 @@ function ToolActivity({ item, history, compact = false, disclosures, onRecordUna
     previousState.current = state;
   }, [state, running, failed, result]);
   const unavailable = (id: string) => { setSummaryHidden(true); onRecordUnavailable?.(item.id); if (id !== item.id) onRecordUnavailable?.(id); };
-  const object = nativeTool || summaryHidden || failed ? '' : toolObject(item);
-  let duplicateReadPath = false;
-  if (object && ['read', 'read_window'].includes(name) && item.call && !item.call.truncated && item.call.textNextOffset == null) {
-    try {
-      const args = JSON.parse(item.call.text);
-      duplicateReadPath = args?.path === object && Object.keys(args).length === 1;
-    } catch { /* Non-structured or incomplete input stays visible. */ }
-  }
-  const duplicateResourceAction = name === 'skill' && showsResourceContent(item) && !item.call?.truncated
-    && item.call?.textNextOffset == null && /^\{\s*"action"\s*:\s*"加载技能"\s*\}$/.test(item.call?.text.trim() || '');
+  const privateInput = item.call && (item.call.redacted || item.call.detailState || !wholeToolMessage(item.call));
+  const object = summaryHidden || failed || privateInput || nativeTool && !commandRow ? '' : toolObject(item);
   const outputs = item.results;
   const inputNotice = toolDetailNotice('input', item.call, {elsewhere: item.inputElsewhere});
-  const appliedEdit = name === 'edit' && wholeToolMessage(item.call) && !inputNotice
-    && outputs.length === 1 && isAppliedEditResult(outputs[0]) && !!parsePiEditDiff(outputs[0].text);
-  const mergedPlan = !summaryHidden && (name === 'resident_task_plan'||name === 'resident_control_plan') && outputs.length === 1 ? mergeResidentPlan(item.call, outputs[0]) : null;
-  const mergedAction = !summaryHidden && name === 'resident_task_action' && outputs.length === 1 ? mergeResidentTaskAction(item.call, outputs[0]) : null;
-  const submittedTodo = name === 'todo_write' && wholeToolMessage(item.call) ? taskToolPresentation(name, item.call.text) : null;
-  const todoReceipt = !summaryHidden && submittedTodo?.kind === 'todos' && item.call?.source?.sessionId && outputs.length === 1
-    && pairedPublicResult(item.call,outputs[0]) ? todoReceiptCounts(outputs[0].text) : null;
-  const todoRecorded = !!(submittedTodo?.kind === 'todos' && todoReceipt && sameTodoCounts(submittedTodo.counts,todoReceipt));
-  const residentInput = !summaryHidden && outputs.length === 1 ? residentInputRemainder(item.call, outputs[0]) : null;
-  const duplicateGuidanceScope = name === 'communication_guidance_read' && isGuidanceDocument(result) && wholeToolMessage(item.call)
-    && /^\{\s*"scope"\s*:\s*"communication-guidance"\s*\}$/u.test(item.call.text.trim());
-  const inputRepresented = !nativeTool && !inputNotice && (mergedPlan || mergedAction || residentInput === '' || appliedEdit || duplicateResourceAction || duplicateReadPath || duplicateGuidanceScope);
   const outputNotice = !result && toolDetailNotice('output', undefined, {elsewhere: !!item.resultStatus, running});
-  const label = receipt?.label || (state === 'completed' && complete ? '成功' : states[state]?.[0] || state);
-  const statusIcon = running ? mdiLoading : failed ? mdiAlertCircle : complete ? mdiCheck : undefined;
-  const statusClass = `pi-tool-status${running ? ' is-running' : failed ? ' is-error' : complete ? ' is-complete' : ''}`;
-  const headerIcon = shell ? mdiConsoleLine : ['read', 'read_window', 'read_image'].includes(name)
+  const label = complete && !failed && state === 'completed' && (!receipt || commandRow)
+    ? '已运行' : receipt?.label || states[state]?.[0] || state;
+  const activity = commandRow ? object || '命令' : object ? name + ' ' + object : name;
+  const statusIcon = running ? mdiLoading : failed ? mdiAlertCircle : undefined;
+  const statusClass = `pi-tool-status${running ? ' is-running' : failed ? ' is-error' : ''}`;
+  const headerIcon = shell || commandRow ? mdiConsoleLine : ['read', 'read_window', 'read_image'].includes(name)
     ? mdiFileDocumentOutline : ['write', 'edit'].includes(name) ? mdiPencil
     : ['find', 'grep', 'web_search'].includes(name) ? mdiMagnify : mdiWrenchOutline;
-  return <article ref={frame} className={`message message-tool pi-tool-frame pi-web-tool-frame${compact ? ' is-compact' : ''}${running ? ' is-running' : ''}`} data-message-id={item.id} data-record-ids={[item.id, ...item.results.map(output => output.id)].join(' ')}>
+  return <article ref={frame} className={`message message-tool pi-tool-frame pi-web-tool-frame is-compact${running ? ' is-running' : ''}`} data-message-id={item.id} data-record-ids={[item.id, ...item.results.map(output => output.id)].join(' ')}>
     <details className={`pi-tool-step pi-web-tool-card${shell ? ' is-shell' : ''}${failed ? ' is-error' : receipt?.tone === 'neutral' ? ' is-neutral' : receipt?.tone === 'warning' ? ' is-warning' : ''}`} open={open} onToggle={event => {
       if (event.target !== event.currentTarget || !(event.currentTarget instanceof HTMLDetailsElement) || event.currentTarget.open === open) return;
       setOpen(event.currentTarget.open);
       disclosures?.set(item.id, event.currentTarget.open);
       if (event.currentTarget.open) setOpened(true);
     }}>
-      <summary className={`pi-web-tool-summary${running ? ' pi-tool-shimmer' : ''}`}>
+      <summary className={`pi-web-tool-summary${running ? ' pi-tool-shimmer' : ''} tool-trace-summary`}>
         <span key={state} className={`pi-web-tool-glyph${running || failed ? ` ${statusClass}` : ''}${completionCue ? ' pi-motion-cue' : ''}`} aria-hidden="true"><PiIcon path={(running || failed) && statusIcon ? statusIcon : headerIcon} size={14} /></span>
-        <span className="pi-web-tool-labels">
-          <span className="pi-tool-title">{(!shell || !object) && <strong className="pi-web-tool-name">{shell ? 'Shell' : name}</strong>}{object && <> <span className="pi-web-tool-object" title={name === 'skill' ? object : undefined}>{object}</span></>}</span>
-          <span className="pi-web-tool-summary-meta"><span className="pi-tool-state">{label}</span><ToolElapsed item={item} running={running} /></span>
+        <span className="tool-trace-labels">
+          <span className="pi-tool-state tool-trace-state">{label}</span>
+          <span className="tool-trace-object">{activity}</span>
+          <ToolElapsed item={item} running={running}/>
         </span>
         <PiIcon path={mdiChevronRight} className="pi-tool-chevron" size={14} />
       </summary>
-      {(opened || open) && <div className="pi-tool-body pi-specialized-tool">
-        {shell && <div className="pi-web-tool-body-title">Shell</div>}
-        {!inputRepresented && <section className="tool-part">{inputNotice ? <ToolDetailState phase="input" text={inputNotice} /> : item.call && <><p className="sr-only">输入</p><MessageBody message={item.call} history={history} plain formatText={(text, offset) => nativeTool ? plainOutputPresentation(text) : hasSpecializedToolContent(name)
-          ? <SpecializedToolContent toolName={name} phase="input" text={offset === 0 ? residentInput ?? text : text} offset={offset} status={item.call?.status} complete={wholeToolMessage(item.call)} todoRecorded={todoRecorded} />
-          : toolInputPresentation(name, text, offset === 0 && !item.call?.truncated && item.call?.textNextOffset == null)} onUnavailable={() => unavailable(item.call!.id)} /></>}</section>}
-        {(nativeTool || !todoRecorded) && outputs.map(output => {
-          const notice = toolDetailNotice('output', output);
-          return <section className="tool-part" key={output.id + (output.resourceContent === true ? ':resource' : '')}>{notice ? <ToolDetailState phase="output" text={notice} /> : <><p className="sr-only">输出{output.status === 'not-executed' ? ' · 未执行' : output.isError || ['error', 'failed'].includes(output.status || '') ? ' · 失败' : ''}</p><MessageBody message={output} history={history} plain formatText={(text, offset) => nativeTool ? plainOutputPresentation(text) : toolOutputPresentation(name, text, offset, output, item.call?.text, mergedPlan, mergedAction)} onUnavailable={() => unavailable(output.id)} /></>}</section>;
-        })}
-        {outputNotice && <section className="tool-part"><ToolDetailState phase="output" text={outputNotice} /></section>}
-        <div className="pi-web-tool-footer"><span className={statusClass}>{statusIcon && <PiIcon path={statusIcon} size={13} />}<span className="pi-tool-state">{label}</span></span></div>
+      {(opened || open) && <div className="pi-tool-body tool-trace-raw">
+          {inputNotice ? <ToolDetailState phase="input" text={inputNotice} /> : item.call && <MessageBody message={item.call} history={history} plain onUnavailable={()=>unavailable(item.call!.id)}/>}
+          {outputs.map(output=>{
+            const notice=toolDetailNotice('output',output);
+            return notice ? <ToolDetailState key={output.id} phase="output" text={notice}/> :
+              <MessageBody key={output.id} message={output} history={history} plain onUnavailable={()=>unavailable(output.id)}/>;
+          })}
+          {outputNotice && <ToolDetailState phase="output" text={outputNotice}/>}
       </div>}
     </details>
   </article>;
-}
-function ToolActivityGroup({ tools, history, compact = false, anchorId, disclosures, onRecordUnavailable }: { onRecordUnavailable?: (id: string) => void; tools: ToolItem[]; history?: HistoryReader; compact?: boolean; anchorId?: string; disclosures?: Map<string, boolean> }) {
-  const [manualOpen, setOpen] = useState<boolean>();
-  const [restoredOpen, setRestoredOpen] = useState(() => tools.some(tool => defaultToolOpen(tool, disclosures)));
-  const open = manualOpen ?? (restoredOpen || tools.some(tool => defaultToolOpen(tool, disclosures)));
-  const previousTools = useRef(new Set(tools.map(tool => tool.id)));
-  useEffect(() => {
-    if (tools.some(tool => !previousTools.current.has(tool.id) && disclosures?.get(tool.id))) setRestoredOpen(true);
-    previousTools.current = new Set(tools.map(tool => tool.id));
-  }, [tools, disclosures]);
-  const failures = tools.filter(item => ['error', 'failed'].includes(toolState(item))).length;
-  const categories: Record<string, string> = { read: '读取', read_window: '读取', read_image: '读取',
-    bash: '脚本', pwsh: '脚本', grep: '检索', find: '检索', web_search: '搜索', web_fetch: '网页', write: '写入', edit: '编辑' };
-  const counts = new Map<string, number>();
-  for (const item of tools) {
-    const name = (item.call || item.results[0]).toolName || '工具';
-    const label = Object.hasOwn(categories, name) ? categories[name] : name;
-    counts.set(label, (counts.get(label) || 0) + 1);
-  }
-  const summary = [...counts].map(([label, count]) => `${label} ${count} 次`).join(' · ');
-  return <details className="execution-tool-group" data-message-id={anchorId} open={open} onToggle={event => {
-    if (event.target === event.currentTarget && event.currentTarget.open !== open) setOpen(event.currentTarget.open);
-  }}>
-    <summary>{compact ? <PiIcon path={mdiCheck} className="pi-tool-status is-complete" size={14} /> : <span className="execution-tool-group-chevron" aria-hidden="true">›</span>}<span className="pi-tool-count">{tools.length} 项工具调用</span><span className="execution-tool-group-summary sr-only">{summary}</span><span className="pi-tool-breakdown">{[...counts].map(([label, count]) => { const icon = label === '读取' ? mdiFileDocumentOutline : label === '脚本' ? mdiConsoleLine : label === '编辑' || label === '写入' ? mdiPencil : label === '检索' || label === '搜索' ? mdiMagnify : mdiWrenchOutline; return <span key={label} title={label} aria-label={`${label} ${count} 次`}><PiIcon path={icon} size={12} /><span>{count}</span></span>; })}</span><span className="sr-only">，共 {tools.length} 项工具调用与脚本执行</span>{failures > 0 && (compact ? <span className="execution-tool-state is-error">{failures} 项失败</span> : <Badge tone="danger">{failures} 项失败</Badge>)}<PiIcon path={mdiChevronRight} className="pi-tool-chevron" size={14} /><span className={compact ? 'sr-only' : 'execution-tool-group-action'}>{open ? '收起' : '展开'}</span></summary>
-    <div className="execution-tool-group-items">{tools.map(item => <ToolActivity key={item.id} item={item} history={history} compact={compact} disclosures={disclosures} onRecordUnavailable={onRecordUnavailable} />)}</div>
-  </details>;
 }
 type OlderHistory = {hasMore: boolean; loading: boolean; error: Error | null; disabled: boolean; onLoad: () => void; manual?: boolean};
 function LiveElapsed({startedAt, label}: {startedAt?: string; label?: string}) {
@@ -479,21 +357,25 @@ function CompactionRecord({message, history, onUnavailable}: {message: Message; 
   </details>;
 }
 
-function TurnProcess({turn, focusId, children}: {turn: ExecutionTurn; focusId?: string; children: () => ReactNode}) {
-  const [open, setOpen] = useState(!turn.complete);
-  const [opened, setOpened] = useState(!turn.complete);
+function TurnProcess({turn, focusId, children, preferOpen = false}: {turn: ExecutionTurn; focusId?: string; children: () => ReactNode; preferOpen?: boolean}) {
+  const initiallyOpen = !turn.complete || preferOpen;
+  const [open, setOpen] = useState(initiallyOpen);
+  const [opened, setOpened] = useState(initiallyOpen);
   const [choice, setChoice] = useState<boolean>();
-  const expected = choice ?? !turn.complete;
+  const expected = choice ?? initiallyOpen;
   useLayoutEffect(() => { setOpen(expected); if (expected) setOpened(true); }, [expected]);
   const targeted = focusId !== undefined && turn.rows.some(row => row.kind === 'message'
     ? row.message.id === focusId : row.id === focusId || row.results.some(result => result.id === focusId));
   const duration = recordedDuration(turn.durationMs);
+  const calls = turn.rows.flatMap(row=>row.kind === 'tool' && row.call ? [row.call] : []);
+  const commandsOnly = calls.length > 0 && calls.every(call=>isCommandTool(call.toolName));
+  const label = turn.toolCount ? turn.toolCount + (commandsOnly ? ' 次命令调用' : ' 次工具调用') : '处理详情';
   return <details className="execution-turn-process" open={open} data-message-id={`process:${turn.id}`} onToggle={event => {
     if (event.target !== event.currentTarget) return;
     const value = event.currentTarget.open;
     if (value !== open) {setChoice(value); setOpen(value); if (value) setOpened(true);}
   }}>
-    <summary><span className="execution-turn-process-label">处理详情</span>{(!!turn.toolCount || duration) && <span className="execution-turn-count">{!!turn.toolCount && <>{turn.toolCount} 次工具调用{duration ? '，' : ''}</>}{duration && <span className="execution-turn-time">用时 {duration}</span>}</span>}<PiIcon path={mdiChevronRight} className="pi-tool-chevron" size={14} /></summary>
+    <summary>{!!turn.toolCount && <PiIcon path={commandsOnly ? mdiConsoleLine : mdiWrenchOutline} className="tool-trace-group-icon" size={14} />}<span className="execution-turn-process-label">{label}</span>{duration && <span className="execution-turn-time">用时 {duration}</span>}<PiIcon path={mdiChevronRight} className="pi-tool-chevron" size={14} /></summary>
     {/* Search mounts only the matching fold before the parent locates its row.
         Once opened, keep nested disclosures and body paging alive. */}
     {(opened || open || targeted) && <div className="execution-turn-items">{children()}</div>}
@@ -508,12 +390,11 @@ export function MessageList({ messages, pending, empty, footer, footerVersion, u
   const following = useRef(true);
   const previousScroll = useRef(0);
   const [showLatest, setShowLatest] = useState(false);
-  const items = useMemo(() => compact ? [] : executionItems(messages), [messages, compact]);
   const turnKeys = useRef(new Map<string, string>());
   const turns = useMemo(() => {
     const next = new Map<string, string>();
     const used = new Set<string>();
-    const keyed = (compact ? executionTurns(messages, !!older?.hasMore) : []).map(turn => {
+    const keyed = executionTurns(messages, !!older?.hasMore, !compact).map(turn => {
       if (turn.kind === 'standalone') return turn;
       const rowIds = turn.rows.map(row => row.kind === 'message' ? row.message.id : row.id);
       // Loading the preceding page can reveal the start of an existing
@@ -528,22 +409,6 @@ export function MessageList({ messages, pending, empty, footer, footerVersion, u
     turnKeys.current = next;
     return keyed;
   }, [messages, compact, older?.hasMore]);
-  // A prepend can extend the first tool group. Reuse its existing key so an
-  // expanded group and its nested input/output disclosures stay open.
-  const groupKeys = useRef(new Map<string, string>());
-  const keyedItems = useMemo(() => {
-    const next = new Map<string, string>();
-    const keyed = items.map(item => {
-      if (item.kind !== 'tool-group') {
-        return {item, key: item.kind === 'message' ? item.message.id : item.id};
-      }
-      const key = item.tools.map(tool => groupKeys.current.get(tool.id)).find(Boolean) || `group:${item.id}`;
-      for (const tool of item.tools) next.set(tool.id, key);
-      return {item, key};
-    });
-    groupKeys.current = next;
-    return keyed;
-  }, [items]);
   const anchor = useRef<{id?: string; top: number; height: number; scroll: number} | null>(null);
   // Keep the pre-insert anchor immutable until child layout measurements settle.
   // Programmatic scroll events must not replace it with a displaced row.
@@ -653,9 +518,8 @@ export function MessageList({ messages, pending, empty, footer, footerVersion, u
     return () => { cancelAnimationFrame(frame); delete row.dataset.executionSearchMatch; };
   }, [focusRecord]);
   const latest = () => { cancelRestore(); following.current = true; setShowLatest(false); ref.current?.scrollTo({ top: ref.current.scrollHeight, behavior: 'instant' }); };
-  const renderItem = (item: ExecutionItem, key: string) => {
-        if (item.kind === 'tool-group') return <ToolActivityGroup key={key} anchorId={key} tools={item.tools} history={history} compact={compact} disclosures={disclosures} onRecordUnavailable={onRecordUnavailable} />;
-        if (item.kind === 'tool') return <ToolActivity key={item.id} item={item} history={history} compact={compact} disclosures={disclosures} onRecordUnavailable={onRecordUnavailable} />;
+  const renderItem = (item: TranscriptItem, key: string) => {
+        if (item.kind === 'tool') return <ToolActivity key={item.id} item={item} history={history} disclosures={disclosures} onRecordUnavailable={onRecordUnavailable} />;
         const message = item.message;
         if (message.kind === 'router-packet-boundary') return null;
         if (message.kind === 'reply-revision') return <article key={key} data-message-id={message.id} className="reply-revision">
@@ -663,6 +527,9 @@ export function MessageList({ messages, pending, empty, footer, footerVersion, u
           <div>{message.text}</div>
         </article>;
         if (compact && message.kind === 'compaction') return <CompactionRecord key={key} message={message} history={history} onUnavailable={() => onRecordUnavailable?.(message.id)} />;
+        const timestamp = compact && message.createdAt && ['source','instruction','task-result','router-reply'].includes(message.kind || '')
+          ? <time className="execution-message-time" dateTime={message.createdAt}>{dateTime(message.createdAt)}</time> : null;
+        const origin = message.originLabel && <div className="router-message-origin"><span title={message.originLabel}>{message.originLabel}</span></div>;
         return <article data-message-id={message.id} className={`message message-${message.role}${['scheduled-trigger','router-trigger','peer-handoff'].includes(message.kind || '') ? ' message-scheduled' : message.kind === 'task-result' || message.kind === 'router-reply' ? ' execution-result' : ''}${message.transient ? ' pi-live-message' : ''}${message.transient && live?.active && ((message.kind === 'thinking' && live.phase === 'thinking') || (message.kind !== 'thinking' && live.phase === 'text')) ? ' pi-model-streaming' : ''}`} key={key}>
           {compact ? <div className="execution-message-role"><span className="sr-only">{message.role === 'assistant' ? '助手' : message.senderName || userLabel}</span>{message.status && ['error', 'failed', 'aborted', 'length'].includes(message.status) && <span className="execution-tool-state is-error">{states[message.status]?.[0] || message.status}</span>}</div> : <div className="message-meta"><span className={`message-avatar ${message.role === 'assistant' ? 'bot-avatar' : ''}`}>{message.role === 'assistant' ? (brand.icon === 'moon' ? 'N' : brandGlyph(brand.icon)) : (message.senderName?.slice(0, 1) || userLabel.slice(0, 1))}</span>
             <strong>{message.role === 'assistant' ? brand.name : (message.senderName || userLabel)}</strong>
@@ -673,8 +540,7 @@ export function MessageList({ messages, pending, empty, footer, footerVersion, u
           {message.kind === 'router-trigger' && <div className="scheduled-message-origin"><span>Router 事件</span></div>}
           {message.kind === 'scheduled-trigger' && <div className="scheduled-message-origin" aria-label="定时触发"><RiTimeLine size={12} aria-hidden="true" /><span>由已安排任务发送</span></div>}
           <div className="message-body">{message.kind === 'context-summary' && <div className="message-origin-label">上下文摘要</div>}{message.kind === 'thinking' ? <ThinkingMessage message={message} history={history} compact={compact} live={live} onUnavailable={() => onRecordUnavailable?.(message.id)} /> : <MessageBody key={message.id} message={message} history={history} showSource={!compact} onUnavailable={() => onRecordUnavailable?.(message.id)} />}</div>
-          {message.originLabel && <div className="router-message-origin"><span title={message.originLabel}>{message.originLabel}</span></div>}
-          {compact && message.createdAt && ['source','instruction','task-result','router-reply'].includes(message.kind || '') && <time className="execution-message-time" dateTime={message.createdAt}>{dateTime(message.createdAt)}</time>}
+          {compact && origin ? <div className="execution-record-meta">{origin}{timestamp && <><span aria-hidden="true">·</span>{timestamp}</>}</div> : <>{origin}{timestamp}</>}
         </article>;
   };
   const hasDisplayMessages = messages.some(message => message.kind !== 'router-packet-boundary');
@@ -691,10 +557,12 @@ export function MessageList({ messages, pending, empty, footer, footerVersion, u
       {older && hasDisplayMessages && <div className="execution-history-start" role="status">{older.error ? <Notice error={older.error} onRetry={older.onLoad} /> : older.loading ? '正在载入更早记录…' : older.hasMore ? older.manual
         ? <Button variant="ghost" disabled={older.disabled} onClick={() => {following.current = false; captureAnchor(); loadOlder();}}>加载更早记录</Button>
         : '向上滚动载入更早记录' : '已到当前上下文的开始'}</div>}
-      {!hasDisplayMessages ? (live?.active || live?.notice ? null : empty ?? <EmptyState title="暂无消息" />) : (compact ? turns.map(turn => turn.kind === 'standalone'
+      {!hasDisplayMessages ? (live?.active || live?.notice ? null : empty ?? <EmptyState title="暂无消息" />) : turns.map(turn => turn.kind === 'standalone'
         ? renderItem(turn.row, turn.row.kind === 'message' ? turn.row.message.id : turn.row.id)
-        : <TurnProcess key={`process:${turn.id}`} turn={turn} focusId={focusRecord?.id}>{() => turn.rows.map(row => renderItem(row, row.kind === 'message' ? row.message.id : row.id))}</TurnProcess>)
-        : keyedItems.map(({item, key}) => renderItem(item, key)))}
+        : <TurnProcess key={`process:${turn.id}`} turn={turn} focusId={focusRecord?.id}
+          preferOpen={!compact && turn.rows.some(row => row.kind === 'tool' && (defaultToolOpen(row, disclosures) || ['error','failed'].includes(toolState(row))))}>
+          {() => turn.rows.map(row => renderItem(row, row.kind === 'message' ? row.message.id : row.id))}
+        </TurnProcess>)}
       {(live?.notice || live?.active && !(live.phase === 'thinking' && messages.some(message => message.transient && message.kind === 'thinking') || live.phase === 'tool' && messages.some(message => message.role === 'tool' && message.status === 'running'))) && <LivePhase live={live} />}
       {pending && <div className="thinking" role="status"><span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span>Bot 正在处理，完成后会更新回复</div>}
       {footer}
