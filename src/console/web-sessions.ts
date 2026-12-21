@@ -267,11 +267,11 @@ function project(row: NativeRow, role: "router" | "work" | undefined, toolCalls:
       const finding = /<fact>Independent finding: ([\s\S]*?)<\/fact>/.exec(content)?.[1];
       const reason = finding && visibleToolBody(safeText(entity(finding)), secrets);
       return [{id:row.uuid, role:"assistant", kind:event, createdAt, ...nativeTurn,
-        text:reason || "初稿未通过审核，已要求 Router 修改回复。"}];
+        text:reason || "草稿未通过审核，原 Router 已收到反馈。"}];
     }
     // The publication turn is a host-prepared argument envelope, not another
     // inbound message. Its actual SendMessage call/result stay in tool history.
-    if (role === "router" && (event === "assignment-publication" || objective.startsWith(routerPublicationPrefix)))
+    if (role === "router" && (event === "assignment-publication" || event === "reply-review-publication" || objective.startsWith(routerPublicationPrefix)))
       return [{id:row.uuid,role:"user",kind:"router-packet-boundary",text:"",createdAt,...nativeTurn}];
     if (role === "router" && (event === "control-result" || event === "reviewed-result" || /^(Communicate the recorded Control operation result|Use the completed Control lookup|The attached work passed temporary review|Deliver the already decided supplement)/.test(objective))) return [];
     const text = payload ? safeText(entity(payload)) : /^<turn>/.test(content) ? "" : safeText(content);
