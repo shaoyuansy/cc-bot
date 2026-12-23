@@ -73,6 +73,95 @@ test("parallel model calls share one refresh and retain rotated credentials",asy
  assert.equal(refreshed,1);assert.equal(await new ChatGPTAuth(data).access(account),"new-access");
  assert.match(await readFile(join(data,profileFile),"utf8"),/new-refresh/);
 });
+async function expiryFixture(t:import("node:test").TestContext, request:typeof fetch) {
+ const data=await dir(t);
+ await writeFile(join(data,profileFile),JSON.stringify({profiles:[profile]}));
+ const auth=new ChatGPTAuth(data,request);
+ const bridge=await startChatGPTBridge(auth);
+ t.after(async()=>{await bridge.close();auth.close();});
+ const send=(path="")=>fetch(bridge.baseURL+"/profiles/"+account+"/v1/messages"+path,{
+  method:"POST",headers:{Authorization:"Bearer "+bridge.token,"Content-Type":"application/json"},
+  body:JSON.stringify({model:"gpt-fixture",messages:[{role:"user",content:"hello"}]})
+ });
+ return {auth,send};
+}
+const expired=()=>Response.json({error:{code:"token_expired"}},{status:401});
+test("early token_expired refreshes once and retries the same Responses body",async t=>{
+ const attempts:string[]=[], bodies:unknown[]=[];
+ const {auth,send}=await expiryFixture(t,(async(url,init)=>{
+  if(String(url).startsWith(issuer)){
+   attempts.push("refresh");
+   return Response.json({access_token:"fresh",refresh_token:"rotated",expires_in:3600});
+  }
+  attempts.push(new Headers(init?.headers).get("Authorization")!);
+  bodies.push(init?.body);
+  return bodies.length===1?expired():messages([textItem("success")]);
+ }) as typeof fetch);
+ const result=await send();
+ assert.equal(result.status,200);
+ assert.match(await result.text(),/success/);
+ assert.deepEqual(attempts,["Bearer access-fixture","refresh","Bearer fresh"]);
+ assert.equal(bodies[0],bodies[1]);
+ assert.equal(await auth.access(account),"fresh");
+});
+test("concurrent and late token_expired responses share the rotated credentials",async t=>{
+ let refreshes=0, rejected=0;
+ const late=Promise.withResolvers<Response>();
+ const {auth}=await expiryFixture(t,(async(url,init)=>{
+  if(String(url).startsWith(issuer)){
+   refreshes++;
+   return Response.json({access_token:"fresh",refresh_token:"rotated",expires_in:3600});
+  }
+  if(new Headers(init?.headers).get("Authorization")==="Bearer access-fixture"){
+   return ++rejected===1?late.promise:expired();
+  }
+  return Response.json({models:[]});
+ }) as typeof fetch);
+ const first=auth.discover(account);
+ await Promise.all([auth.discover(account),auth.discover(account)]);
+ late.resolve(expired());
+ await first;
+ assert.equal(rejected,3);
+ assert.equal(refreshes,1);
+ assert.equal(await auth.access(account),"fresh");
+});
+test("token_expired on count retries once, other failures and streamed errors never retry",async t=>{
+ let refreshes=0,calls=0;
+ let respond=expired;
+ const {send}=await expiryFixture(t,(async(url)=>{
+  if(String(url).startsWith(issuer)){
+   refreshes++;
+   return Response.json({access_token:"fresh",expires_in:3600});
+  }
+  calls++;
+  return respond();
+ }) as typeof fetch);
+ assert.equal((await send("/count_tokens")).status,401);
+ assert.deepEqual([refreshes,calls],[1,2]);
+ respond=()=>Response.json({error:{code:"insufficient_scope"}},{status:401});
+ assert.equal((await send()).status,401);
+ respond=()=>Response.json({error:{code:"token_expired"}},{status:502});
+ assert.equal((await send()).status,502);
+ respond=()=>stream([{type:"response.failed",response:{error:{code:"token_expired"}}}]);
+ assert.equal((await send()).status,502);
+ respond=()=>{throw new Error("connection lost")};
+ assert.equal((await send()).status,502);
+ assert.deepEqual([refreshes,calls],[1,6]);
+});
+test("token_expired with invalid_grant requires login without more refresh attempts",async t=>{
+ let calls=0;
+ const {auth,send}=await expiryFixture(t,(async(url)=>{
+  calls++;
+  return String(url).startsWith(issuer)?Response.json({error:"invalid_grant"},{status:400}):expired();
+ }) as typeof fetch);
+ for(let i=0;i<2;i++){
+  const r=await send();
+  assert.equal(r.status,401);
+  assert.match(await r.text(),/CHATGPT_REAUTHORIZATION_REQUIRED/);
+ }
+ assert.equal(auth.status().profiles[0].connected,false);
+ assert.equal(calls,2);
+});
 test("model role selection keeps OAuth credentials outside SDK and browser",async t=>{
  const data=await dir(t);await writeFile(join(data,profileFile),JSON.stringify({profiles:[profile]}));
  const auth=new ChatGPTAuth(data),bridge=await startChatGPTBridge(auth);t.after(()=>bridge.close());
