@@ -199,7 +199,7 @@ const controlTargetSchema = {
   additionalProperties: false
 };
 
-type RouteContext = { candidates: Task[]; exact: Task[]; quote: Task[]; named?: Task; assistanceTask?: Task; operatorOperation?: Task; accountContinuation?: Task; turn: Turn };
+type RouteContext = { candidates: Task[]; exact: Task[]; quote: Task[]; named?: Task; assistanceTask?: Task; operatorOperation?: Task; accountContinuation?: Task; turn: Turn; candidateEvidence: string[]; recipientSources: SourceRef[] };
 
 type QueuedBatchWork = { task: Task; requests: { entry: InboxEntry; instruction: string }[] };
 
@@ -477,6 +477,7 @@ type InTurnReview = {
 type InquiryReviewSlot = {
   runner: ReturnType<typeof openRoleRunner>;
   prompt?: (line:string)=>void;
+  verdict?: PassiveThreadPeer["verdict"];
   done: Promise<unknown>;
   idle?: ReturnType<typeof setTimeout>;
   closing?: Promise<void>;
@@ -1936,23 +1937,32 @@ export class CCApplication {
         accountScores[0]!.score > (accountScores[1]?.score ?? 0) ? accountScores[0]!.task : undefined)
       : undefined;
     const candidates = [...new Map([...(assistanceTask ? [assistanceTask] : []), ...exact, ...quote, ...(named?[named]:[]), ...candidatesByTitle].map(task => [task.id, task])).values()];
-    const recipients = this.#recipientEvidence([source, ...(quoteSource ? [quoteSource] : []),
-      ...candidates.filter(task => local.has(task.id)).flatMap(task => task.sources)]);
+    const recipientSources = [source, ...(quoteSource ? [quoteSource] : []),
+      ...candidates.filter(task => local.has(task.id)).flatMap(task => task.sources)];
+    const recipients = this.#recipientEvidence(recipientSources, true);
+    const candidateEvidence = candidates.map(task => JSON.stringify({ ...this.#routerTaskIndex(task),
+      ...this.#routerTaskMatch(task, source, exact.some(item => item.id === task.id), quote.some(item => item.id === task.id)) }));
     const turn: Turn = { objective: explicit ? "Process a supplement entered on this existing task's Work page." : "Understand and process this channel message.", message: text, history: [...history, ...this.#nearbyExchange(entry)], attachments,
-      evidence: [...(explicit ? ["The console operator selected this task for the supplement: " + explicit.id] : []), ...candidates.map(task => this.#controlEvidence(task, source,
-        exact.some(item => item.id === task.id), quote.some(item => item.id === task.id))),
+      evidence: [...(explicit ? ["The console operator selected this task for the supplement: " + explicit.id] : []), ...candidateEvidence,
         ...(named ? ["The requester explicitly names this single task in this conversation: "+named.id] : []),
         ...(assistanceTask ? ["The current message replies to a confirmed assistance request for task " + assistanceTask.id] : []),
         ...(accountRequest && !accountContinuation ? ["The current message asks about a login with the requester's own account. No existing task match was established."] : []),
       ...(candidates.some(task => task.work?.permissionDenials?.length) ? [workPermissionEvidence] : []),
         requestReference(entry), this.#replyFacts(entry), ...recipients, ...this.#outboundEvidence(source, localReplyTo(entry.message))] };
-    return { candidates, exact, quote, named, assistanceTask, operatorOperation: explicit?.operationGoal ? explicit : undefined, accountContinuation, turn };
+    return { candidates, exact, quote, named, assistanceTask, operatorOperation: explicit?.operationGoal ? explicit : undefined, accountContinuation, turn, candidateEvidence, recipientSources };
   }
 
   async #planBatch(batch: readonly InboxEntry[], context: readonly RouteContext[]): Promise<Map<number, Decision>> {
     const first = batch[0]!;
     const historyPositions = new Map<string, number[]>();
-    for (const [index, { turn }] of context.entries()) {
+    const taskIndexes = new Map<string, { task: Task; matches: object[] }>();
+    for (const [index, { turn, candidates, exact, quote }] of context.entries()) {
+      const source = sourceOf(batch[index]!);
+      for (const task of candidates) {
+        const indexed = taskIndexes.get(task.id) ?? { task, matches: [] };
+        indexed.matches.push({position:index+1, ...this.#routerTaskMatch(task, source, exact.some(item=>item.id===task.id), quote.some(item=>item.id===task.id))});
+        taskIndexes.set(task.id,indexed);
+      }
       for (const record of new Set(turn.history)) {
         const positions = historyPositions.get(record);
         if (positions) positions.push(index + 1);
@@ -1967,8 +1977,11 @@ export class CCApplication {
         candidateTasks: context[index]!.candidates.map(task => task.id), assistanceReplyTaskId: context[index]!.assistanceTask?.id,
         taskIdIfNew: context[index]!.assistanceTask ? undefined : operationOf(entry)
       }))),
-      evidence: [...new Set(context.flatMap(({ turn }) => turn.evidence ?? []).filter(item => !item.startsWith("Reply clues for this source: "))),
-        ...batch.map((entry, index) => "Position " + (index + 1) + ": " + this.#replyFacts(entry))],
+      evidence: [...taskIndexes.values()].map(({task,matches})=>JSON.stringify({...this.#routerTaskIndex(task),matches})).concat(
+        [...new Set(context.flatMap(({turn,candidateEvidence})=>(turn.evidence??[]).filter(item=>
+          !candidateEvidence.includes(item) && !item.startsWith("Observed channel person: ") && !item.startsWith("Reply clues for this source: "))))],
+        this.#recipientEvidence(context.flatMap(item=>item.recipientSources),true).filter(item=>item.startsWith("Observed channel person: ")),
+        batch.map((entry, index) => "Position " + (index + 1) + ": " + this.#replyFacts(entry))),
       attachments: context.flatMap(({ turn }, index) => (turn.attachments ?? []).map(attachment => "Position " + (index + 1) + ": " + attachment)),
       history: [...historyPositions].map(([record, positions]) =>
         (positions.length === 1 ? "Position " : "Positions ") + positions.join(", ") + ": " + record)
@@ -2815,6 +2828,17 @@ export class CCApplication {
       followUp: task.followUp?.plan, interruption: task.interruption?.reason })];
   }
 
+  // Routing needs identifiers and current status, not each candidate's complete history.
+  #routerTaskIndex(task: Task) {
+    return { ...taskIdentity(task), expectedAt: task.expectedAt };
+  }
+
+  #routerTaskMatch(task: Task, source: SourceRef, exact: boolean, quote: boolean) {
+    const local = task.sources.some(ref=>inConversation(ref,source));
+    return { matchedBy: exact ? "request" : quote ? "quoted-message-or-sent-receipt" : local ? "current-conversation-candidate" : "bot-ledger-candidate",
+      ...(local && {checkAt:task.followUp?.plan.checkAt, responsiblePerson:task.responsiblePerson?.name, interruption:task.interruption?.reason, runtimePermissionDenials:task.work?.permissionDenials}) };
+  }
+
   #controlEvidence(task: Task, source: SourceRef, exact: boolean, quote: boolean) {
     const sources = task.sources.filter(ref => inConversation(ref, source));
     const nativeWorkObservation = sources.length && task.phase === "running" && !task.interruption
@@ -2918,15 +2942,23 @@ export class CCApplication {
     return message && !message.own && message.senderId ? { senderId: message.senderId, senderName: message.senderName } : undefined;
   }
 
-  #recipientEvidence(sources: readonly SourceRef[]) {
+  #recipientEvidence(sources: readonly SourceRef[], byRoute = false) {
     const people = new Set<string>();
+    const routes = new Set<string>();
     const fallback = this.#assistanceFallback();
     if (fallback) people.add("Outbound assistance fallback: " + JSON.stringify(fallback));
     const channels = this.channels.directAssistanceChannels();
     if (channels.length) people.add("Configured channels for named direct assistance: " + JSON.stringify(channels));
     for (const recipientRef of sources) {
       const person = this.#observedRecipient(recipientRef);
-      if (person) people.add("Observed channel person: " + JSON.stringify({ ...person, recipientRef }));
+      if (!person) continue;
+      if (byRoute) {
+        // The current source and quote come first. Keep one real reference per identity and route.
+        const key = JSON.stringify([person.senderId, recipientRef.channel, recipientRef.conversationId]);
+        if (routes.has(key)) continue;
+        routes.add(key);
+      }
+      people.add("Observed channel person: " + JSON.stringify({ ...person, recipientRef }));
     }
     return [...people];
   }
@@ -3555,6 +3587,14 @@ export class CCApplication {
     const task=this.ledger.task(taskId), s=task?.settlement;
     if (!task || !s || s.state!=="open" || task.work?.eventId!==s.roundId ||
         receiptId!==s.roundId+":delivery" && receiptId!==s.roundId+":round-outcome") return;
+    // A receipt can arrive after Work is persisted but before the same execution
+    // has recorded its native Review. Let that execution finish projecting the
+    // existing facts before closing; late receipts still settle directly.
+    const execution=this.#latestExecution.get(taskId);
+    if (execution) {
+      void execution.then(()=>this.#settleConfirmedReply(taskId,receiptId));
+      return;
+    }
     this.#closeQuietly(task);
     this.ledger.checkLead(taskId,s.roundId,s.inputSeq);
   }
@@ -5301,7 +5341,10 @@ export class CCApplication {
                 ". SendMessage success is internal handoff only. If not sent, do not wait for a channel receipt; act on the actual result."}};
             } finally { clearTimeout(timer); }
           }
-          if(verdict && packet.to===verdict.to && packet.message?.startsWith(verdict.reference+"\n")) verdict.sent();
+          // Reused SDK review sessions retain the original hook; bind its actual
+          // submission receipt to the currently assigned inquiry, not the first one.
+          const currentVerdict = input.reuseInquiryReview ? inquirySlot?.verdict : verdict;
+          if(currentVerdict && packet.to===currentVerdict.to && packet.message?.startsWith(currentVerdict.reference+"\n")) currentVerdict.sent();
           // Review replies are delivered by the SDK in the next available Lead turn.
           // Do not delay the native SendMessage tool result until the reviewer answers.
           return {};
@@ -5598,11 +5641,13 @@ export class CCApplication {
         if(!inquirySlot || this.#closed || abortController?.signal.aborted) throw new RoleRunError("session-cancelled");
         const slot=inquirySlot;
         slot.prompt=recordPeerPrompt;
+        slot.verdict=peer.verdict;
         const cancel=()=>{void this.#discardInquiryReviewer(sessionName,slot);};
         abortController?.signal.addEventListener("abort",cancel,{once:true});
         const run=slot.runner.receivePeer(peer.reference,async(_publisher,progress)=>peer.ready(progress.submitted,progress.failed),observe,peer.waitMs??0,undefined,false,peer.readyFirst);
         const settled=run.finally(()=>{
           slot.prompt=undefined;
+          slot.verdict=undefined;
           abortController?.signal.removeEventListener("abort",cancel);
         }).then(result=>{
           if(this.#closed || slot.closing || this.#inquiryReviewers.get(sessionName)!==slot) return result;
