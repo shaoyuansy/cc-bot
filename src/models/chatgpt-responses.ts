@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { ChatGPTAuthError } from "./chatgpt-auth.ts";
+import { type ChatGPTAuth, ChatGPTAuthError, withChatGPTAccess } from "./chatgpt-auth.ts";
 
 // The SDK owns the agent loop and all tools. This adapter only translates its model wire protocol.
 type Json = Record<string, any>;
@@ -192,7 +192,7 @@ async function readJson(req:IncomingMessage) {
   return JSON.parse(Buffer.concat(chunks).toString()) as Json;
 }
 function json(res:ServerResponse,status:number,body:unknown) { res.writeHead(status,{"Content-Type":"application/json","Cache-Control":"no-store"}).end(JSON.stringify(body)); }
-export async function startChatGPTBridge(auth:{access(id:string):Promise<string>;requestAPI?:typeof fetch},request:typeof fetch=auth.requestAPI??fetch) {
+export async function startChatGPTBridge(auth:Pick<ChatGPTAuth,"access"> & {requestAPI?:typeof fetch},request:typeof fetch=auth.requestAPI??fetch) {
   const token=randomUUID()+randomUUID();
   const server=createServer(async(req,res)=>{
     if(req.headers.authorization!=="Bearer "+token&&req.headers["x-api-key"]!==token){json(res,401,wireError("CHATGPT_BRIDGE_UNAUTHORIZED"));return;}
@@ -206,14 +206,19 @@ export async function startChatGPTBridge(auth:{access(id:string):Promise<string>
     try{
       const original=await readJson(req);
       const {body,names}=toResponses(original,effort,profile);
-      const access=await auth.access(profile);
       const count=route.endsWith("/count_tokens");
       if(count){delete body.store;delete body.stream;}
-      const upstream=await request("https://api.openai.com/v1/responses"+(count?"/input_tokens":""),{method:"POST",redirect:"error",signal:abort.signal,headers:{"Content-Type":"application/json",Authorization:"Bearer "+access},body:JSON.stringify(body)});
-      if(!upstream.ok){
-        const error=await upstream.json().catch(()=>({})) as Json;
-        json(res,upstream.status,wireError(error.error?.code??"CHATGPT_REQUEST_FAILED"));return;
-      }
+      const payload=JSON.stringify(body);
+      const upstream=await withChatGPTAccess(auth,profile,async access=>{
+        abort.signal.throwIfAborted();
+        const response=await request("https://api.openai.com/v1/responses"+(count?"/input_tokens":""),{
+          method:"POST",redirect:"error",signal:abort.signal,body:payload,
+          headers:{"Content-Type":"application/json",Authorization:"Bearer "+access}
+        });
+        if(response.ok)return response;
+        const error=await response.json().catch(()=>({})) as Json;
+        throw new ChatGPTAuthError(error?.error?.code??"CHATGPT_REQUEST_FAILED",response.status);
+      });
       if(count){const result=await upstream.json() as Json;json(res,200,{input_tokens:result.input_tokens});return;}
       if(!upstream.body)throw new ChatGPTAuthError("CHATGPT_STREAM_MISSING",502);
       const send=(e:Json)=>{

@@ -25,6 +25,15 @@ export class ChatGPTAuthError extends Error {
   readonly code:string; readonly status:number;
   constructor(code: string, status = 400) { super(code);this.code=code;this.status=status; }
 }
+// Only retry a rejected HTTP request. Never replay a response stream or an ambiguous failure.
+export async function withChatGPTAccess<T>(auth: Pick<ChatGPTAuth, "access">, id: string, send: (access: string) => Promise<T>) {
+  const access = await auth.access(id);
+  try { return await send(access); }
+  catch (error) {
+    if (!(error instanceof ChatGPTAuthError && error.status === 401 && error.code === "token_expired")) throw error;
+    return send(await auth.access(id, access));
+  }
+}
 function read<T>(path: string, fallback: T): T {
   try { return JSON.parse(readFileSync(path, "utf8")) as T; }
   catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return fallback; throw e; }
@@ -195,12 +204,14 @@ export class ChatGPTAuth {
     this.pending = { url, server, timer };
     return { url };
   }
-  async access(id: string): Promise<string> {
+  async access(id: string, rejectedToken?: string): Promise<string> {
     const p = this.profile(id);
-    if (p.needsLogin || !p.tokens || !p.tokens.scopes.includes(permission)) throw new ChatGPTAuthError("CHATGPT_PLAN_NOT_AUTHORIZED", 401);
-    if (p.tokens.expiresAt > Date.now() + 60_000) return p.tokens.accessToken;
+    if (p.needsLogin) throw new ChatGPTAuthError("CHATGPT_REAUTHORIZATION_REQUIRED", 401);
+    if (!p.tokens || !p.tokens.scopes.includes(permission)) throw new ChatGPTAuthError("CHATGPT_PLAN_NOT_AUTHORIZED", 401);
     const running = this.refreshes.get(id);
     if (running) return running;
+    // A late 401 for an old token must not rotate the replacement a second time.
+    if (p.tokens.accessToken !== rejectedToken && p.tokens.expiresAt > Date.now() + 60_000) return p.tokens.accessToken;
     const refresh = (async () => {
       let result:Json;
       try {result=await this.grant({grant_type:"refresh_token",client_id:p.clientId,refresh_token:p.tokens!.refreshToken});}
@@ -220,8 +231,8 @@ export class ChatGPTAuth {
     return refresh;
   }
   async discover(id: string) {
-    const token = await this.access(id);
-    const data = await this.json(resource + "/models", { headers: { Authorization: "Bearer " + token } });
+    const data = await withChatGPTAccess(this, id, token =>
+      this.json(resource + "/models", { headers: { Authorization: "Bearer " + token } }));
     const models = (data.models as Json[]).filter(m=>m.visibility === "list" && str(m.slug)).map(m=>({id:str(m.slug),name:str(m.display_name) || str(m.slug)}));
     await this.mutate(data=>{const p=data.profiles.find(p=>p.id===id); if(p)p.models=models;});
     return models;
