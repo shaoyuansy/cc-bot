@@ -2016,6 +2016,7 @@ export class CCApplication {
     const recipientSources = [source, ...(quoteSource ? [quoteSource] : []),
       ...candidates.filter(task => local.has(task.id)).flatMap(task => task.sources)];
     const recipients = this.#recipientEvidence(recipientSources, true);
+    const senderContext = "Current channel sender: " + JSON.stringify({senderId:entry.message.senderId, senderName:entry.message.senderName, conversationId:entry.message.conversationId}) + ". If the text addresses another observed person, decide whether that person—not the Bot—is expected to answer.";
     const candidateEvidence = candidates.map(task => JSON.stringify({ ...this.#routerTaskIndex(task),
       ...this.#routerTaskMatch(task, source, exact.some(item => item.id === task.id), quote.some(item => item.id === task.id)) }));
     const turn: Turn = { objective: explicit ? "Process a supplement entered on this existing task's Work page." : "Understand and process this channel message.", message: text, history: [...history, ...this.#nearbyExchange(entry)], attachments,
@@ -2023,8 +2024,8 @@ export class CCApplication {
         ...(named ? ["The requester explicitly names this single task in this conversation: "+named.id] : []),
         ...(assistanceTask ? ["The current message replies to a confirmed assistance request for task " + assistanceTask.id] : []),
         ...(accountRequest && !accountContinuation ? ["The current message asks about a login with the requester's own account. No existing task match was established."] : []),
-      ...(candidates.some(task => task.work?.permissionDenials?.length) ? [workPermissionEvidence] : []),
-        requestReference(entry), this.#replyFacts(entry), ...recipients, ...this.#outboundEvidence(source, localReplyTo(entry.message))] };
+        ...(candidates.some(task => task.work?.permissionDenials?.length) ? [workPermissionEvidence] : []),
+        requestReference(entry), this.#replyFacts(entry), senderContext, ...recipients, ...this.#outboundEvidence(source, localReplyTo(entry.message))] };
     return { candidates, exact, quote, named, assistanceTask, operatorOperation: explicit?.operationGoal ? explicit : undefined, accountContinuation, turn, candidateEvidence, recipientSources };
   }
 
