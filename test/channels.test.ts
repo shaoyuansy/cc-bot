@@ -268,6 +268,53 @@ test("Feishu resource failures preserve the provider error code and message", as
     attachment: { id: "img-user", kind: "image" } }), /Feishu HTTP 403 \/ API 230001: permission denied/);
 });
 
+test("Feishu extracts and downloads user images and files, and sends file attachments", async () => {
+  const calls: { path: string; query: string; method: string }[] = [];
+  const adapter = new FeishuChannel({ appId: "sample-app", appSecret: "example-app-secret", verificationToken: "token",
+    fetch: (async (input, init) => {
+      const url = new URL(String(input));
+      calls.push({ path: url.pathname, query: url.search, method: init?.method ?? "GET" });
+      if (url.pathname.includes("/auth/")) return Response.json({ code: 0, tenant_access_token: "example-token", expire: 7200 });
+      if (url.pathname.includes("/resources/")) return new Response(new Uint8Array([7, 8, 9]), { headers: { "content-type": "application/octet-stream" } });
+      if (url.pathname.endsWith("/files")) return Response.json({ code: 0, data: { file_key: "uploaded-file" } });
+      if (url.pathname.endsWith("/messages")) return Response.json({ code: 0, data: { message_id: "sent-file" } });
+      return Response.json({ code: 0, data: {} });
+    }) as typeof fetch
+  });
+  const received: InboundMessage[] = [];
+  const raw = JSON.stringify({
+    header: { event_type: "im.message.receive_v1", token: "token" },
+    event: { sender: { sender_type: "user", sender_id: { open_id: "user" } }, message: {
+      chat_id: "chat-a", message_id: "file-message", message_type: "file", create_time: String(moment),
+      content: JSON.stringify({ file_key: "received-file", file_name: "report.pdf" })
+    }}
+  });
+  assert.equal((await adapter.webhook(raw, new Headers(), message => { received.push(message); })).status, 200);
+  assert.deepEqual(received[0]?.attachments, [{ id: "received-file", kind: "file", name: "report.pdf" }]);
+  assert.deepEqual(await adapter.receiveResource({ channel: "feishu", conversationId: "chat-a", messageId: "file-message",
+    attachment: received[0]!.attachments![0]! }), new Uint8Array([7, 8, 9]));
+  assert.equal(calls.find(call => call.path.includes("/resources/"))?.query, "?type=file");
+  const imageRaw = JSON.stringify({
+    header: { event_type: "im.message.receive_v1", token: "token" },
+    event: { sender: { sender_type: "user", sender_id: { open_id: "user" } }, message: {
+      chat_id: "chat-a", message_id: "image-message", message_type: "image", create_time: String(moment),
+      content: JSON.stringify({ image_key: "received-image" })
+    }}
+  });
+  await adapter.webhook(imageRaw, new Headers(), message => { received.push(message); });
+  assert.deepEqual(received[1]?.attachments, [{ id: "received-image", kind: "image" }]);
+  assert.deepEqual(await adapter.receiveResource({ channel: "feishu", conversationId: "chat-a", messageId: "image-message",
+    attachment: received[1]!.attachments![0]! }), new Uint8Array([7, 8, 9]));
+  assert.equal(calls.find(call => call.path.includes("/resources/") && call.query === "?type=image")?.query, "?type=image");
+
+  const receipt = await adapter.send({ channel: "feishu", id: "out-file", conversationId: "chat-a", text: "",
+    file: { path: import.meta.filename, kind: "file" } });
+  assert.equal(receipt.state, "sent");
+  assert.equal(receipt.messageId, "sent-file");
+  assert.ok(calls.some(call => call.path.endsWith("/files") && call.method === "POST"));
+  assert.ok(calls.some(call => call.path.endsWith("/messages") && call.method === "POST"));
+});
+
 test("a quote outside the selected conversation becomes a plain send to that destination", async () => {
   const receipts: (string | undefined)[] = [];
   const store = new ChannelStore(":memory:");
