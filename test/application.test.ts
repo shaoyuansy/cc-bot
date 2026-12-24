@@ -40,12 +40,16 @@ test("Router guidance judges audience and current task scope before dispatch", a
   assert.match(guidance, /first decide whether the message is addressed to this Bot/i);
   assert.match(guidance, /Task relevance alone also does not mean the Bot should continue following it/i);
   assert.match(guidance, /current conversation, Bot setting, authorization, task record and latest factual evidence/i);
+  assert.match(guidance, /New factual evidence about an existing task must be handed to the original Lead/i);
+  assert.match(guidance, /absence of an external message suppress an internal task update/i);
   assert.match(guidance, /Do not enumerate fixed cases/i);
   assert.match(guidance, /current message's sender, recipient and body/i);
   assert.match(guidance, /quoted or replied-to content.*supporting evidence/i);
   assert.match(guidance, /identify the concrete person or agent expected to handle this message/i);
   assert.match(guidance, /candidate task.*recorded overall and scoped owners/i);
   assert.match(guidance, /A task match identifies a possible subject, never the person who should answer/i);
+  assert.match(guidance, /Candidate tasks are clues, not a closed list/i);
+  assert.match(guidance, /Do not conclude that no task matches merely because the program.s candidates are empty or incomplete/i);
   assert.match(guidance, /current handler is another participant.*do not reply, dispatch or paraphrase/i);
   assert.match(guidance, /recent channel conversation/i);
   assert.match(guidance, /participant answering another participant/i);
