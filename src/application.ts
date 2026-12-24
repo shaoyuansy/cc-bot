@@ -367,6 +367,7 @@ const externalAssistanceGuide = assistanceContentGuide + " Choose the person res
 
 const replyJudgment = "Read the current message, cited context and prior outcomes together. Answer a direct question, request, needed confirmation or undelivered result. A new request or material change needs handling; a follow-on with nothing new generally needs no reply.";
 const dispatchGuide = [
+  "Treat the latest explicit assignment, owner, recipient, correction or communication preference established by the current exchange as the current decision. When it conflicts with an earlier plan or another participant's suggestion, supersede the stale plan instead of repeating it. Before sending, integrate the related current inputs and decide whether the message adds a new fact, decision, blocker or action for its audience; if not, ignore it. In the same channel and round, organize the same conclusion into one natural message. Split messages only when the information or action is genuinely different, and do not echo the same conclusion to both a person and the group. Adjust frequency, detail and response style to the conversation without turning that adjustment itself into another redundant message.",
   replyJudgment, focusedReplyGuide, userAuthorizationGuide,
   "Own your outward reply. In the StructuredOutput call for every fresh reply, including a one-sentence reply, explicitly output outline before text. Put the supported conclusion and other relevant fields in outline; omit only inapplicable keys, not the outline object. Then compose text from those fields and return the final decision directly. Example: {\"action\":\"reply\",\"outline\":{\"conclusion\":\"Two of three checks passed\"},\"text\":\"三项检查已通过两项。\"} Forward Lead’s reviewed wording unchanged.",
   "Use the current message, authorized conversation history, task records, relevant memory, verified contacts and receipts as needed. Distinguish a new request, a continuation and a progress question from context. Reuse what is already known; ask only for a decision-changing fact you cannot obtain.",
@@ -392,6 +393,7 @@ const imagePlaceholder = /\[(?:图片消息|图片|image)\]/iu;
 const scopedSamples = "When the request explicitly supplies sample data for a bounded test, use those inputs as the test evidence. For real work, verify against the sources the task requires.";
 const diagnosisGuide = "Trace an observed error upstream when asked for cause. Reuse evidence and pursue different available checks. If a gap remains, say what input is missing, why it matters, and whether the check was unattempted, empty or unavailable.";
 const workGuide = [
+  "Use the latest explicit ownership, division of work, correction and communication preference established by the conversation as the current task direction. If a later message changes who should repair, coordinate or accept the result, replace the earlier plan in your working judgment and do not repeat the superseded assignment. Before sending any progress or coordination message, integrate the current round and ask whether it contributes a new finding, decision, blocker or concrete action for that recipient. In the same channel and round, organize the same conclusion into one natural message. Split messages only when the information or action is genuinely different. Adjust frequency, detail and response style to the conversation without turning that adjustment itself into another redundant message.",
   "After analyzing the work in the current round, decide whether the requester would benefit from a formal update on how you will take it forward. If so, briefly share your work plan and estimated completion time. If you cannot yet estimate completion, you may give the time of your next progress update instead. On later checks, if nothing material has changed and no update is needed, keep the private task record and next check current; do not draft another outward progress message for Review just because another round ran. Use your judgment, honoring requested or promised updates, new actionable needs and final delivery.",
   "You own the task from the current request through a verified outcome. Decide what is worth doing now and what genuinely needs to wait. You can delegate bounded work to subagents, or create independent Claude sessions as team members for ongoing collaboration. Decide what to handle yourself and when to form or adjust a team. Match the amount of planning and coordination to the work.",
   "Ground your decisions in what is available in this session: configured tools and skills, task history, authorized evidence, and teammates. Use the runtime index only when you need to locate information. A limit of one tool or route does not establish that other authorized routes are unavailable; verify before declaring a blocker.",
@@ -2466,7 +2468,11 @@ export class CCApplication {
       task ??= this.ledger.createTask({ id: operation, title: decision.title ?? text.slice(0, 120), source });
       if (!task.source) task = this.ledger.record(task.id, {kind:"add-source",source});
       task = this.#acknowledgeWork(task, source, operation, decision, traceId, task.id === operation);
-      await this.#assist(task, task.source ?? source, decision.assistance, operation + ":assistance", traceId);
+      const assistanceResult = await this.#assist(task, task.source ?? source, decision.assistance, operation + ":assistance", traceId);
+      if (assistanceResult === "route-unavailable") {
+        this.#recordUnroutableAssistance(task.id, undefined, traceId, operation + ":assistance");
+        await this.patrol();
+      }
     } else if (decision.action === "close") {
       const blockedReport = formatBlockedReply(decision);
       if (blockedReport) {
@@ -3208,7 +3214,7 @@ export class CCApplication {
         return name && sameName(row.senderName,name) ? resolveFallback(name) : undefined;
       return request.privateOnly || selected === fallback && !!fallback && !fallbackRoute?.conversationId
         ? this.channels.privateRecipient(ref.channel,row.senderId,ref.conversationId) ??
-          (row.senderName ? await this.channels.resolveDirectAssistanceRecipient(ref.channel,row.senderName).then(target =>
+          (row.senderName ? await this.channels.resolveDirectAssistanceRecipient(ref.channel,row.senderName,row.senderId).then(target =>
             target?.recipientId === row.senderId ? target : undefined).catch(() => undefined) : undefined)
         : { channel: ref.channel, conversationId: ref.conversationId, recipientId: row.senderId };
     }
@@ -3372,18 +3378,7 @@ export class CCApplication {
       return;
     }
     if (!target) {
-      // A native handoff already carries the exact independently reviewed text.
-      // Without a destination, report the routing fact to the owning Lead rather
-      // than substituting a new outward message to the ticket requester.
-      if (fromLead && approvedAsk !== undefined) return "route-unavailable" as const;
-      const blocker = request.recipientName || (request.recipientRef && renewedFrom)
-        ? "我还没确认怎么联系这位负责人。麻烦引用一条对方在相关会话里发过的消息，我核对后就能继续跟进。"
-        : "我还没确认该找谁处理这件事。麻烦告诉我负责人是谁，或引用一条对方在相关会话里发过的消息，我核对后就能继续跟进。";
-      if (renewedFrom && (task.phase === "closed" || task.phase === "delivered"))
-        await this.#reply(renewedFrom, blocker, operation.replace(/:assistance$/, ":reply"), task, false, undefined, traceId,
-          undefined, undefined, false, false, undefined, false, fromLead ? task : undefined);
-      else await this.#reportAssistanceBlocker(task, blocker, operation, traceId, undefined, undefined, replacing, undefined, fromLead);
-      return;
+      return "route-unavailable" as const;
     }
     const existing = this.ledger.receipt(operation);
     const { channel, conversationId, recipientId } = target;
@@ -4768,10 +4763,10 @@ export class CCApplication {
     }
   }
 
-  #recordUnroutableAssistance(taskId: string, workEventId: string, traceId?: string, receiptId=workEventId+":assistance") {
+  #recordUnroutableAssistance(taskId: string, workEventId: string | undefined, traceId?: string, receiptId=workEventId+":assistance") {
     const task = this.ledger.task(taskId);
-    if (task?.phase !== "running" || task.candidateEventId !== workEventId) return;
-    const detail = "Router could not resolve an authorized destination for the Lead's reviewed assistance. No provider send was attempted.";
+    if (!task || task.phase !== "running" && task.phase !== "queued" || workEventId !== undefined && task.candidateEventId !== workEventId) return;
+    const detail = "Router could not resolve an authorized destination for the selected assistance. No provider send was attempted; the next decision is returned to the model.";
     this.ledger.record(taskId,{id:receiptId+"-route-unavailable",kind:"interrupted",reason:"assistance-failed",detail});
     this.#event("channel.assistance",detail,"router",taskId,undefined,{traceId,state:"failed"});
   }
