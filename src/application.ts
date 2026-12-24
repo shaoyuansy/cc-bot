@@ -36,6 +36,7 @@ import { reviewAgents } from "./review/roles.ts";
 import type { RolePrinciple, Turn } from "./turn.ts";
 
 export interface ApplicationOptions extends Omit<RoleRunOptions, "role" | "resume" | "outputFormat" | "resources" | "guidance" | "hooks" | "agents"> {
+  shadowRouterCompaction?: boolean;
   channels: ChannelGateway;
   modelForRole?: (role: Role) => Pick<RoleRunOptions, "model" | "env" | "effort">;
   ledger: TaskLedger;
@@ -5416,7 +5417,7 @@ export class CCApplication {
           const live=this.#liveWork.get(input.taskId!);
           if (live) live.waiting=waiting;
         }}),
-        role, workspace, dataDir, model, env, effort, teamLead: !!workTaskId && !input.readOnlyProgress && !!input.inTurnReview && !input.replyReview,
+        role, workspace, dataDir, model, env, effort, autoCompactEnabled: role !== "router" || !this.#options.shadowRouterCompaction, teamLead: !!workTaskId && !input.readOnlyProgress && !!input.inTurnReview && !input.replyReview,
         ...(workTaskId && !input.readOnlyProgress && !input.liveVerification && !input.replyReview && {
           thinkMember: {
             address:"cc-think-"+id([dataDir,workTaskId,"think"]).slice(0,32), task:workTaskId,

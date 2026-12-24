@@ -107,6 +107,8 @@ export interface SessionOptions {
   forkSession?: boolean;
   /** Fork a resumed session at this chain entry. */
   resumeSessionAt?: string;
+  /** Override native automatic compaction for the resident session. */
+  autoCompactEnabled?: boolean;
   /** Override native auto-compaction window for a shadow successor. */
   autoCompactWindow?: number;
   sessionName?: string;
@@ -124,7 +126,7 @@ export interface SessionOptions {
 }
 
 export function buildSessionOptions({
-  role, workspace, dataDir, model, effort, resume, forkSession, resumeSessionAt, autoCompactWindow, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, threadSend, readOnlyProgress, readTaskEvidence, nativeReplyPeer, liveVerification, replyReview, reviewScope, resources, hooks, agents, thinkingPeer, guidance
+  role, workspace, dataDir, model, effort, resume, forkSession, resumeSessionAt, autoCompactEnabled, autoCompactWindow, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, threadSend, readOnlyProgress, readTaskEvidence, nativeReplyPeer, liveVerification, replyReview, reviewScope, resources, hooks, agents, thinkingPeer, guidance
 }: Omit<SessionOptions, "input">): Options {
   if (!isAbsolute(workspace) || !isAbsolute(dataDir)) {
     throw new TypeError("workspace and dataDir must be absolute paths");
@@ -171,7 +173,7 @@ export function buildSessionOptions({
     env: { ...sessionEnv, ...(configuredAutoWindow && {CLAUDE_CODE_MAX_CONTEXT_TOKENS:String(configuredWindow)}), CLAUDE_CONFIG_DIR: join(dataDir, "claude") },
     settingSources: [],
     // Router compacts in a shadow fork; keep its resident session available while the fork runs.
-    settings: { autoMemoryEnabled:false,autoCompactEnabled: role !== "router",idleCompaction: false, switchModelsOnFlag: false, permissions: { deny: [
+    settings: { autoMemoryEnabled:false,autoCompactEnabled: autoCompactEnabled ?? true,idleCompaction: false, switchModelsOnFlag: false, permissions: { deny: [
       ...secretReadRules,
       ...["credentials.model-settings.json","credentials.chatgpt.json"].flatMap(file=>["Read","Edit","Write","Grep"].map(tool=>tool+"("+join(dataDir,file).replaceAll("\\","/")+")"))
     ] } },
