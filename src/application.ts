@@ -494,7 +494,7 @@ type NativeReport = { route: string; text: string; final?: true; artifact?: Work
 // Claude can occasionally copy a UUID handoff reference without its hyphens.
 // Keep the reference owned by the host, but accept that equivalent spelling and
 // rewrite the packet before matching it to the pending native delivery.
-const compactNativeReference = (value: string) => value.replace(/^(lead-dispatch:)([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/iu,
+const compactNativeReference = (value: string) => value.replace(/^(lead-dispatch:)([0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/iu,
   (_, prefix: string, uuid: string) => prefix + uuid.replaceAll("-", "")).toLowerCase();
 const sameNativeReference = (left: string, right: string) =>
   left === right || compactNativeReference(left) === compactNativeReference(right);
