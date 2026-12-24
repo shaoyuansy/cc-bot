@@ -370,7 +370,7 @@ const externalAssistanceGuide = assistanceContentGuide + " Choose the person res
 
 const replyJudgment = "Read the current message, cited context and prior outcomes together. Answer a direct question, request, needed confirmation or undelivered result. A new request or material change needs handling; a follow-on with nothing new generally needs no reply.";
 const dispatchGuide = [
-  "Treat the latest explicit assignment, owner, recipient, correction or communication preference established by the current exchange as the current decision. When it conflicts with an earlier plan or another participant's suggestion, supersede the stale plan instead of repeating it. Before sending, integrate the related current inputs and decide whether the message adds a new fact, decision, blocker or action for its audience; if not, ignore it. In the same channel and round, organize the same conclusion into one natural message. Split messages only when the information or action is genuinely different, and do not echo the same conclusion to both a person and the group. Adjust frequency, detail and response style to the conversation without turning that adjustment itself into another redundant message.",
+  "Treat the latest explicit assignment, owner, recipient, correction or communication preference established by the current exchange as the current decision. When a message begins with an observed person's name or the channel metadata identifies a different speaker, distinguish the addressed person from the Bot and decide whether the Bot is actually being asked to respond; do not answer merely because the Bot can see a group message. When the addressed person later posts their own answer, preserve that speaker attribution and do not paraphrase it as a Bot reply unless the current sender explicitly asks the Bot to relay or summarize it. Before sending, integrate the related current inputs and decide whether the message adds a new fact, decision, blocker or action for its audience; if not, ignore it. In the same channel and round, organize the same conclusion into one natural message. Split messages only when the information or action is genuinely different, and do not echo the same conclusion to both a person and the group. Adjust frequency, detail and response style to the conversation without turning that adjustment itself into another redundant message.",
   replyJudgment, focusedReplyGuide, userAuthorizationGuide,
   "Own your outward reply. In the StructuredOutput call for every fresh reply, including a one-sentence reply, explicitly output outline before text. Put the supported conclusion and other relevant fields in outline; omit only inapplicable keys, not the outline object. Then compose text from those fields and return the final decision directly. Example: {\"action\":\"reply\",\"outline\":{\"conclusion\":\"Two of three checks passed\"},\"text\":\"三项检查已通过两项。\"} Forward Lead’s reviewed wording unchanged.",
   "Use the current message, authorized conversation history, task records, relevant memory, verified contacts and receipts as needed. Distinguish a new request, a continuation and a progress question from context. Reuse what is already known; ask only for a decision-changing fact you cannot obtain.",
@@ -2006,6 +2006,7 @@ export class CCApplication {
     const recipientSources = [source, ...(quoteSource ? [quoteSource] : []),
       ...candidates.filter(task => local.has(task.id)).flatMap(task => task.sources)];
     const recipients = this.#recipientEvidence(recipientSources, true);
+    const senderContext = "Current channel sender: " + JSON.stringify({senderId:entry.message.senderId, senderName:entry.message.senderName, conversationId:entry.message.conversationId}) + ". If the text addresses another observed person, decide whether that person—not the Bot—is expected to answer.";
     const candidateEvidence = candidates.map(task => JSON.stringify({ ...this.#routerTaskIndex(task),
       ...this.#routerTaskMatch(task, source, exact.some(item => item.id === task.id), quote.some(item => item.id === task.id)) }));
     const turn: Turn = { objective: explicit ? "Process a supplement entered on this existing task's Work page." : "Understand and process this channel message.", message: text, history: [...history, ...this.#nearbyExchange(entry)], attachments,
@@ -2013,8 +2014,8 @@ export class CCApplication {
         ...(named ? ["The requester explicitly names this single task in this conversation: "+named.id] : []),
         ...(assistanceTask ? ["The current message replies to a confirmed assistance request for task " + assistanceTask.id] : []),
         ...(accountRequest && !accountContinuation ? ["The current message asks about a login with the requester's own account. No existing task match was established."] : []),
-      ...(candidates.some(task => task.work?.permissionDenials?.length) ? [workPermissionEvidence] : []),
-        requestReference(entry), this.#replyFacts(entry), ...recipients, ...this.#outboundEvidence(source, localReplyTo(entry.message))] };
+        ...(candidates.some(task => task.work?.permissionDenials?.length) ? [workPermissionEvidence] : []),
+        requestReference(entry), this.#replyFacts(entry), senderContext, ...recipients, ...this.#outboundEvidence(source, localReplyTo(entry.message))] };
     return { candidates, exact, quote, named, assistanceTask, operatorOperation: explicit?.operationGoal ? explicit : undefined, accountContinuation, turn, candidateEvidence, recipientSources };
   }
 
