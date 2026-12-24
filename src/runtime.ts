@@ -133,7 +133,7 @@ export function buildSessionOptions({
   // configured model window; preserve the model context limit independently.
   const configuredLimits=[configuredAutoWindow,sessionEnv.CLAUDE_CODE_MAX_CONTEXT_TOKENS].map(Number).filter(n=>Number.isSafeInteger(n)&&n>0);
   const configuredWindow=configuredLimits.length ? Math.min(...configuredLimits) : 200000;
-  const compactWindow=Number.isSafeInteger(autoCompactWindow) && autoCompactWindow >= 100000
+  const compactWindow=Number.isSafeInteger(autoCompactWindow) && autoCompactWindow !== undefined && autoCompactWindow >= 100000
     ? autoCompactWindow
     : Number.isSafeInteger(configuredWindow)&&configuredWindow>0
       ? Math.min(configuredWindow,Math.floor(configuredWindow*0.8)+33000) : undefined;
