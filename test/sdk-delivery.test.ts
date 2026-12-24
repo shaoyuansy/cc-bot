@@ -35,7 +35,10 @@ test("actual SDK Thread Think contributes to Lead reasoning and existing reviewe
       if(current.includes("Think fixture review passed.")){
         const to=system.match(/cc-[a-f0-9]{12}/)?.[0]??all.match(/cc-[a-f0-9]{12}/)?.[0],reference=(system+all).match(/lead-dispatch:[a-f0-9-]+/)?.[0];
         assert.ok(to&&reference);
-        return {type:"tool_use",id:"toolu_think_delivery",name:"SendMessage",input:{to,message:reference+"\n"+JSON.stringify({text:final,route:"fixture-room"}),summary:"Send reviewed result"}};
+        // Simulate the occasional Claude copy that drops UUID hyphens; the host
+        // must still bind this to the exact pending delivery reference.
+        const wireReference=reference.replaceAll("-","");
+        return {type:"tool_use",id:"toolu_think_delivery",name:"SendMessage",input:{to,message:wireReference+"\n"+JSON.stringify({text:final,route:"fixture-room"}),summary:"Send reviewed result"}};
       }
       if(all.includes("toolu_think_review"))return {type:"text",text:final};
       if(!all.includes("toolu_ask_think")){

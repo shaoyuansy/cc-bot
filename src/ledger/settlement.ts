@@ -32,11 +32,10 @@ export function parseSettlement(value:unknown): {decision:Decision; plan?:Follow
   if (result.kind==="complete" || result.kind==="quiet_close") return update===undefined ? {decision:result} : undefined;
   if (!fields(update,["action","plan"]) || update.action!=="follow_up") return;
   const plan=update.plan;
-  const person=result.kind==="blocked";
-  if (!fields(plan,["kind","assignee","nextStep","checkAt",...person?["receiptId"]:["trigger","condition"]]) ||
+  if (!fields(plan,["kind","assignee","nextStep","checkAt","receiptId","trigger","condition"]) ||
       !present(plan.assignee) || !present(plan.nextStep) || !present(plan.checkAt) ||
       !/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.test(plan.checkAt) || !Number.isFinite(Date.parse(plan.checkAt))) return;
-  if (person ? plan.kind!=="person" || !present(plan.receiptId) :
+  if (plan.kind==="person" ? !present(plan.receiptId) :
       plan.kind!=="time" || !present(plan.condition) || (plan.trigger!=="automatic" && plan.trigger!=="agreed")) return;
   return {decision:result,plan:plan as FollowUp};
 }

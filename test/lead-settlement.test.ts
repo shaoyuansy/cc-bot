@@ -5,7 +5,21 @@ import {join} from "node:path";
 import {CCApplication} from "../src/application.ts";
 import {ChannelGateway,ChannelStore} from "../src/channels/index.ts";
 import {TaskLedger} from "../src/ledger/index.ts";
+import {parseSettlement} from "../src/ledger/settlement.ts";
 import {fixture,preparedRouterSend} from "./sdk-fixture.ts";
+
+
+test("Lead may block while choosing a timed follow-up", () => {
+  const parsed = parseSettlement({
+    decision: {kind:"blocked",reason:"补充投递没有确认回执"},
+    update: {action:"follow_up",plan:{
+      kind:"time",trigger:"automatic",condition:"投递记录发生变化",assignee:"Lead",
+      nextStep:"检查最新投递回执",checkAt:"2090-01-01T00:00:00Z"
+    }}
+  });
+  assert.equal(parsed?.decision.kind,"blocked");
+  assert.equal(parsed?.plan?.kind,"time");
+});
 
 const timer=(checkAt:string)=>({decision:{kind:"wait",reason:"等待核查结果"},update:{action:"follow_up",plan:{
   kind:"time",assignee:"Lead",condition:"核查返回",trigger:"automatic",nextStep:"检查结果",checkAt

@@ -491,6 +491,13 @@ type NativeAssistanceHandoff = { destinationRoute: string; disposition: Decision
 type NativeDispatchOutcome = void | string;
 type NativeDispatch = {operation:string; channelDelivery:boolean; processed:Promise<NativeDispatchOutcome>; submitted:()=>void};
 type NativeReport = { route: string; text: string; final?: true; artifact?: WorkArtifact; commitments?: ReplyCommitments };
+// Claude can occasionally copy a UUID handoff reference without its hyphens.
+// Keep the reference owned by the host, but accept that equivalent spelling and
+// rewrite the packet before matching it to the pending native delivery.
+const compactNativeReference = (value: string) => value.replace(/^(lead-dispatch:)([0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/iu,
+  (_, prefix: string, uuid: string) => prefix + uuid.replaceAll("-", "")).toLowerCase();
+const sameNativeReference = (left: string, right: string) =>
+  left === right || compactNativeReference(left) === compactNativeReference(right);
 const commitmentSchema = { type:"object", properties:{ expectedAt:{type:["string","null"]}, checkInAt:{type:["string","null"]} }, additionalProperties:false };
 const commitmentGuide = "A public completion estimate (expectedAt), next progress report (checkInAt), and internal follow-up checkAt are independent. When reporting progress, give a realistic completion estimate or, when unavailable, a next progress-report time. If dependencies change an existing public promise, explain the change and give the new time. In the reviewed outward reply and Router handoff include commitments {expectedAt, checkInAt} for any actual new or revised promises using ISO timestamps with timezone; omit unchanged values; use null only to explicitly withdraw that named promise. State the time naturally in the exact reply; never replace a public promise with an internal check.";
 function replyCommitments(value:unknown):ReplyCommitments|undefined {
@@ -5276,11 +5283,18 @@ export class CCApplication {
             if (!direct.beginSend()) return {decision:"block", reason:"The receiving turn already ended."};
             return {};
           }
-          if (nativeIntent && requested?.to === nativeIntent.receiver && requested.message?.startsWith(nativeIntent.reference+"\n")) {
+          const requestedReference = requested?.message?.split("\n", 1)[0];
+          const nativeHandoff = nativeIntent && requested?.to === nativeIntent.receiver &&
+            typeof requestedReference === "string" && sameNativeReference(requestedReference, nativeIntent.reference) &&
+            requested.message!.includes("\n");
+          if (nativeHandoff && nativeIntent && requested?.message && requestedReference) {
             let approval: NativeReport | NativeAssistanceHandoff | undefined;
             await nativeIntent.available; // Provision the peer; the SDK itself reports transport failure.
             let reply:{taskId?:string;text:string;route:string;disposition?:Pick<Decision,"action">;commitments?:ReplyCommitments};
-            try { reply=JSON.parse(requested.message.slice(nativeIntent.reference.length+1)); }
+            const normalizedMessage = requestedReference === nativeIntent.reference
+              ? requested.message!
+              : nativeIntent.reference + requested.message!.slice(requestedReference!.length);
+            try { reply=JSON.parse(normalizedMessage.slice(nativeIntent.reference.length+1)); }
             catch { return {decision:"block",reason:"Use a JSON reply with text and destination."}; }
             if (!reply || typeof reply.text!=="string" || !reply.text.trim() || typeof reply.route!=="string" ||
                 !reply.route.trim() || reply.taskId!==undefined && reply.taskId!==nativeIntent.taskId)
@@ -5302,7 +5316,7 @@ export class CCApplication {
                 team.approvedRoute=route;
               }
             }
-            const send=nativeIntent.observePacket(requested.message,approval);
+            const send=nativeIntent.observePacket(normalizedMessage,approval);
             if (!send) return {};
             nativeDispatches.set(event.tool_use_id,send);
             if (approval && "disposition" in approval)
