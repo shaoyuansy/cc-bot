@@ -66,4 +66,14 @@ An ingress extension can also set `adapter.localOnly: true` to keep Router messa
 
 ### Feishu message resources
 
-For images and files sent by users, CC Bot downloads the resource through Feishu's `GET /im/v1/messages/:message_id/resources/:file_key` API. The Feishu application must have a published version with a message-read scope (`im:message` or `im:message:readonly`) in addition to the event subscription scope used to receive private messages. The narrower receive-event scope alone can deliver the message while still denying resource downloads. When Feishu rejects a resource request, the stored attachment receipt preserves the HTTP/API error detail for diagnosis.
+For images and files sent by users, CC Bot downloads the resource through Feishu's `GET /im/v1/messages/:message_id/resources/:file_key` API. The Feishu application must have a published version with resource access (`im:resource`) and a message-read scope (`im:message` or `im:message:readonly`) in addition to the event subscription scope used to receive private messages. The narrower receive-event scope alone can deliver the message while still denying resource downloads. When Feishu rejects a resource request, the stored attachment receipt preserves the HTTP/API error detail for diagnosis.
+
+### Feishu images, files and media resources
+
+Feishu user messages can contain `image_key` (image) or `file_key` (file, audio, or video). CC Bot keeps the attachment type and filename from the message, then downloads user-sent resources with:
+
+`GET /open-apis/im/v1/messages/:message_id/resources/:file_key?type=image|file`
+
+Use `type=image` for `image_key`; use `type=file` for `file_key`, including Feishu files, audio and video. This is the message-resource API, not the Drive `file_token` download API. The application must enable the bot and have the published message/resource permissions required by the tenant, including the `im:resource` scope for resource access, plus `im:message` or `im:message:readonly` to read the private message. A receive-event permission alone can deliver the message while still denying its image or file resource.
+
+The same adapter supports outbound Feishu files: it uploads with `POST /open-apis/im/v1/files`, then sends the returned `file_key` as a `file` message. Images use the corresponding image upload and `image` message flow.
