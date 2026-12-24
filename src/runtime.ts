@@ -105,6 +105,8 @@ export interface SessionOptions {
   effort?: Options["effort"];
   resume?: string;
   forkSession?: boolean;
+  /** Override native auto-compaction window for a shadow successor. */
+  autoCompactWindow?: number;
   sessionName?: string;
   env?: NodeJS.ProcessEnv;
   abortController?: AbortController;
@@ -120,7 +122,7 @@ export interface SessionOptions {
 }
 
 export function buildSessionOptions({
-  role, workspace, dataDir, model, effort, resume, forkSession, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, threadSend, readOnlyProgress, readTaskEvidence, nativeReplyPeer, liveVerification, replyReview, reviewScope, resources, hooks, agents, thinkingPeer, guidance
+  role, workspace, dataDir, model, effort, resume, forkSession, autoCompactWindow, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, threadSend, readOnlyProgress, readTaskEvidence, nativeReplyPeer, liveVerification, replyReview, reviewScope, resources, hooks, agents, thinkingPeer, guidance
 }: Omit<SessionOptions, "input">): Options {
   if (!isAbsolute(workspace) || !isAbsolute(dataDir)) {
     throw new TypeError("workspace and dataDir must be absolute paths");
