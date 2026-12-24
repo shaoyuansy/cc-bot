@@ -15,6 +15,7 @@ import { validTimedCondition, validFollowUp, roundAssistance, unavailableDeliver
 import type { DueNotice, EstimateDue, FollowUp, Receipt, RecordedReceipt, SourceRef, Task, TaskLedger, WorkArtifact } from "./ledger/index.ts";
 import { deliveryFulfillsRequest, type AuthorizationHandoff, type ResultDelivery, type UnsentLeadAssignment, type WorkProgressRequest, type ReplyCommitments } from "./ledger/types.ts";
 import { RoleRunError, roleInterruption, finishRoleRun, openRoleRunner, runRole } from "./role-runner.ts";
+import { RouterShadowCoordinator } from "./router-shadow.ts";
 import { nativePeerBodies } from "./native-peer.ts";
 import { observeSdkEvents } from "./console/index.ts";
 import { windowCategories } from "./console/context-window.ts";
@@ -35,6 +36,7 @@ import { reviewAgents } from "./review/roles.ts";
 import type { RolePrinciple, Turn } from "./turn.ts";
 
 export interface ApplicationOptions extends Omit<RoleRunOptions, "role" | "resume" | "outputFormat" | "resources" | "guidance" | "hooks" | "agents"> {
+  shadowRouterCompaction?: boolean;
   channels: ChannelGateway;
   modelForRole?: (role: Role) => Pick<RoleRunOptions, "model" | "env" | "effort">;
   ledger: TaskLedger;
@@ -644,6 +646,9 @@ export class CCApplication {
   #router?: ReturnType<typeof openRoleRunner>;
   #routerOpening?: Promise<void>;
   readonly #routerPeers = new Map<string, () => void>();
+  #routerSequence = 0;
+  #routerQueued = 0;
+  #routerShadow?: { base: string; baseSequence: number; old: ReturnType<typeof openRoleRunner>; coordinator: RouterShadowCoordinator; runner?: ReturnType<typeof openRoleRunner>; sessionId?: string; compacting?: Promise<void> };
 
   // 重启时旧 SDK 进程可能仍在注销；收信地址按实例隔离，历史仍由 router-session 恢复。
   readonly #routerAddress = "cc-" + randomUUID().replaceAll("-", "").slice(0, 12);
@@ -3601,8 +3606,56 @@ export class CCApplication {
     }));
   }
 
+  #routerDelta(turn: Turn, result: RoleResult) {
+    return "Router turn processed while shadow compaction was running.\n\nInput:\n" + formatTurn(turn) +
+      "\n\nDecision and result:\n" + JSON.stringify(result.output ?? result.text ?? "");
+  }
+
+  #startRouterShadow(result: RoleResult, runner: ReturnType<typeof openRoleRunner>) {
+    const usage = result.contextUsage;
+    const threshold = usage?.autoCompactThreshold ?? (usage?.maxTokens ? Math.floor(usage.maxTokens * 0.8) : undefined);
+    if (!usage || threshold === undefined || usage.totalTokens < threshold || !result.transcriptEntryId || this.#routerShadow) return;
+    const coordinator = new RouterShadowCoordinator();
+    const baseSequence = this.#routerSequence;
+    coordinator.begin(result.sessionId, baseSequence);
+    const state = this.#routerShadow = { base: result.sessionId, baseSequence, old: runner, coordinator } as {
+      base: string; baseSequence: number; old: ReturnType<typeof openRoleRunner>; coordinator: RouterShadowCoordinator;
+      runner?: ReturnType<typeof openRoleRunner>; sessionId?: string; compacting?: Promise<void>;
+    };
+    state.compacting = runner.shadowCompact(result.transcriptEntryId).then(shadow => {
+      if (this.#routerShadow !== state) { void shadow.runner.close(); return; }
+      state.runner = shadow.runner;
+      state.sessionId = shadow.sessionId;
+      state.coordinator.ready(shadow.sessionId, shadow.summary);
+      return this.#trySwapRouterShadow();
+    }).catch(() => {
+      if (this.#routerShadow === state) this.#routerShadow = undefined;
+    });
+  }
+
+  #appendRouterShadowDelta(payload: string) {
+    const shadow = this.#routerShadow;
+    if (!shadow) return;
+    const sequence = this.#routerSequence;
+    shadow.coordinator.append({ sequence, payload });
+  }
+
+  async #trySwapRouterShadow() {
+    const shadow = this.#routerShadow;
+    if (!shadow || this.#routerQueued !== 0 || !shadow.runner || !shadow.sessionId || this.#router !== shadow.old) return;
+    const swap = shadow.coordinator.swap(this.#routerId ?? shadow.base, false);
+    if (!swap) return;
+    for (const delta of swap.deltas) shadow.runner.appendTranscript(String(delta.payload));
+    this.#router = shadow.runner;
+    this.#routerId = shadow.sessionId;
+    writeFileSync(join(this.#options.dataDir, "router-session"), this.#routerId);
+    this.#routerShadow = undefined;
+    await shadow.old.close();
+  }
+
   #askRouter<T extends Decision | RouterBatch = Decision>(turn: Turn, handoff?: PeerHandoff,
     scope?: TraceScope & { relay?: ResidentRelay; reviewDisposition?: boolean; batchDecision?: boolean; publication?: RouterPublication; inline?: InlineInquiry; liveInquiries?:InlineInquiry[] }, admittedAt?: number, batchMembers: readonly InboxEntry[] = []): Promise<T> {
+    this.#routerQueued++;
     const next = this.#routerTurn.then(async () => {
       const startedAt = Date.now();
       const queueLabel = batchMembers.length ? "Router dequeued shared batch message" : "Router dequeued message";
@@ -3632,8 +3685,16 @@ export class CCApplication {
         }
         this.#routerId = result.sessionId;
         writeFileSync(join(this.#options.dataDir, "router-session"), this.#routerId);
+        const activeRunner = this.#router;
+        this.#routerSequence++;
+        this.#appendRouterShadowDelta(this.#routerDelta(turn, result));
+        if (activeRunner) this.#startRouterShadow(result, activeRunner);
         return (scope?.batchDecision ? result.output : singleRouterDecision(result.output)) as T;
-      } finally { this.#residentRelay = undefined; this.#residentPublication = undefined; this.#residentInquiry = undefined; this.#residentLiveInquiries=[]; }
+      } finally {
+        this.#residentRelay = undefined; this.#residentPublication = undefined; this.#residentInquiry = undefined; this.#residentLiveInquiries=[];
+        this.#routerQueued--;
+        if (this.#routerQueued === 0) await this.#trySwapRouterShadow();
+      }
     });
     this.#routerTurn = next.catch(() => {});
     return next;
@@ -5356,7 +5417,7 @@ export class CCApplication {
           const live=this.#liveWork.get(input.taskId!);
           if (live) live.waiting=waiting;
         }}),
-        role, workspace, dataDir, model, env, effort, teamLead: !!workTaskId && !input.readOnlyProgress && !!input.inTurnReview && !input.replyReview,
+        role, workspace, dataDir, model, env, effort, autoCompactEnabled: role !== "router" || !this.#options.shadowRouterCompaction, teamLead: !!workTaskId && !input.readOnlyProgress && !!input.inTurnReview && !input.replyReview,
         ...(workTaskId && !input.readOnlyProgress && !input.liveVerification && !input.replyReview && {
           thinkMember: {
             address:"cc-think-"+id([dataDir,workTaskId,"think"]).slice(0,32), task:workTaskId,

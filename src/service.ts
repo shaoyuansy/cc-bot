@@ -32,6 +32,7 @@ export interface ServiceOptions {
   conversationConnected?: (channel: string, conversationId: string) => boolean | undefined;
   console?: { host?: string; port?: number; token?: string };
   run?: ApplicationOptions["run"];
+  shadowRouterCompaction?: boolean;
 }
 
 export async function startService(options: ServiceOptions) {
@@ -65,7 +66,7 @@ export async function startService(options: ServiceOptions) {
   }
   const eventHistory = options.console ? new ConsoleHistory(join(dataDir, "console.sqlite")) : undefined;
   const app = new CCApplication({
-    dataDir, workspace, channels, ledger, abortController: stop, model: options.model, env: options.env, run: options.run, eventHistory, modelForRole: modelSettings.forRole,
+    dataDir, workspace, channels, ledger, abortController: stop, model: options.model, env: options.env, run: options.run, shadowRouterCompaction: options.shadowRouterCompaction, eventHistory, modelForRole: modelSettings.forRole,
     stageRouterMemory: knowledge.saveLessons,
     findMemoryHints: knowledge.findMemoryHints,
     readMemoryIndex: knowledge.readMemoryIndex,

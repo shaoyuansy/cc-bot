@@ -31,6 +31,7 @@ const loadingNames = new Set<string>();
 const service = await startService({
   dataDir,
   workspace: resolve(env.CC_BOT_WORKSPACE ?? dataDir + "/workspace"),
+  shadowRouterCompaction: env.CC_BOT_SHADOW_ROUTER_COMPACTION !== "0",
   model: env.CC_BOT_MODEL,
   env,
   adapters,

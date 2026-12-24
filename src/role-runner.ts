@@ -28,6 +28,7 @@ export interface RoleResult {
   firstOutputMs?: number;
   transcriptEntryId?: string;
   usage: { inputTokens: number; outputTokens: number };
+  contextUsage?: SDKControlGetContextUsageResponse;
   memoryEvidence?: WorkMemoryEvidence;
   toolReceipts?: WorkToolReceipt[];
   permissionDenials?: WorkPermissionDenial[];
@@ -35,6 +36,12 @@ export interface RoleResult {
   dispatchIntentSubmitted?: boolean;
   nativeRelayAccepted?: boolean;
 }
+
+export type RouterShadowSession = {
+  sessionId: string;
+  summary: string;
+  runner: ReturnType<typeof openRoleRunner>;
+};
 
 export class RoleRunError extends Error {
   readonly code: string;
@@ -479,12 +486,15 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
         const deniedTools = new Map<string, number>();
         for (const tool of turn.permissionDenials?.values() ?? []) deniedTools.set(tool, (deniedTools.get(tool) ?? 0) + 1);
         completedTurn = true;
+        const contextUsage = options.role === "router" ? await readContext().catch(() => undefined) : undefined;
         const result: RoleResult = {
           ...(deniedTools.size && { permissionDenials: [...deniedTools].map(([tool, count]) => ({ tool, count })) }),
           sessionId: event.session_id, output: event.structured_output, text: event.result,
-          ...(turn.resultEntry?.text === event.result?.trim() && turn.resultEntry && { transcriptEntryId: turn.resultEntry.id }),
+          ...((options.role === "router" && event.uuid) ? { transcriptEntryId: event.uuid } :
+            (turn.resultEntry?.text === event.result?.trim() && turn.resultEntry ? { transcriptEntryId: turn.resultEntry.id } : {})),
           durationMs: performance.now() - turn.start, firstOutputMs: turn.first,
-          usage: { inputTokens: event.usage.input_tokens, outputTokens: event.usage.output_tokens }
+          usage: { inputTokens: event.usage.input_tokens, outputTokens: event.usage.output_tokens },
+          ...(contextUsage && { contextUsage })
         };
         if (assigned.size) {
           turn.memberResult=result;
@@ -615,6 +625,40 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
     async close() {
       closeNow();
       await done;
+    },
+    appendTranscript(content: string) {
+      if (closed) return false;
+      handle.send(content, true, randomUUID(), false);
+      return true;
+    },
+    async shadowCompact(upToMessageId: string): Promise<RouterShadowSession> {
+      if (options.role !== "router" || !sessionId || !upToMessageId) throw new RoleRunError("shadow-fork-unavailable", undefined, sessionId);
+      const summary = { value: "" };
+      const shadowHooks = {
+        ...options.hooks,
+        PostCompact: [...(options.hooks?.PostCompact ?? []), { hooks: [async (event: any) => {
+          if (event.hook_event_name === "PostCompact" && typeof event.compact_summary === "string") summary.value = event.compact_summary;
+          return {};
+        }] }]
+      };
+      const shadow = openConversation({ ...options, resume: sessionId, forkSession: true, resumeSessionAt: upToMessageId,
+        sessionName: undefined, outputFormat: undefined, hooks: shadowHooks });
+      let shadowSessionId: string | undefined;
+      try {
+        shadow.send("/compact");
+        for await (const event of shadow.session) {
+          if (event.type === "system" && event.subtype === "init") shadowSessionId = event.session_id;
+          if (event.type === "result") break;
+        }
+        if (!summary.value.trim() || !shadowSessionId) throw new RoleRunError("shadow-compaction-failed", undefined, sessionId);
+        shadow.close();
+        const runner = openRoleRunner({ ...options, resume: shadowSessionId, forkSession: false, resumeSessionAt: undefined }, observePeer);
+        await runner.initialization();
+        return { sessionId: shadowSessionId, summary: summary.value, runner };
+      } catch (error) {
+        shadow.close();
+        throw error;
+      }
     },
     finishStandaloneBy(deadline?: string) {
       if (!standaloneDrain) return;
