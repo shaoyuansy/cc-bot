@@ -368,9 +368,9 @@ const assistanceContentGuide = "First check available sources. Ask for the small
 
 const externalAssistanceGuide = assistanceContentGuide + " Choose the person responsible for the specific missing input using the task assignments and verified contacts. The overall owner coordinates if no scoped owner is known. Ownership does not change who may receive the result. A named request uses an observed recipientRef or exact recipientName. The configured fallback conversation can receive an unnamed request. Wait for external help only after confirmed delivery. Use follow_up only for an automatic event or agreed appointment without an outward report for internal waits. "+assistGuide+" If no next action, reachable helper or usable fallback conversation remains, choose close with blockedSummary; the host reports to the known owner or original requester without claiming the issue was fixed.";
 
-const replyJudgment = "Read the current message, cited context and prior outcomes together. Answer a direct question, request, needed confirmation or undelivered result. A new request or material change needs handling; a follow-on with nothing new generally needs no reply.";
+const replyJudgment = "Read the current message, cited context and prior outcomes together, and first decide whether the message is addressed to this Bot. In a group or shared channel, a message is not addressed to the Bot merely because the Bot is subscribed, an active task exists, or the message is relevant to work. Use the conversation evidence to identify the audience: an explicit mention, a reply to the Bot, a direct assignment, or an established check/communication point can make it addressed; otherwise treat ordinary statements, comments, and exchanges between other participants as observation and do not reply or dispatch them. Task relevance alone also does not mean the Bot should continue following it: determine from the current conversation, Bot setting, authorization, task record and latest factual evidence whether the task remains within the Bot's current responsibility and follow-up scope. Do not enumerate fixed cases; any current information that changes the audience, responsibility, scope or follow-up decision is part of that judgment. Interpret short or elliptical follow-ups from the immediate exchange in context. Do not expand a status inquiry into a resume, retry, resend or handoff action unless the current conversation clearly asks for that action; when the pending question is whether something recovered, perform the current-state check and answer that question. Only after establishing both the audience and current task scope, answer a direct question, request, needed confirmation or undelivered result. A new request or material change needs handling; a follow-on with nothing new generally needs no reply. Do not reply to each message in a burst: combine consecutive messages from one channel and only send when the combined conclusion adds a fact, decision, blocker or action.";
 const dispatchGuide = [
-  "Treat the latest explicit assignment, owner, recipient, correction or communication preference established by the current exchange as the current decision. When it conflicts with an earlier plan or another participant's suggestion, supersede the stale plan instead of repeating it. Before sending, integrate the related current inputs and decide whether the message adds a new fact, decision, blocker or action for its audience; if not, ignore it. In the same channel and round, organize the same conclusion into one natural message. Split messages only when the information or action is genuinely different, and do not echo the same conclusion to both a person and the group. Adjust frequency, detail and response style to the conversation without turning that adjustment itself into another redundant message.",
+  "Treat the latest explicit assignment, owner, recipient, correction or communication preference established by the current exchange as the current decision. When it conflicts with an earlier plan or another participant's suggestion, supersede the stale plan instead of repeating it. Before sending, integrate the related current inputs and decide whether the message is addressed to this Bot and whether it adds a new fact, decision, blocker or action for its audience; if it is merely channel chatter or adds nothing new, ignore it. In the same channel and round, combine consecutive related inputs and organize the same conclusion into one natural message rather than replying one by one. Split messages only when the information or action is genuinely different, and do not echo the same conclusion to both a person and the group. Adjust frequency, detail and response style to the conversation without turning that adjustment itself into another redundant message.",
   replyJudgment, focusedReplyGuide, userAuthorizationGuide,
   "Own your outward reply. In the StructuredOutput call for every fresh reply, including a one-sentence reply, explicitly output outline before text. Put the supported conclusion and other relevant fields in outline; omit only inapplicable keys, not the outline object. Then compose text from those fields and return the final decision directly. Example: {\"action\":\"reply\",\"outline\":{\"conclusion\":\"Two of three checks passed\"},\"text\":\"三项检查已通过两项。\"} Forward Lead’s reviewed wording unchanged.",
   "Use the current message, authorized conversation history, task records, relevant memory, verified contacts and receipts as needed. Distinguish a new request, a continuation and a progress question from context. Reuse what is already known; ask only for a decision-changing fact you cannot obtain.",
@@ -471,9 +471,9 @@ const patrolConcurrency = 4;
 const batchObjective =
   "Process this numbered batch of messages from one conversation together, in input order. " +
   "Return action=batch and one decision per position you can resolve now. Omit a position whose decision needs the actual outcome of an earlier position; it will be processed with the already recorded facts. " +
-  replyJudgment + " Assess each batch item separately: nearby channel chatter does not make an addressed request safe to ignore. " +
+  replyJudgment + " Assess each batch item by its actual audience and current task scope before its task relevance: nearby channel chatter is not a request to this Bot, an active task does not make every message in its conversation addressed to the Bot, and a historical or closed task does not become current merely because the text mentions it. " +
   "Use earlier messages to interpret follow-ups; combine the latest requirements for one task instead of creating duplicates. " +
-  "Use an earlier message's taskIdIfNew only if its decision actually starts that new task. Reply to each specific source that needs a reply. Do not treat planned actions as results or receipts.";
+  "Use an earlier message's taskIdIfNew only if its decision actually starts that new task. Produce at most one outward reply for consecutive messages with the same conclusion; reply to a specific source only when the combined input needs a new response. Do not treat planned actions as results or receipts.";
 
 type WorkObservation = { sessionId: string; observedAt: string; excerpt: string };
 type PeerHandoff = { taskId?: string; sessionId: string; from?: "control" | "work" | "review" };
@@ -1962,7 +1962,7 @@ export class CCApplication {
       mentionedConfiguredAccount: !!bot && !!message.mentions?.includes(bot),
       quotesConfirmedBotMessage: quoted?.message.own === true,
       enteredOnExistingTask: !!message.operatorTaskInput
-    }) + ". These are clues, not a reply rule; read the message to decide whether the request is for you." +
+    }) + ". Use these facts to decide the message audience and current task scope before task relevance: in a group, an unmentioned message with no Bot reply target or established check point is normally channel chatter, not a request to this Bot; a task being present in the ledger does not by itself mean it is still being followed. Reconcile the current conversation, Bot setting, authorization, task record and latest factual evidence to decide whether responsibility or follow-up scope has changed; do not rely on a fixed scenario list. This is a judgment about the current conversation, not a program-side filter; a clear direct assignment or other context can still make the Bot the audience." +
       (resumed && !reply ? " This particular message is back in the inbox without an outbound reply. Previous internal turns, draft text and task closure are not answers. If it asks for a result, get and send that result now; if the record does not establish it, send a native verification inquiry to the original Lead. Do not ignore it as already answered." : "");
   }
 
@@ -2963,17 +2963,6 @@ export class CCApplication {
       messageId: receipt.messageId, workEventId: receipt.workEventId, fileAttached: receipt.fileAttached, channelState };
   }
 
-  #assistanceDeliveryFact(taskId: string): string {
-    const attempts = this.ledger.recentAssistanceReceipts(taskId).map(receipt => {
-      const {outcome, channelState, at, messageId} = this.#receiptEvidence(receipt);
-      return {receiptId:receipt.id,assignee:receipt.recipientId ?? receipt.assistance?.conversationId,
-        nextStep:receipt.assistance?.nextStep,checkAt:receipt.assistance?.checkAt,
-        channel:receipt.assistance?.channel, outcome, channelState, at, confirmed:outcome==="sent" && !!messageId};
-    });
-    return attempts.length
-      ? "Recorded Router assistance delivery attempts: " + JSON.stringify(attempts)
-      : "Router assistance delivery ledger: no provider send attempt is recorded for this task. Router records an attempt before invoking the channel; an unsent internal draft is not a pending or unknown channel send.";
-  }
 
   #deliveryFacts(task: Task, extra?: SourceRef) {
     const rooms = new Map<string, object>();
@@ -3034,7 +3023,7 @@ export class CCApplication {
       receipts: active && source ? this.ledger.recentReceiptsInScope(taskId, source)
         .filter(receipt => inConversation(receipt.source, source) && currentSource(receipt.source))
         .map(receipt => this.#receiptEvidence(receipt)) : []
-    }), ...(active ? [this.#assistanceDeliveryFact(taskId)] : [])];
+    })];
   }
 
   #observedRecipient({ channel, conversationId, messageId }: SourceRef) {
@@ -3729,8 +3718,7 @@ export class CCApplication {
           ...(claim.rejection ? [claim.rejection] : s.decision?.kind==="complete" ? [
             "The ledger has no confirmed, independently approved final delivery for this round. An ordinary reply receipt or a receipt from an earlier round does not satisfy this check."
           ] : []),
-          "No active follow-up. Current time: "+new Date().toISOString(),
-          this.#assistanceDeliveryFact(taskId)]
+          "No active follow-up. Current time: "+new Date().toISOString()]
       },{taskId,traceId:claim.claimed,ledgerReminder:true,resume:s.sessionId,readOnlyProgress:true,
         schema:settlementSchema,guidance:settlementGuide}).catch(error=>{
           // SDK 内部重试耗尽只结束当前一次补做，不把断网或限额当作业务失败。
@@ -4105,7 +4093,7 @@ export class CCApplication {
           history: originalLeadContinuation ? priorFacts : freshAfterExpiry
             ? carriedRequirements.filter(item => !item.startsWith("History from an ended attempt;"))
             : [...carriedRequirements, ...new Set(sources.flatMap(entry => this.#sourceHistory(entry))), ...priorFacts],
-          currentFacts: [...assistanceFacts, ...(originalLeadContinuation?[instruction,"Current external commitments and internal check: "+JSON.stringify({expectedAt:current.expectedAt,checkInAt:current.checkInAt,checkAt:current.followUp?.plan.checkAt})]:[]), ...(previous ? [this.#assistanceDeliveryFact(task.id)] : []),
+          currentFacts: [...assistanceFacts, ...(originalLeadContinuation?[instruction,"Current external commitments and internal check: "+JSON.stringify({expectedAt:current.expectedAt,checkInAt:current.checkInAt,checkAt:current.followUp?.plan.checkAt})]:[]),
             ...this.#deliveryFacts(current), ...(current.operationGoal ? [
             "Required final outcome: " + current.operationGoal,
             "Verified private handoff route: " + (this.#accountHolderRoute(current, responseRequest) ? "available" : "unavailable"),
