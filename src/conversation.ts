@@ -7,7 +7,7 @@ async function* messages(readable: Readable): AsyncGenerator<SDKUserMessage> {
   for await (const message of readable) yield message as SDKUserMessage;
 }
 
-export function openConversation(options: Omit<SessionOptions, "input">) {
+export function buildUserMessage(content: SDKUserMessage["message"]["content"], synthetic = false, uuid?: SDKUserMessage["uuid"], shouldQuery = true): SDKUserMessage {\n  return { type:"user", message:{role:"user",content}, parent_tool_use_id:null, ...(uuid && {uuid}), ...(shouldQuery === false && {shouldQuery:false}), ...(synthetic && {isSynthetic:true}) } satisfies SDKUserMessage;\n}\n\nexport function openConversation(options: Omit<SessionOptions, "input">) {
   const inputs = new Readable({ objectMode: true, read() {} });
   const parent = options.abortController?.signal;
   const controller = parent && new AbortController();
@@ -18,7 +18,7 @@ export function openConversation(options: Omit<SessionOptions, "input">) {
 
   return {
     session,
-    send(content: SDKUserMessage["message"]["content"], synthetic = false, uuid?: SDKUserMessage["uuid"]) {
+    send(content: SDKUserMessage["message"]["content"], synthetic = false, uuid?: SDKUserMessage["uuid"], shouldQuery = true) {
       inputs.push({
         type: "user",
         message: { role: "user", content },
