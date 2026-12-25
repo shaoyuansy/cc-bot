@@ -681,7 +681,10 @@ export class CCApplication {
     const runner = this.#router;
     if (!runner || runner.isClosed() || this.#routerShadow || !this.#routerId) return;
     const usage = await runner.contextUsage().catch(() => undefined);
-    const threshold = usage?.autoCompactThreshold ?? (usage?.maxTokens ? Math.floor(usage.maxTokens * 0.8) : undefined);
+    // Shadow compaction uses the configured 80% Router waterline. The SDK's
+    // autoCompactThreshold may reflect its provider-specific native setting
+    // (for example ~92%), which must not delay the background shadow fork.
+    const threshold = usage?.maxTokens ? Math.floor(usage.maxTokens * 0.8) : undefined;
     if (!usage || threshold === undefined || usage.totalTokens < threshold) return;
     const transcriptEntryId = await runner.latestTranscriptEntry().catch(() => undefined);
     if (!transcriptEntryId) return;
@@ -3669,7 +3672,7 @@ export class CCApplication {
     // can lag the runner's post-turn transcript. Read the resident runner again
     // so a turn that crosses the threshold actually starts its shadow fork.
     const usage = await runner.contextUsage().catch(() => result.contextUsage);
-    const threshold = usage?.autoCompactThreshold ?? (usage?.maxTokens ? Math.floor(usage.maxTokens * 0.8) : undefined);
+    const threshold = usage?.maxTokens ? Math.floor(usage.maxTokens * 0.8) : undefined;
     if (!usage || threshold === undefined || usage.totalTokens < threshold || this.#routerShadow) return;
     const coordinator = new RouterShadowCoordinator();
     const baseSequence = this.#routerSequence;
