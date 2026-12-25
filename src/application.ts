@@ -3664,10 +3664,10 @@ export class CCApplication {
       "\n\nDecision and result:\n" + JSON.stringify(result.output ?? result.text ?? "");
   }
 
-  #startRouterShadow(result: RoleResult, runner: ReturnType<typeof openRoleRunner>) {
+  async #startRouterShadow(result: RoleResult, runner: ReturnType<typeof openRoleRunner>) {
     const usage = result.contextUsage;
     const threshold = usage?.autoCompactThreshold ?? (usage?.maxTokens ? Math.floor(usage.maxTokens * 0.8) : undefined);
-    if (!usage || threshold === undefined || usage.totalTokens < threshold || !result.transcriptEntryId || this.#routerShadow) return;
+    if (!usage || threshold === undefined || usage.totalTokens < threshold || this.#routerShadow) return;
     const coordinator = new RouterShadowCoordinator();
     const baseSequence = this.#routerSequence;
     coordinator.begin(result.sessionId, baseSequence);
@@ -3675,7 +3675,15 @@ export class CCApplication {
       base: string; baseSequence: number; old: ReturnType<typeof openRoleRunner>; coordinator: RouterShadowCoordinator;
       runner?: ReturnType<typeof openRoleRunner>; sessionId?: string; compacting?: Promise<void>;
     };
-    state.compacting = runner.shadowCompact(result.transcriptEntryId).then(shadow => {
+    // The result event UUID is not necessarily the last chain entry. Forking at
+    // it can be rejected by the SDK (or copy the pre-result transcript), which
+    // leaves the foreground session running without a shadow successor. Reserve
+    // the slot before the async lookup so adjacent turns cannot fork twice.
+    const transcriptEntry = runner.latestTranscriptEntry().catch(() => result.transcriptEntryId);
+    state.compacting = transcriptEntry.then(transcriptEntryId => {
+      if (!transcriptEntryId) throw new RoleRunError("shadow-fork-unavailable", undefined, result.sessionId);
+      return runner.shadowCompact(transcriptEntryId);
+    }).then(shadow => {
       if (this.#routerShadow !== state) { void shadow.runner.close(); return; }
       state.runner = shadow.runner;
       state.sessionId = shadow.sessionId;
