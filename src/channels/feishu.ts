@@ -3,8 +3,10 @@ import { openAsBlob } from "node:fs";
 import { basename } from "node:path";
 import type { Attachment, ChannelAdapter, DeliveryReceipt, InboundMessage, ReceiveResource, SendIntent } from "./types.ts";
 import { fields, record, text, timestamp } from "./values.ts";
+import type { feishuRooms } from "./feishu-subscriptions.ts";
 
 interface FeishuOptions {
+  rooms?: ReturnType<typeof feishuRooms>;
   id?: string;
   appId: string;
   appSecret: string;
@@ -76,6 +78,38 @@ export class FeishuChannel implements ChannelAdapter {
     this.#options = options;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#api = options.api ?? "https://open.feishu.cn/open-apis";
+  }
+
+  get rooms() { return this.#options.rooms; }
+
+  configuredConversationType(id: string) {
+    return this.rooms?.rows().find(row => row.conversationId === id)?.conversationType;
+  }
+
+  allowsOutboundConversation(id: string) {
+    return this.rooms?.rows().find(row => row.conversationId === id)?.writesAuthorized ?? true;
+  }
+
+  async chatType(id: string) {
+    const chat = await this.#json("/im/v1/chats/" + encodeURIComponent(id), {signal: AbortSignal.timeout(10000)});
+    return chat.chat_mode === "p2p" ? "chat" : chat.chat_mode === "group" || chat.chat_mode === "topic" ? "chat-room" : undefined;
+  }
+
+  async groupIds(name: string) {
+    const matches = new Set<string>(), seen = new Set<string>();
+    const signal = AbortSignal.timeout(12000);
+    let cursor = "";
+    do {
+      const query = new URLSearchParams({page_size:"100", ...(cursor && {page_token:cursor})});
+      const page = await this.#json("/im/v1/chats?" + query, {signal});
+      if (!Array.isArray(page.items)) throw Error("Incomplete Feishu chat list");
+      for (const item of page.items) if (item.name === name && typeof item.chat_id === "string") matches.add(item.chat_id);
+      if (!page.has_more) break;
+      cursor = text(page.page_token) ?? "";
+      if (!cursor || seen.has(cursor)) throw Error("Invalid Feishu pagination");
+      seen.add(cursor);
+    } while (cursor);
+    return matches;
   }
 
   #normalize(message: unknown, senderValue?: unknown): InboundMessage | undefined {
@@ -187,14 +221,15 @@ export class FeishuChannel implements ChannelAdapter {
     return token;
   }
 
-  async #request(path: string, init?: RequestInit): Promise<Response> {
+  async #request(path: string, init?: RequestInit, destination?: string): Promise<Response> {
     const headers = new Headers(init?.headers);
     headers.set("authorization", `Bearer ${await this.#authToken()}`);
+    if (destination && !this.allowsOutboundConversation(destination)) throw new FeishuError(403);
     return this.#fetch(this.#api + path, { ...init, headers });
   }
 
-  async #json(path: string, init?: RequestInit): Promise<Record<string, unknown>> {
-    const response = await this.#request(path, init);
+  async #json(path: string, init?: RequestInit, destination?: string): Promise<Record<string, unknown>> {
+    const response = await this.#request(path, init, destination);
     const result = fields(await response.json());
     if (!response.ok || result.code !== 0) throw new FeishuError(response.status,
       typeof result.code === "number" ? result.code : undefined, text(result.msg, result.message));
@@ -203,6 +238,8 @@ export class FeishuChannel implements ChannelAdapter {
 
   async send({ id, channel, conversationId, text: body, replyTo, file, mentions }: SendIntent): Promise<DeliveryReceipt> {
     const receipt = { id, channel, conversationId };
+    if (!this.allowsOutboundConversation(conversationId))
+      return { ...receipt, state: "failed", reason: "channel-receive-only" };
     let value: { msg_type: string; content: string };
     let sentText: string | undefined;
     if (file) {
@@ -214,7 +251,7 @@ export class FeishuChannel implements ChannelAdapter {
         form.set(isImage ? "image_type" : "file_type", isImage ? "message" : "stream");
         if (!isImage) form.set("file_name", basename(file.path));
         form.set(isImage ? "image" : "file", blob, basename(file.path));
-        const upload = await this.#json(`/im/v1/${isImage ? "images" : "files"}`, { method: "POST", body: form });
+        const upload = await this.#json(`/im/v1/${isImage ? "images" : "files"}`, { method: "POST", body: form }, conversationId);
         if (!text(upload[key])) return { ...receipt, state: "failed", reason: "Upload did not return a resource key" };
         if (isImage && body) {
           value = { msg_type: "post", content: JSON.stringify({ zh_cn: { content: [
@@ -231,7 +268,7 @@ export class FeishuChannel implements ChannelAdapter {
 
     const json = (url: string, data: object) => this.#json(url, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data)
-    });
+    }, conversationId);
     try {
       let result: Record<string, unknown>;
       try {
@@ -254,8 +291,8 @@ export class FeishuChannel implements ChannelAdapter {
   }
 
   async recall(receipt: DeliveryReceipt): Promise<DeliveryReceipt> {
-    if (!receipt.messageId) return receipt;
-    await this.#json(`/im/v1/messages/${encodeURIComponent(receipt.messageId)}`, { method: "DELETE" });
+    if (!receipt.messageId || !this.allowsOutboundConversation(receipt.conversationId)) return receipt;
+    await this.#json(`/im/v1/messages/${encodeURIComponent(receipt.messageId)}`, { method: "DELETE" }, receipt.conversationId);
     return { ...receipt, state: "recalled" };
   }
 

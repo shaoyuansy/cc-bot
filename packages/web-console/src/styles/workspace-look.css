@@ -218,6 +218,7 @@
 .dingtalk-config-section + .dingtalk-config-section { margin-top:16px; padding-top:16px; border-top:1px solid var(--workspace-rule); }
 .dingtalk-config-section h3 { margin:0 0 10px; color:var(--workspace-ink); font-size:14px; font-weight:650; }
 .dingtalk-config-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px 14px; }
+.dingtalk-config-grid > .channel-create-wide { grid-column: 1 / -1; }
 .dingtalk-config-choice { min-width:0; margin:0; border:0; padding:0; }
 .dingtalk-config-choice legend { padding:0; margin:0 0 8px; font-size:12px; font-weight:500; }
 .dingtalk-config-choice > div { display:flex; padding:2px; border-radius:9px; background:var(--workspace-fill); }

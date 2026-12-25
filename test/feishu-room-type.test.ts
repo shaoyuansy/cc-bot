@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ChannelStore, FeishuChannel } from "../src/channels/index.ts";
+import { ChannelGateway, ChannelStore, FeishuChannel } from "../src/channels/index.ts";
 import { createWebAPI } from "../src/console/web-api.ts";
 
 test("Feishu room types survive untyped messages, duplicate delivery and restart", async t => {
@@ -32,7 +32,7 @@ test("Feishu room types survive untyped messages, duplicate delivery and restart
   const { api } = createWebAPI({
     dataDir: dir, workspace: dir, knowledge: { skillsDir: dir },
     options: { env: { CC_FEISHU_RECOVERY_ROOMS: "oc_group,oc_direct,oc_history" } },
-    adapters: [adapter], channels: { store }
+    adapters: [adapter], channels: new ChannelGateway({store, adapters:[adapter]})
   } as unknown as Parameters<typeof createWebAPI>[0]);
   const result = await api({ method: "GET", path: "/conversations", query: new URLSearchParams(),
     base: "http://127.0.0.1", sessionId: "test", body: async () => null });

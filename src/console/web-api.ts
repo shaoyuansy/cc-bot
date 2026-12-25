@@ -8,6 +8,8 @@ import { join } from "node:path";
 import type { CCApplication } from "../application.ts";
 import type { ChannelGateway } from "../channels/gateway.ts";
 import type { ChannelStore } from "../channels/store.ts";
+import { FeishuChannel } from "../channels/feishu.ts";
+import { configureFeishu } from "./feishu-rooms.ts";
 import { DingTalkConfigError } from "../channels/dingtalk.ts";
 import type { DingTalkSubscriptionConfig } from "../channels/dingtalk-subscriptions.ts";
 import type { ChannelAdapter, InboxEntry } from "../channels/types.ts";
@@ -159,8 +161,10 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       throw err;
     });
   let renamePending: Promise<unknown> = Promise.resolve();
+  const feishu = adapters.find((a): a is FeishuChannel => a.id === "feishu" && a instanceof FeishuChannel);
+  const feishuRoom = (id: string) => feishu?.rooms?.rows().find(r => r.conversationId === id);
   const roomType = (channel: string, id: string) => channel === webChannel ? "chat"
-    : channel === "feishu" ? channels.store.conversationType(channel, id) ?? "chat"
+    : channel === "feishu" ? channels.conversationType(channel, id) ?? "chat"
     : configuredRooms(channel).find(room => room.id === id)?.type ?? (id.startsWith("cid") ? "chat-room" : "chat");
   const singleRoom = (channel: string) => adapters.find(adapter => adapter.id === channel)?.singleConversation;
   const roomName = (channel: string, id: string) => (singleRoom(channel)?.id === id ? singleRoom(channel)?.name : undefined) || options.conversationName?.(channel, id) ||
@@ -196,8 +200,11 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     return [...rooms].map(([id, { channel, conversationId, updatedAt }]) => {
       const subscribed = configuredRooms(channel).some(room => room.id === conversationId);
       const connection = options.conversationConnected?.(channel, conversationId);
+      const managed = channel === "feishu" ? feishuRoom(conversationId) : undefined;
       const saved = channel === "dingtalk" ? options.dingtalkSubscriptions?.rows().find(row => row.subscription.conversationId === conversationId) : undefined;
-      return { id, channelId: channel, type: roomType(channel, conversationId), name: aliases[id] || saved?.name || roomName(channel, conversationId),
+      return { id, channelId: channel, type: roomType(channel, conversationId), ...(channel === "feishu" && {feishuChatId:conversationId}),
+        ...(managed && {feishuChannelId: managed.channelId, writesAuthorized: managed.writesAuthorized}),
+        name: managed?.name || aliases[id] || managed?.channelId || saved?.name || roomName(channel, conversationId),
         customName: aliases[id] ?? null, updatedAt: updatedAt === undefined ? undefined : new Date(updatedAt).toISOString(),
         ...(subscribed && { subscriptionState: channels.store.intake(channel).paused ? "paused" : connection === true ? "ready" : connection === false ? "reconnecting" : "unknown" }) };
     });
@@ -218,7 +225,11 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     for (const [id, draft] of feedback) if (draft.expires <= now) feedback.delete(id);
   };
   const configuredRooms = (id: string): { id: string; type?: "chat-room" | "chat" }[] => {
-    if (id === "feishu") return (options.env?.CC_FEISHU_RECOVERY_ROOMS ?? "").split(",").map(r => r.trim()).filter(Boolean).map(id => ({ id }));
+    if (id === "feishu") {
+      const ids = new Set((options.env?.CC_FEISHU_RECOVERY_ROOMS ?? "").split(",").map(r => r.trim()).filter(Boolean));
+      for (const row of feishu?.rooms?.rows() ?? []) ids.add(row.conversationId);
+      return [...ids].map(id => ({id}));
+    }
     if (id !== "dingtalk") return [];
     const configured: unknown = JSON.parse(options.env?.CC_DINGTALK_SUBSCRIPTIONS ?? "[]");
     const deployed = Array.isArray(configured) ? configured.flatMap(room => typeof room?.conversationId === "string"
@@ -344,14 +355,20 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       const rows = await listChannels();
       return ok({ version: revisionOf(JSON.stringify(rows.map(x => x.channelId))),
         items: rows.map(x => ({ type: x.type, name: x.name, configurable: false, fields: null })),
+        feishuAvailable: !!feishu?.rooms,
         dingtalkReceiveOnlyCreate: !!options.dingtalkSubscriptions,
         channels: rows.map(x => ({ type: x.type, channelId: x.channelId, enabled: x.enabled, editable: false, config: null })) });
     }
+    if (path === "/channels/feishu" && method === "POST" ||
+        /^\/channels\/feishu\/[a-zA-Z0-9._-]+$/.test(path) && (get || method === "PATCH"))
+      return configureFeishu(request, feishu, names, [...knownChannels, ...(options.dingtalkSubscriptions?.rows().map(r => r.channelId) ?? [])]);
     if (method === "POST" && path === "/channels/dingtalk") {
       if (!options.dingtalkSubscriptions || !knownChannels.includes("dingtalk"))
         return webError(501, "DINGTALK_CHANNEL_CREATE_UNAVAILABLE");
       try {
-        const { row, changed, liveApplied } = await options.dingtalkSubscriptions.add(await body());
+        const input = await body();
+        if (feishu?.rooms?.rows().some(row => row.channelId === input.channelId)) return webError(409, "DINGTALK_CHANNEL_EXISTS");
+        const { row, changed, liveApplied } = await options.dingtalkSubscriptions.add(input);
         const version = revisionOf(JSON.stringify(row));
         const channel = { channelId: row.channelId, name: row.name ?? row.resolvedName ?? row.channelId,
           type: "dingtalk-dws", conversationType: row.conversationType, enabled: true, savedVersion: version,

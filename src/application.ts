@@ -3236,7 +3236,7 @@ export class CCApplication {
     if (configured?.startsWith("[")) {
       const [channel, room, privateRoom] = JSON.parse(configured) as [string,string,boolean];
       channelId = channel; conversationId = room;
-      privateConversation = channel === "feishu" ? this.channels.store.conversationType(channel, room) === "chat" : privateRoom;
+      privateConversation = channel === "feishu" ? this.channels.conversationType(channel, room) === "chat" : privateRoom;
     }
     return { channelId: channelId && channels.includes(channelId) ? channelId : null, channels,
       ...(conversationId && { conversationId, privateConversation }) };

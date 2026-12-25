@@ -41,6 +41,12 @@ export class ChannelGateway {
 
   outboundChannelIds(): string[] { return [...this.#adapters.values()].filter(adapter => adapter.send && !adapter.localOnly).map(adapter => adapter.id); }
 
+  conversationType(channel: string, id: string) {
+    const configured = this.#adapters.get(channel)?.configuredConversationType?.(id);
+    const observed = this.store.conversationType(channel, id);
+    return observed === "chat-room" ? observed : configured ?? observed;
+  }
+
   allowsOutboundConversation(channel: string, conversationId: string): boolean {
     const adapter = this.#adapters.get(channel);
     return !!adapter?.send && !adapter.localOnly && (adapter.allowsOutboundConversation?.(conversationId) ?? true);
