@@ -160,6 +160,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     });
   let renamePending: Promise<unknown> = Promise.resolve();
   const roomType = (channel: string, id: string) => channel === webChannel ? "chat"
+    : channel === "feishu" ? channels.store.conversationType(channel, id) ?? "chat"
     : configuredRooms(channel).find(room => room.id === id)?.type ?? (id.startsWith("cid") ? "chat-room" : "chat");
   const singleRoom = (channel: string) => adapters.find(adapter => adapter.id === channel)?.singleConversation;
   const roomName = (channel: string, id: string) => (singleRoom(channel)?.id === id ? singleRoom(channel)?.name : undefined) || options.conversationName?.(channel, id) ||

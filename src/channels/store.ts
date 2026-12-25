@@ -104,6 +104,10 @@ export class ChannelStore {
     this.#db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 1000;
+      CREATE TABLE IF NOT EXISTS channel_conversation_type (
+        channel TEXT NOT NULL, conversation_id TEXT NOT NULL, type TEXT NOT NULL CHECK(type IN ('chat','chat-room')),
+        PRIMARY KEY (channel, conversation_id)
+      );
       CREATE TABLE IF NOT EXISTS channel_inbox (
         sequence INTEGER PRIMARY KEY,
         channel TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL,
@@ -157,6 +161,9 @@ export class ChannelStore {
   receive(message: InboundMessage, receivedAt = Date.now()): boolean {
     const own = message.own === true || (message.kind !== "reaction" && this.ownMessage(message));
     const { channel, conversationId, messageId, kind, revision } = message;
+    if (message.conversationType) this.#db.prepare(`INSERT INTO channel_conversation_type (channel, conversation_id, type)
+      VALUES (?, ?, ?) ON CONFLICT(channel, conversation_id) DO UPDATE SET type = excluded.type
+      WHERE type <> excluded.type`).run(channel, conversationId, message.conversationType);
     const stored = own ? { ...message, own: true } : message;
     const inserted = this.#db.prepare(`INSERT INTO channel_inbox
       (channel, conversation_id, message_id, kind, revision, body, received_at, stored_at, acknowledged)
@@ -245,6 +252,12 @@ export class ChannelStore {
         AND json_type(body, '$.senderId') = 'text' AND json_type(body, '$.senderName') = 'text'
       ORDER BY sequence LIMIT ?`).all(after, limit) as
       { sequence: number; channel: string; id: string; name: string }[];
+  }
+
+  conversationType(channel: string, conversationId: string) {
+    const row = this.#db.prepare("SELECT type FROM channel_conversation_type WHERE channel=? AND conversation_id=?")
+      .get(channel, conversationId) as { type: "chat" | "chat-room" } | undefined;
+    return row?.type;
   }
 
   conversationSummaries() {

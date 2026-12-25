@@ -105,6 +105,8 @@ export class FeishuChannel implements ChannelAdapter {
       && (senderId === this.#options.appId || senderId === this.#options.botOpenId);
     return {
       channel: this.id, conversationId, messageId, senderId,
+      ...(m.chat_type === "group" ? { conversationType: "chat-room" as const }
+        : m.chat_type === "p2p" ? { conversationType: "chat" as const } : {}),
       kind: "message", revision: m.updated === true ? String(m.update_time ?? "edited") : "original",
       text: body.text, occurredAt: sentAt, ...(replyTo ? { replyTo } : {}),
       ...(body.attachments.length ? { attachments: body.attachments } : {}),
