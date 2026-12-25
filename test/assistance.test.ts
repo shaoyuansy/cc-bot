@@ -685,3 +685,18 @@ test("a configured group can be the fallback when a private request has no direc
   assert.equal(ledger.tasks().find(x=>x.title==="Group is fine")?.followUp?.plan.kind,"person");
   assert.equal(ledger.tasks().find(x=>x.title==="Must be private")?.followUp?.plan.kind,"person");
 });
+
+test("a saved Feishu fallback needs confirmed p2p evidence to be private", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "cc-feishu-fallback-"));
+  const store = new ChannelStore(":memory:");
+  const ledger = new TaskLedger(":memory:");
+  t.after(async () => { store.close(); ledger.close(); await rm(dir, {recursive:true, force:true}); });
+  const channels = new ChannelGateway({store, adapters:[{id:"feishu", async send(){ throw Error("unexpected send"); }}]});
+  const app = new CCApplication({dataDir:dir, workspace:dir, ledger, channels});
+  for (const type of ["chat-room", "chat", undefined] as const) {
+    const id = "oc_" + type;
+    assert.equal(app.setAssistanceFallbackChannel("feishu", id, true), true);
+    store.receive({...incoming("one", "test", id), channel:"feishu", conversationType:type});
+    assert.equal(app.assistanceFallbackSettings().privateConversation, type === "chat");
+  }
+});

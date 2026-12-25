@@ -159,11 +159,18 @@ export class ChannelStore {
   close(): void { this.#db.close(); }
 
   receive(message: InboundMessage, receivedAt = Date.now()): boolean {
+    if (message.conversationType && !this.#db.isTransaction)
+      return this.#transaction(() => this.#receive(message, receivedAt));
+    return this.#receive(message, receivedAt);
+  }
+
+  #receive(message: InboundMessage, receivedAt: number): boolean {
     const own = message.own === true || (message.kind !== "reaction" && this.ownMessage(message));
     const { channel, conversationId, messageId, kind, revision } = message;
+    // A conflicting replay must never make a known group eligible for private delivery.
     if (message.conversationType) this.#db.prepare(`INSERT INTO channel_conversation_type (channel, conversation_id, type)
       VALUES (?, ?, ?) ON CONFLICT(channel, conversation_id) DO UPDATE SET type = excluded.type
-      WHERE type <> excluded.type`).run(channel, conversationId, message.conversationType);
+      WHERE type = 'chat' AND excluded.type = 'chat-room'`).run(channel, conversationId, message.conversationType);
     const stored = own ? { ...message, own: true } : message;
     const inserted = this.#db.prepare(`INSERT INTO channel_inbox
       (channel, conversation_id, message_id, kind, revision, body, received_at, stored_at, acknowledged)
