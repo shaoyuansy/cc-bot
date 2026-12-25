@@ -36,6 +36,8 @@ for (const mode of ["timer","peer","timeout","agent","premature","workflow","rep
     const reminder=Promise.withResolvers<void>();
     const f=await fixture(t,body=>{
       const sys=JSON.stringify(body.system),last=JSON.stringify(body.messages.at(-1)),all=JSON.stringify(body.messages);
+      if (sys.includes("Review the proposed ending, not just the wording"))
+        return answer("ending-review",{accepted:true,finalApproved:true,reason:"The fixture verifies the goal and no further action remains."});
       const send=preparedRouterSend(body,"toolu_publish");
       if (send) {lead=send.input.to;return send;}
       if(continued && sys.includes("You are Router") && last.includes("版本已确认") && !last.includes("toolu_publish"))

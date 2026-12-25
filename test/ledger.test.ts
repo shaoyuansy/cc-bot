@@ -10,6 +10,22 @@ import type { SourceRef } from "../src/ledger/index.ts";
 const at = (minutes: number) => new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString();
 const source: SourceRef = { channel: "demo", conversationId: "room", messageId: "question" };
 
+test("closed task preserves state when adding facts, and requires resume before execution", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "cc-bot-ledger-resume-"));
+  const db = new TaskLedger(join(dir, "tasks.sqlite"));
+  t.after(async () => { db.close(); await rm(dir, { recursive: true, force: true }); });
+  db.createTask({ id: "closed", title: "Closed task", source });
+  db.record("closed", { kind: "close", reason: "done" });
+  db.record("closed", { kind: "add-source", source: { ...source, messageId: "new" } });
+  db.record("closed", { kind: "link-session", role: "work", sessionId: "late" });
+  assert.equal(db.task("closed")?.phase, "closed");
+  assert.throws(() => db.record("closed", { kind: "start" }), /Resume/);
+  db.record("closed", { kind: "resume" });
+  assert.equal(db.task("closed")?.phase, "queued");
+  db.record("closed", { kind: "add-source", source: { ...source, messageId: "new" } });
+  db.record("closed", { kind: "link-session", role: "work", sessionId: "late" });
+});
+
 test("work, review and real delivery are separate durable facts", async t => {
   const dir = await mkdtemp(join(tmpdir(), "cc-bot-ledger-"));
   const path = join(dir, "tasks.sqlite");
@@ -35,7 +51,7 @@ test("work, review and real delivery are separate durable facts", async t => {
   db.record("t", { kind: "work-complete", id: "attempt2", sessionId: "work", result: "confirmed cause", at: at(5) });
   db.record("t", { kind: "link-session", role: "review", sessionId: "review2" });
   assert.throws(() => db.record("t", { kind: "review", sessionId: "review2", workEventId: "attempt1", accepted: true }), /no matching/);
-  db.record("t", { kind: "review", sessionId: "review2", workEventId: "attempt2", accepted: true, at: at(6) });
+  db.record("t", { kind: "review", sessionId: "review2", workEventId: "attempt2", accepted: true, finalApproved: true, at: at(6) });
   assert.equal(db.task("t")?.phase, "running");
 
   db.recordReceipt({ id: "send", taskId: "t", source, outcome: "unknown", final: true, workEventId: "attempt2", at: at(7) });
@@ -197,7 +213,7 @@ test("delivery requires approval; a current final failure becomes a Router inter
     const workEventId = taskId + "-work";
     db.record(taskId, { kind: "work-complete", id: workEventId, sessionId: taskId, result: taskId, at: at(1) });
     if (taskId !== "unreviewed") db.record(taskId, {
-      kind: "review", sessionId: taskId + "-review", workEventId, accepted: taskId !== "returned", at: at(2)
+      kind: "review", sessionId: taskId + "-review", workEventId, accepted: taskId !== "returned", finalApproved: taskId !== "returned", at: at(2)
     });
     db.recordReceipt({ id: taskId + "-final", taskId, source, final: true, workEventId, outcome: "unknown", at: at(3) });
   }

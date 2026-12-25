@@ -1103,7 +1103,7 @@ export class TaskLedger {
         if (receipt.workEventId !== task.work.eventId) {
           throw new Error("Receipt belongs to an earlier work result");
         }
-        if (task.review?.accepted !== true) throw new Error("There is no approved review for this work result");
+        if (task.review?.accepted !== true || task.review.finalApproved !== true) throw new Error("There is no approved review for full completion of this work result");
         delete task.candidateEventId;
         task.phase = "delivered";
         task.delivery = { eventId: event.id, receiptId: receipt.id, at };
