@@ -104,10 +104,6 @@ export class ChannelStore {
     this.#db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 1000;
-      CREATE TABLE IF NOT EXISTS channel_conversation_type (
-        channel TEXT NOT NULL, conversation_id TEXT NOT NULL, type TEXT NOT NULL CHECK(type IN ('chat','chat-room')),
-        PRIMARY KEY (channel, conversation_id)
-      );
       CREATE TABLE IF NOT EXISTS channel_inbox (
         sequence INTEGER PRIMARY KEY,
         channel TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL,
@@ -159,18 +155,8 @@ export class ChannelStore {
   close(): void { this.#db.close(); }
 
   receive(message: InboundMessage, receivedAt = Date.now()): boolean {
-    if (message.conversationType && !this.#db.isTransaction)
-      return this.#transaction(() => this.#receive(message, receivedAt));
-    return this.#receive(message, receivedAt);
-  }
-
-  #receive(message: InboundMessage, receivedAt: number): boolean {
     const own = message.own === true || (message.kind !== "reaction" && this.ownMessage(message));
     const { channel, conversationId, messageId, kind, revision } = message;
-    // A conflicting replay must never make a known group eligible for private delivery.
-    if (message.conversationType) this.#db.prepare(`INSERT INTO channel_conversation_type (channel, conversation_id, type)
-      VALUES (?, ?, ?) ON CONFLICT(channel, conversation_id) DO UPDATE SET type = excluded.type
-      WHERE type = 'chat' AND excluded.type = 'chat-room'`).run(channel, conversationId, message.conversationType);
     const stored = own ? { ...message, own: true } : message;
     const inserted = this.#db.prepare(`INSERT INTO channel_inbox
       (channel, conversation_id, message_id, kind, revision, body, received_at, stored_at, acknowledged)
@@ -179,6 +165,14 @@ export class ChannelStore {
         SET body = json_set(channel_inbox.body, '$.own', json('true')), acknowledged = 1
       WHERE excluded.acknowledged = 1 AND channel_inbox.acknowledged = 0`)
       .run(channel, conversationId, messageId, kind, revision, JSON.stringify(stored), receivedAt, Date.now(), Number(own));
+    // History can arrive without a type before the live event. Enrich without redelivering.
+    if (message.conversationType && (inserted.changes === 0 || own)) {
+      this.#db.prepare(`UPDATE channel_inbox SET body = json_set(body, '$.conversationType', ?)
+        WHERE channel=? AND conversation_id=? AND message_id=? AND kind=? AND revision=?
+          AND (json_extract(body, '$.conversationType') IS NULL
+            OR (json_extract(body, '$.conversationType') = 'chat' AND ? = 'chat-room'))`)
+        .run(message.conversationType, channel, conversationId, messageId, kind, revision, message.conversationType);
+    }
     if (kind === "recall") this.#db.prepare("UPDATE channel_receipt SET body = json_set(body, '$.state', 'recalled') " +
       "WHERE json_extract(body, '$.channel') = ? AND json_extract(body, '$.conversationId') = ? " +
       "AND json_extract(body, '$.messageId') = ? AND json_extract(body, '$.state') IN ('sent', 'recall-unknown')")
@@ -262,8 +256,11 @@ export class ChannelStore {
   }
 
   conversationType(channel: string, conversationId: string) {
-    const row = this.#db.prepare("SELECT type FROM channel_conversation_type WHERE channel=? AND conversation_id=?")
-      .get(channel, conversationId) as { type: "chat" | "chat-room" } | undefined;
+    // Conflicting evidence must not make a group eligible for private delivery.
+    const row = this.#db.prepare(`SELECT json_extract(body, '$.conversationType') AS type
+      FROM channel_inbox WHERE channel=? AND conversation_id=? AND type IN ('chat', 'chat-room')
+      ORDER BY type = 'chat-room' DESC LIMIT 1`).get(channel, conversationId) as
+      { type: "chat" | "chat-room" } | undefined;
     return row?.type;
   }
 

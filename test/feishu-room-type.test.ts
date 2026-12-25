@@ -52,6 +52,12 @@ test("conflicting replay cannot turn a known Feishu group into a private chat", 
     { ...message, origin: "history", conversationType: "chat" }
   ]), 0);
   assert.equal(store.conversationType("feishu", "oc_same"), "chat-room");
+  store.receive({ ...message, messageId: "another", conversationType: "chat" });
+  assert.equal(store.conversationType("feishu", "oc_same"), "chat-room");
+  const direct = { ...message, conversationId: "oc_conflict", conversationType: "chat" } as const;
+  assert.equal(store.receive(direct), true);
+  assert.equal(store.receive({ ...direct, conversationType: "chat-room" }), false);
+  assert.equal(store.conversationType("feishu", "oc_conflict"), "chat-room");
   assert.equal(store.conversationType("dingtalk", "oc_same"), undefined);
 });
 
