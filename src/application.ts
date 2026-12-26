@@ -2098,7 +2098,7 @@ export class CCApplication {
       senderId:entry.message.senderId,
       senderName:entry.message.senderName,
       conversationId:entry.message.conversationId,
-      privateConversation:entry.message.privateConversation === true,
+      ...this.#audience(source, entry.message),
       fromChannelAccount:entry.message.fromChannelAccount === true,
       own:entry.message.own === true,
       verifiedInbound:entry.message.verifiedInbound === true,
@@ -3060,6 +3060,13 @@ export class CCApplication {
   }
 
 
+  #audience({channel, conversationId}: Pick<SourceRef,"channel" | "conversationId">, message?: InboundMessage) {
+    const conversationType = channel === "feishu" ? this.channels.conversationType(channel, conversationId)
+      : message?.conversationType ?? (message?.privateConversation ? "chat" : undefined);
+    return { conversationType: conversationType ?? "unknown",
+      privateConversation: conversationType === undefined ? null : conversationType === "chat" };
+  }
+
   #deliveryFacts(task: Task, extra?: SourceRef) {
     const rooms = new Map<string, object>();
     for (const ref of [...task.sources, ...(extra ? [extra] : [])]) {
@@ -3068,6 +3075,7 @@ export class CCApplication {
       if (!entry || entry.disposition) continue;
       const {senderName, senderId} = entry.message;
       rooms.set(JSON.stringify([channel,conversationId,senderId]), {channel, conversationId, senderName, senderId,
+        ...this.#audience(ref, entry.message),
         ...(this.channels.isReceiveOnly(channel) && {receiveOnly:true}), ...(this.channels.isLocalOnly(channel) && {localOnly:true}), fileTarget: this.#fileTarget(entry) ?? "unconfirmed"});
     }
     return ["Conversation facts: " + JSON.stringify([...rooms.values()])];
@@ -3236,7 +3244,7 @@ export class CCApplication {
     if (configured?.startsWith("[")) {
       const [channel, room, privateRoom] = JSON.parse(configured) as [string,string,boolean];
       channelId = channel; conversationId = room;
-      privateConversation = channel === "feishu" ? this.channels.conversationType(channel, room) === "chat" : privateRoom;
+      privateConversation = channel === "feishu" ? this.#audience({channel, conversationId:room}).privateConversation === true : privateRoom;
     }
     return { channelId: channelId && channels.includes(channelId) ? channelId : null, channels,
       ...(conversationId && { conversationId, privateConversation }) };
@@ -3262,28 +3270,31 @@ export class CCApplication {
       const destination = this.#leadDestination(task,destinationRoute)?.source;
       if (!destination) return;
       const {channel,conversationId} = destination;
-      if (!request.recipientRef && !request.recipientName && !request.privateOnly) return {channel,conversationId};
+      const audience = request.privateOnly ? this.#audience(destination,
+        this.channels.store.message(channel, conversationId, destination.messageId, true)?.message) : undefined;
+      if (audience?.conversationType === "chat-room") return;
+      // Unknown rooms need a verified private address matching the exact selected conversation.
+      const needsPrivateAddress = audience?.privateConversation === null;
+      if (!request.recipientRef && !request.recipientName && !needsPrivateAddress) return {channel,conversationId};
       // The conversation is already selected by Lead. Resolve only the recipient
       // within that conversation, not another route in the source task.
       const ref = typeof request.recipientRef === "string" ? undefined : request.recipientRef;
       const directRecipientId = typeof request.recipientRef === "string" ? request.recipientRef.trim() : undefined;
-      // The Lead has already selected the exact conversation.  Use an explicit
-      // provider id as-is instead of resolving the person again through the
-      // original task conversation.
-      if (directRecipientId) return {channel,conversationId,recipientId:directRecipientId};
       const observed = ref && this.#observedRecipient(ref);
-      if (ref?.channel === channel && ref.conversationId === conversationId && observed?.senderId)
-        return {channel,conversationId,recipientId:observed.senderId};
+      const explicitId = directRecipientId || (ref?.channel === channel && ref.conversationId === conversationId
+        ? observed?.senderId : undefined);
+      if (explicitId && !needsPrivateAddress) return {channel,conversationId,recipientId:explicitId};
       const name = (request.recipientName ?? observed?.senderName)?.normalize("NFKC").trim();
-      const peerId = ref?.channel === channel ? observed?.senderId : undefined;
-      const people = new Set(this.channels.store.conversationMessages(channel,conversationId,0,100).items
+      const peerId = explicitId ?? (ref?.channel === channel ? observed?.senderId : undefined);
+      const people = this.channels.store.conversationMessages(channel,conversationId,0,100).items
         .filter(({message,disposition}) => !disposition && !message.own && !message.fromChannelAccount && message.senderId?.trim() &&
-          (peerId ? message.senderId === peerId : name && message.senderName?.normalize("NFKC").trim() === name))
-        .map(({message}) => message.senderId!));
-      const recipientId = people.size === 1 ? people.values().next().value : undefined;
-      if (recipientId && !request.privateOnly) return {channel,conversationId,recipientId};
+          (peerId ? message.senderId === peerId : name && message.senderName?.normalize("NFKC").trim() === name));
+      const ids = new Set(people.map(({message}) => message.senderId));
+      const recipientId = explicitId ?? (ids.size === 1 ? ids.values().next().value : undefined);
+      if (recipientId && !needsPrivateAddress) return {channel,conversationId,recipientId};
+      const lookupName = name || (explicitId && people.find(({message}) => message.senderName)?.message.senderName);
       const recipient = (recipientId ? this.channels.privateRecipient(channel,recipientId,conversationId) : undefined) ??
-        (name ? await this.channels.resolveDirectAssistanceRecipient(channel,name,recipientId ?? peerId).catch(() => undefined) : undefined);
+        (lookupName ? await this.channels.resolveDirectAssistanceRecipient(channel,lookupName,recipientId ?? peerId).catch(() => undefined) : undefined);
       return recipient?.conversationId === conversationId ? recipient : undefined;
     }
     const store = this.channels.store;
@@ -3477,7 +3488,7 @@ export class CCApplication {
             "If asking, return assist with the exact final body in assistance.text (no deadline in the body), what you will do next, and one ISO reply deadline; the host sends. " +
             "If the task already has the answer or you need clarification before asking, return reply with a short explanation for the requester, and do not contact anyone. " + assistanceContentGuide,
           message: entry.message.text,
-          currentFacts: [describe(task),
+          currentFacts: [describe(task), ...this.#deliveryFacts(task,source),
             "Recipient selected from this request: " + JSON.stringify({ name: routing.recipientName, ref: routing.recipientRef })],
           citations: [requestReference(entry)],
           history: [...this.#sourceHistory(entry), ...await this.#readMissingQuote(entry)],
@@ -5098,6 +5109,7 @@ export class CCApplication {
     const linkedTask = task ?? (priorTaskId ? this.ledger.task(priorTaskId) : undefined);
     const original = linkedTask?.source && inConversation(linkedTask.source, source)
       ? this.channels.store.message(linkedTask.source.channel, linkedTask.source.conversationId, linkedTask.source.messageId, true) : undefined;
+    const audience = this.#audience(source, active?.message);
     const [quotedHistory, visuals] = active
       ? await Promise.all([this.#readMissingQuote(active), this.#reviewImages(active)])
       : [[], {images:[], imageReferences:[], unavailable:[]}];
@@ -5110,7 +5122,7 @@ export class CCApplication {
       citations: active ? [requestReference(active)] : [],
       evidence: [
         "Intended reply conversation: " + JSON.stringify({channel:source.channel, conversationId:source.conversationId,
-          private:active?.message.privateConversation}),
+          conversationType:audience.conversationType, private:audience.privateConversation}),
         ...(linkedTask ? ["Current linked task and recorded receipts: " + this.#controlEvidence(linkedTask, source, !!active, !!quote)] : []),
         ...(quote ? this.#outboundEvidence(quote, quote.messageId) : [])
       ]
