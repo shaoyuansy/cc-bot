@@ -10,8 +10,13 @@ import { formatTurn, peerThinkingContext } from "./turn.ts";
 import type { Turn } from "./turn.ts";
 import { nativePeerBodies, nativePeerMembers } from "./native-peer.ts";
 
+export type TeamModelOption = Pick<SessionOptions,"env"|"model"|"effort"> & {
+  id:string; provider:string; label:string; description?:string; input:("text"|"image")[]|null; contextWindow:number|null; reasoningEfforts:string[]|null;
+};
+
 export type RoleRunOptions = Omit<SessionOptions, "input"> & {
   teamLead?: boolean;
+  teamModels?: readonly TeamModelOption[];
   thinkMember?: { address:string; task:string; resume?:string; context:Turn; guidance?:string; onSession:(sessionId:string)=>void };
   onLeadInput?: (id:string)=>void;
   onLeadWaiting?: (waiting:boolean)=>void;
@@ -125,7 +130,7 @@ async function namedPeerReady(session: ReturnType<typeof openConversation>["sess
     options.abortController?.signal.throwIfAborted();
     try {
       const entry = JSON.parse(await readFile(path, "utf8"));
-      if (entry?.pid === init.pid && entry.name === name && entry.messagingSocketPath) return init;
+      if (entry?.pid === init.pid && entry.name === name && typeof entry.messagingSocketPath === "string" && entry.messagingSocketPath) return "uds:" + entry.messagingSocketPath;
     } catch (error) {
       // SDK 就地刷新注册文件，创建和改名期间可能暂时缺失或只写入了部分 JSON。
       if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -144,33 +149,50 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
   const lead = options.teamLead && options.sessionName;
   if (lead) {
     const prefix = "cc-member-" + randomUUID().slice(0, 12) + "-";
+    const memberAddresses = new Map<string,string>();
+    const teamModels = options.thinkingPeer ? [] : options.teamModels??[];
+    const profileFor = (name:string) => teamModels.find(p=>name.slice(prefix.length).endsWith("--"+p.id));
+    let leadPeerAddress: string | undefined;
     const prepare = async (sessionName: string) => {
       const { workspace, dataDir, model, effort, env, abortController, resources } = options;
+      const selected = profileFor(sessionName);
       const member = openConversation({
-        role:"work", workspace, dataDir, model, effort, env, abortController, resources, sessionName,
+        role:"work", workspace, dataDir, model, effort, env, ...(selected&&{model:selected.model,effort:selected.effort,env:selected.env}), abortController, resources, sessionName,
         guidance: "You are an independent team member assigned only to " + lead +
-          ". Accept only this Lead's scoped assignments. Return evidence or blockers to it via SendMessage. Do not contact other sessions, perform external actions, review outward replies or delegate further."
+          ". Your address is " + sessionName + "; members of this Team use addresses beginning with " + prefix +
+          ". Accept this Lead's scoped assignments and keep responsibility for your part. " +
+          (options.thinkingPeer ? "Your assignment supports Think's independent advice: investigate the scoped question, challenge assumptions and return useful analysis or evidence, rather than carrying out the underlying business task. " : "") +
+          "When actual dependencies require cooperation, use native ListAgents to discover existing members of this Team and SendMessage to collaborate with them directly. Share only a new fact, decision, request or correction that advances the work; do not repeat known information or ask for redundant confirmation. A one-way fact does not require a reply. Keep working on your own goal, and once it is achieved, send the verified outcome directly to the Lead; send matters requiring the Lead's decision directly as well. Do not contact sessions outside this Team, perform external actions, review outward replies or delegate further."
       });
       members.push(member);
       drains.push((async () => {
-        const replyCalls=new Set<string>();
-        let replied=false;
+        const peerCalls=new Set<string>();
+        let sentPeerMessage=false;
         for await (const event of member.session) {
           if (event.type === "user" && event.origin?.kind === "peer") {
-            replyCalls.clear();replied=false;
+            // A teammate may wake a member whose earlier assignment has already
+            // finished. Track this actual native turn, just like a Lead assignment.
+            // No reservation is made merely because a peer attempted a send.
+            if (![...assigned.values()].includes(sessionName) && nativePeerMembers(event.origin).some(peer=>
+              !!peer.name && memberStarts.has(peer.name) || !!peer.from && memberAddresses.has(peer.from)))
+              assigned.set(event.uuid ?? randomUUID(),sessionName);
+            peerCalls.clear();sentPeerMessage=false;
           }
           if(event.type==="assistant" && !event.parent_tool_use_id)
-            for(const block of event.message.content) if(block.type==="tool_use" && block.name==="SendMessage" &&
-              (block.input as {to?:string}).to===lead) replyCalls.add(block.id);
+            for(const block of event.message.content) if(block.type==="tool_use" && block.name==="SendMessage") {
+              const to=(block.input as {to?:string}).to;
+              if(to===lead || to && (to===leadPeerAddress || memberStarts.has(to) || memberAddresses.has(to))) peerCalls.add(block.id);
+            }
           if(event.type==="user" && Array.isArray(event.message.content) &&
             (event.tool_use_result as {success?:boolean}|undefined)?.success===true)
-            for(const block of event.message.content) if(block.type==="tool_result" && !block.is_error && replyCalls.has(block.tool_use_id)) replied=true;
+            for(const block of event.message.content) if(block.type==="tool_result" && !block.is_error && peerCalls.has(block.tool_use_id)) sentPeerMessage=true;
           if (event.type === "result") {
             if (event.subtype !== "success" || event.is_error)
               throw new RoleRunError("team-member-failed", undefined, sessionId);
-            // If the member genuinely finished without returning a message, there is
-            // no native reply to await. Preserve the Lead's result; do not invent one.
-            if(!replied) {
+            // A confirmed same-Team handoff can wake the member with a dependency's
+            // result later; yielding the native turn does not finish its assignment.
+            // Preserve the existing no-message completion path when no such handoff occurred.
+            if(!sentPeerMessage) {
               for(const [id,name] of assigned) if(name===sessionName) assigned.delete(id);
               const turn=pending;
               if(turn?.memberResult && !assigned.size && !turn.dependencies.size && !turn.nativeWakePending?.size && !turn.supplements?.size) {
@@ -186,23 +208,28 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
         if (!closed && !abortController?.signal.aborted) end(error instanceof RoleRunError ? error : new RoleRunError("team-member-failed", undefined, sessionId));
         member.close();
       }));
-      await namedPeerReady(member.session, options, sessionName);
+      memberAddresses.set(await namedPeerReady(member.session, options, sessionName),sessionName);
+      leadPeerAddress ??= await namedPeerReady(handle.session, options, lead);
     };
     options = { ...options, guidance: [options.guidance,
+      ...(options.thinkingPeer ? [] : ["当前 Thread 内委派成员时，先识别完成整体目标所需的能力及相互依赖，确定跨成员共用的设计决策、接口约定及共同验收事实。沿能力边界分派可独立交付和验收的 Goal，确认成员的工作可以在这些约定下真实独立推进；成员负责完整实现和自验，不默认按开发、测试、文档等阶段拆分，也不要把操作步骤当 Goal。不要为拆而拆：如果分开反而造成高度耦合，就保持一个 Goal。根据实际成果动态调整，跨边界决策由 Lead 协调，成员自行决定范围内的实现细节，依赖通过 Team 直接沟通。"]),
       "Your own address is " + lead + ". Choose how many independent members you need, including none. " +
       "To enlist one, use SendMessage with a new name starting with " + prefix +
       " followed by a short role label (1-32 lowercase letters, digits or hyphens). The first assignment starts that session. " +
-      "ListAgents only discovers sessions. Reuse the same name for follow-ups and add members as needed. " +
+      "ListAgents only discovers sessions. Reuse the same name for follow-ups and add members as needed. Members may cooperate directly within this Team when their work has dependencies; collect their verified outcomes and decisions that need your involvement, rather than relaying every exchange. " +
       "If a send explicitly failed, confirm availability with ListAgents before retrying. Never replay an uncertain assignment. " +
-      "Wait for each member's evidence before assigning it more work. Sessions close with this turn."
+      "Wait for each member's evidence before assigning it more work. Sessions close with this turn.",
+      ...(teamModels.length ? ["Select an available model profile for each new Team member when its capabilities fit the assigned goal. For a member using a configured profile, use the exact native address "+prefix+"<short-role>--<profile-id>, for example "+prefix+"worker--"+teamModels[0]!.id+". Keep the combined role label, separator and profile ID within 32 characters. A name without a profile uses your own model. Reuse the exact same address after creation; the member retains its original model and reasoning effort. The message body is only the assignment. Evaluate the known capability facts and the operator description, rather than inferring unsupported capabilities just from a name. Null capability fields are unknown; reasoningEffort is the selected setting, not evidence that the model supports it. Available Team model profiles: "+JSON.stringify(teamModels.map(({id,provider,label,model,effort,description,input,contextWindow,reasoningEfforts})=>({id,provider,label,model,reasoningEffort:effort??"model-default",description,input,contextWindow,reasoningEfforts})))+"." ]:[])
     ].join("\n"), hooks:{ ...options.hooks, PreToolUse:[...(options.hooks?.PreToolUse ?? []),
       { matcher:"^SendMessage$", hooks:[async event => {
         if (event.hook_event_name !== "PreToolUse" || event.agent_id || closed) return {};
         const {to} = event.tool_input as {to?:unknown};
-        if (typeof to !== "string" || !to.startsWith(prefix)) return {};
-        const name = to.split(" ")[0]!;
+        if (typeof to !== "string" || !to.startsWith(prefix) && !memberAddresses.has(to)) return {};
+        const name = memberAddresses.get(to) ?? to.split(" ")[0]!;
         if (!/^[a-z0-9-]{1,32}$/.test(name.slice(prefix.length)))
           return {decision:"block",reason:"Use a short lowercase role label after your team prefix."};
+        if (teamModels.length && name.slice(prefix.length).includes("--") && !profileFor(name))
+          return {decision:"block",reason:"The selected Team model profile is not configured; use a profile from the supplied list."};
         if (!memberStarts.has(name)) memberStarts.set(name, prepare(name));
         await memberStarts.get(name);
         assigned.set(event.tool_use_id, name);
@@ -210,48 +237,99 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
       }] }
     ] } };
   }
-  // Think is a fixed, task-linked native peer. Opening a connection is transport,
-  // not an approval step: the Lead decides when to ask and which findings matter.
+  // Think is an optional advisor, not a task decision gate. Once consulted,
+  // reuse the native member lifecycle until its actual work and advice return.
   const think = options.thinkMember;
   const leadAddress = options.sessionName;
+  let thinkPeerAddress: string | undefined;
+  let thinkLeadAddress: string | undefined;
+  let thinkIdle = false;
+  let thinkRequests = 0;
+  let thinkAdviceSent = 0;
+  let thinkAdviceReceived = 0;
+  const isThink = (member: {name?:string;from?:string}) => !!think &&
+    (member.name===think.address || !!thinkPeerAddress && member.from===thinkPeerAddress);
+  const releaseThink = (failed = false) => {
+    if (!think) return;
+    const requests = [...assigned].filter(([,name])=>name===think.address);
+    if (!failed && (!thinkIdle || thinkRequests<requests.length || thinkAdviceReceived<thinkAdviceSent)) return;
+    for(const [id] of requests) assigned.delete(id);
+    thinkRequests=thinkAdviceSent=thinkAdviceReceived=0;
+    const turn=pending;
+    if(turn?.memberResult && !assigned.size && !turn.dependencies.size && !turn.nativeWakePending?.size && !turn.supplements?.size) {
+      take();
+      turn.resolve(turn.memberResult);
+    }
+  };
+  const advisors: ReturnType<typeof openRoleRunner>[] = [];
   if (think && leadAddress) {
     let started: Promise<void> | undefined;
     const prepareThink = async () => {
       const { workspace, dataDir, model, effort, env, abortController, resources } = options;
-      const member = openConversation({
-        role:"work", thinkingPeer:true, workspace, dataDir, model, effort, env, abortController, resources,
+      thinkLeadAddress=await namedPeerReady(handle.session, options, leadAddress);
+      const member = openRoleRunner({
+        role:"work", thinkingPeer:true, teamLead:true, workspace, dataDir, model, effort, env, abortController, resources,
         sessionName:think.address, resume:think.resume,
         guidance: ["Task Thread: " + think.task + ". Your current Lead address is " + leadAddress + ".",
           think.guidance].filter(Boolean).join("\n")
       });
-      members.push(member);
-      drains.push((async () => {
-        for await (const event of member.session) {
-          if (event.type === "system" && event.subtype === "init") {
-            think.resume=event.session_id;
-            think.onSession(event.session_id);
-          }
+      advisors.push(member);
+      const calls=new Set<string>();
+      const observeThink: Observer = event => {
+        if (event.type === "system" && event.subtype === "init") {
+          think.resume=event.session_id;
+          think.onSession(event.session_id);
         }
-      })().catch(() => {}).finally(() => {
-        member.close();
+        if(event.type==="user" && event.origin?.kind==="peer") {
+          thinkRequests+=nativePeerMembers(event.origin).filter(p=>p.name===leadAddress || p.from===thinkLeadAddress).length;
+          thinkIdle=false;
+        }
+        if(event.type==="assistant" && !event.parent_tool_use_id)
+          for(const block of event.message.content) if(block.type==="tool_use" && block.name==="SendMessage") {
+            const to=(block.input as {to?:string}).to;
+            if(to===leadAddress || to===thinkLeadAddress) calls.add(block.id);
+          }
+        if(event.type==="user" && Array.isArray(event.message.content))
+          for(const block of event.message.content) if(block.type==="tool_result" && calls.delete(block.tool_use_id) && !block.is_error &&
+            (event.tool_use_result as {success?:boolean}|undefined)?.success===true) thinkAdviceSent++;
+      };
+      // No second host message: the existing native peer receiver waits for the
+      // real consultation. Its team handling is the same as the Lead's.
+      let ready!:()=>void;
+      const listening=new Promise<void>(resolve=>{ready=resolve;});
+      drains.push((async () => {
+        while(!closed && !member.isClosed()) {
+          await member.receivePeer([],async()=>{ready();},observeThink);
+          thinkIdle=true;
+          releaseThink();
+        }
+      })().catch(() => {}).finally(async () => {
+        ready();
         started=undefined;
+        thinkPeerAddress=undefined;
+        releaseThink(true);
+        await member.close();
       }));
-      try { await namedPeerReady(member.session, options, think.address); }
-      catch (error) { member.close(); throw error; }
+      try {
+        thinkPeerAddress=await member.peerAddress();
+        await listening;
+      } catch (error) { await member.close(); throw error; }
     };
     options = { ...options, guidance: [options.guidance,
       "Think is your fixed independent thinking member in this Thread at " + think.address + ". " +
-      "Consult Think by native SendMessage when deeper understanding of a request or its consequences would help, including requests that appear clear. The first message opens or resumes its session. " +
-      "Ask early when useful and continue independent, well-understood work while Think investigates. Discuss findings and follow-up questions with the same Think. Consider its evidence and alternatives before making decisions that depend on them. " +
-      "You own the decision: whether to change the plan, ask the requester, mention a concern, or proceed. Think is not an approval or mandatory step."
+      "Consult Think by native SendMessage when a problem would benefit from deeper independent thought. Give your objective, understanding, relevant facts and open questions, not just a request to repeat a lookup. " +
+      "Ask early when useful and continue independently achievable work while Think investigates. Discuss significant findings and follow-up questions with the same Think. Consider its evidence and alternatives when making decisions that depend on them. " +
+      "You own the decision: whether to change the plan, ask the requester, mention a concern, or proceed. Think is an advisor, not an approval or mandatory step."
     ].join("\n"), hooks: {...options.hooks, PreToolUse:[...(options.hooks?.PreToolUse ?? []),
       {matcher:"^SendMessage$",hooks:[async event=>{
         if (event.hook_event_name!=="PreToolUse" || event.agent_id || closed) return {};
         const packet=event.tool_input as {to?:string;message?:string};
-        if (packet.to!==think.address) return {};
+        if (packet.to!==think.address && (!thinkPeerAddress || packet.to!==thinkPeerAddress)) return {};
         const first=!started;
         started ??= prepareThink();
         try { await started; } catch { started=undefined; return {}; }
+        if(closed || !thinkPeerAddress) return {};
+        assigned.set(event.tool_use_id,think.address);
         if (!first) return {};
         // Preserve the Lead's message and attach the original task input as data.
         return {hookSpecificOutput:{hookEventName:"PreToolUse",updatedInput:{
@@ -335,9 +413,22 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
           const receipt = event.tool_use_result;
           const failed = receipt && typeof receipt === "object" && "success" in receipt && receipt.success === false;
           if (Array.isArray(event.message.content)) for (const block of event.message.content)
-            if (block.type === "tool_result" && (block.is_error || failed)) assigned.delete(block.tool_use_id);
+            if (block.type === "tool_result" && (block.is_error || failed)) {
+              const failedThink=!!think && assigned.get(block.tool_use_id)===think.address;
+              assigned.delete(block.tool_use_id);
+              if(failedThink) releaseThink();
+            }
+          if (event.origin?.kind === "peer") {
+            const thinkMessages=nativePeerMembers(event.origin).filter(isThink).length;
+            if(thinkMessages) {
+              thinkAdviceReceived+=thinkMessages;
+              turn.memberResult=undefined;
+              options.onLeadInput?.(event.uuid ?? think!.address);
+              releaseThink();
+            }
+          }
           if (event.origin?.kind === "peer") for (const [id,name] of assigned)
-            if (nativePeerMembers(event.origin).some(member=>member.name === name)) {
+            if (name!==think?.address && nativePeerMembers(event.origin).some(member=>member.name === name)) {
               assigned.delete(id);
               turn.memberResult=undefined;
               options.onLeadInput?.(event.uuid ?? id);
@@ -517,6 +608,7 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
       ));
     } finally {
       for (const member of members) member.close();
+      await Promise.all(advisors.map(member=>member.close()));
       await Promise.all(drains);
       clearTimeout(standaloneDrain);
     }
@@ -620,6 +712,7 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
       });
     },
     initialization: () => handle.session.initializationResult(),
+    peerAddress: ():Promise<string> => namedPeerReady(handle.session,options,options.sessionName!),
     isClosed: () => !!closed,
     completion: () => done,
     async close() {

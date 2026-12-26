@@ -58,7 +58,7 @@ node src/operators/channels.ts resume dingtalk
 
 ### 在控制台新增钉钉收信会话
 
-在「渠道 → 添加渠道 → 钉钉」可以用当前 Bot 已登录的 DWS 账号，按精确名称或钉钉开放 ID 添加群聊/私聊。按名称查询时不会自动选同名或近似结果；也可选择已能由该账号回读验证的自聊。新增只接收消息，不能开启外发授权；不改部署已配置的订阅及其发送权限。只从本次保存的时间起接收和补拉，不把保存前的历史投进 Router。
+在「渠道 → 添加渠道 → 钉钉」可以用当前 Bot 已登录的 DWS 账号，按精确名称或钉钉开放 ID 添加群聊/私聊。按名称查询时不会自动选同名或近似结果；也可选择已能由该账号回读验证的自聊。Web 控制台新增渠道默认只接收消息，外发授权按会话单独开启；部署中已有订阅及其发送权限不受新增流程影响。只从本次保存的时间起接收和补拉，不把保存前的历史投进 Router。
 
 保存后由当前实例启动订阅，不需重启。卡片以实际连接状态为准，保存成功不代表钉钉已连接。重复提交相同配置不会创建第二个监听。网页新增项持久化，在同一账号的服务重启后恢复；切换账号不会让旧的新增项接入新账号。暂不支持在网页更换订阅目标或删除订阅。
 
@@ -121,3 +121,7 @@ Feishu user messages can contain `image_key` (image) or `file_key` (file, audio,
 Use `type=image` for `image_key`; use `type=file` for `file_key`, including Feishu files, audio and video. This is the message-resource API, not the Drive `file_token` download API. The application must enable the bot and have the published message/resource permissions required by the tenant, including the `im:resource` scope for resource access, plus `im:message` or `im:message:readonly` to read the private message. A receive-event permission alone can deliver the message while still denying its image or file resource.
 
 The same adapter supports outbound Feishu files: it uploads with `POST /open-apis/im/v1/files`, then sends the returned `file_key` as a `file` message. Images use the corresponding image upload and `image` message flow.
+
+## 统一接入指导
+
+本文档保留运行时渠道参考；新增渠道应先遵守 [渠道接入指导](https://github.com/zzusp/cc-bot/blob/main/docs/channel-integration-guide.md) 中的单渠道单会话模型和验收清单。
