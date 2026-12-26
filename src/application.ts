@@ -3922,8 +3922,19 @@ export class CCApplication {
           throw error;
         });
       if (result && result.sessionId!==s.sessionId) throw new RoleRunError("settlement-session-mismatch");
-      if (result) this.ledger.leadResult(taskId,round,s.inputSeq,claim.claimed,result.output);
+      const accepted = result ? this.ledger.leadResult(taskId,round,s.inputSeq,claim.claimed,result.output) : false;
       this.ledger.checkLead(taskId,round,s.inputSeq,"returned");
+      if (result && !accepted) {
+        const latest = this.ledger.task(taskId);
+        if (latest?.settlement?.rejection === "Invalid follow-up or checkAt is not in the future.") {
+          // A malformed/stale follow-up is a model output error, not an unfinished
+          // business result. Keep the original task resumable and surface the
+          // concrete rejection once instead of consuming settlement attempts until
+          // the task is marked interrupted.
+          await this.#reportTaskBlockage(latest, claim.claimed, latest.settlement.rejection);
+          return;
+        }
+      }
     }
   }
 
@@ -3933,6 +3944,10 @@ export class CCApplication {
     for (const task of this.ledger.openSettlements()) {
       const s=task.settlement;
       if (!s || s.state!=="open" || s.requirement!==task.requirementEventId) continue;
+      // Do not replay a settlement rejected for an invalid model follow-up on
+      // every patrol. A later message can start a fresh input sequence and clear
+      // the rejection against the same task/Lead.
+      if (s.rejection === "Invalid follow-up or checkAt is not in the future." && !task.followUp) continue;
       const live=this.#liveWork.get(task.id);
       const ref="ledger-notice:"+s.roundId+":"+s.inputSeq;
       const pending=s.pending && this.ledger.receipt(s.pending.receiptId);
