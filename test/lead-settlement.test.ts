@@ -34,7 +34,7 @@ const close={decision:{kind:"quiet_close",reason:"核查已结束，无需再通
 const tool=(id:string,name:string,input:object)=>({type:"tool_use",id:"toolu_"+id,name,input});
 const answer=(id:string,input:object)=>tool(id,"StructuredOutput",input);
 
-for (const mode of ["external-wait","timer","peer","timeout","agent","premature","workflow","repair","exhaust","restart","orphaned-timer","unknown-reply","ordinary-reply"]) {
+for (const mode of ["external-wait","timer","peer","timeout","agent","premature","workflow","repair","exhaust","restart","orphaned-timer","unknown-reply","ordinary-reply","stale-follow-up"]) {
   test("Lead settlement "+mode,{timeout:80000},async t=>{
     let lead="",published=0,repairs=0,received=0,leaf=false;
     let continued="",partial=0,externalChecks=0,endingReviews=0,externalResume=false;
@@ -97,6 +97,8 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
         received++;
         return answer("second",timer(new Date(Date.now()+90000).toISOString()));
       }
+      if(mode==="stale-follow-up" && last.includes("Ledger notice"))
+        return answer("stale-follow-up",timer(new Date(Date.now()-1000).toISOString()));
       if (mode==="ordinary-reply") {
         if (last.includes("Ledger notice")) {
           assert.match(last,/no confirmed, independently approved final delivery for this round/i);
@@ -343,6 +345,24 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
           await app.waitForWork();
           assert.equal(initial.sessions.work,row()?.sessions.work);
           assert.equal(await app.patrol(at),undefined);
+        }
+        if(mode==="stale-follow-up"){
+          const initial=row()!;
+          assert.equal(initial.settlement?.state,"passed");
+          const at=initial.followUp!.plan.checkAt;
+          await app.patrol(at);
+          await app.waitForWork();
+          const current=row()!;
+          assert.equal(current.settlement?.rejection,"Invalid follow-up or checkAt is not in the future.");
+          assert.equal(current.settlement?.attempts,1);
+          assert.equal(current.settlement?.state,"open");
+          assert.equal(current.interruption,undefined);
+          app.dispatchPatrol(new Date().toISOString());
+          await app.waitForWork();
+          assert.equal(row()?.settlement?.attempts,1);
+          assert.equal(row()?.interruption,undefined);
+          assert.equal(row()?.phase,"running");
+          return;
         }
       }
       const task=row()!;
