@@ -1,5 +1,6 @@
 import type { FeishuChannel } from "./feishu.ts";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import type { AttachmentReceipt, ControlLookup, ControlLookupResult, DeliveryReceipt, InboxEntry, InboundMessage, MessageCorrection } from "./types.ts";
 
 export type RouterReplyRecovery = { draft: string; finding: string; taskId?: string };
@@ -168,7 +169,17 @@ export class ChannelStore {
 
   receive(message: InboundMessage, receivedAt = Date.now(), archiveOnly = false): boolean {
     const own = message.own === true || (message.kind !== "reaction" && this.ownMessage(message));
-    const { channel, conversationId, messageId, kind, revision } = message;
+    const { channel, conversationId, messageId, kind } = message;
+    // Feishu can mark an unchanged mention as updated in history. Reuse the current
+    // revision so normal deduplication keeps the original queue position and handoff.
+    if (kind === "message" && message.revision !== "original" && this.feishu?.matches(channel,conversationId)) {
+      const prior = this.message(channel,conversationId,messageId)?.message;
+      if (prior && prior.revision !== message.revision && prior.senderId === message.senderId &&
+          prior.text === message.text && prior.replyTo === message.replyTo &&
+          isDeepStrictEqual(prior.mentions,message.mentions) && isDeepStrictEqual(prior.attachments,message.attachments))
+        message = {...message,revision:prior.revision};
+    }
+    const {revision} = message;
     if (this.feishu?.binding(channel) === conversationId) {
       const peer = this.feishu.originalId(conversationId);
       if (this.#db.prepare(`SELECT 1 FROM channel_inbox WHERE channel='feishu' AND conversation_id IN (?,?)

@@ -664,3 +664,38 @@ test("Feishu first inbound after deletion resolves the address without restoring
   assert.equal(adapter.allowsOutboundConversation("oc_dm"),false);
   assert.equal(channels.store.pendingCount(),0);
 });
+
+test("Feishu recovery ignores metadata-only updates without losing queued originals or later real edits",async t=>{
+  const {adapter,channels,provider}=await fixture(t,["oc_a"]);
+  const store=channels.store,channel="feishu-oc_a",at=Date.now()-10000;
+  const row={chat_id:"oc_a",create_time:String(at),msg_type:"text",mentions:[{id:"ou_bot"}],
+    sender:{id:"ou_person",sender_type:"user"},body:{content:'{"text":"@_user_1 hello"}'}};
+  const push=async (message_id:string)=>adapter.handleEvent({event_type:"im.message.receive_v1"},{
+    message:{...row,message_id,chat_type:"group",mentions:[{id:{open_id:"ou_bot"}}]},
+    sender:{sender_type:"user",sender_id:{open_id:"ou_person"}}
+  },msg=>{channels.receive(msg);});
+  await push("done");
+  const done=channels.nextBatch(1)[0]!;
+  channels.acknowledge([done.sequence]);
+  store.pauseIntake(channel);
+  await push("queued");
+  const queued=store.message(channel,"oc_a","queued")!;
+  const updated=(message_id:string,dt:number)=>({...row,message_id,updated:true,update_time:String(at+dt)});
+  provider.pages.push({items:[updated("done",111),updated("queued",113)]});
+  store.recovered(channel,"oc_a",at-1,[]);
+  await channels.resumeIntake(channel,["oc_a"],at+1000);
+  assert.deepEqual(channels.nextBatch(10).map(e=>e.sequence),[queued.sequence]);
+  assert.equal(store.message(channel,"oc_a","done")?.sequence,done.sequence);
+  channels.acknowledge([queued.sequence]);
+  for(const [dt,content,expected] of [[2000,"changed",1],[3000,"changed",0],[4000,"@_user_1 hello",1]] as const){
+    provider.pages.push({items:[{...updated("done",dt),body:{content:JSON.stringify({text:content})}}]});
+    const [edit]=await adapter.history("oc_a",at-1,at+dt+1);
+    assert.equal(Number(channels.receive(edit!)),expected);
+  }
+  assert.equal(store.message(channel,"oc_a","done")?.message.revision,String(at+4000));
+  const mention={...updated("done",5000),mentions:[{id:"ou_other"}]};
+  const file={...mention,update_time:String(at+6000),body:{content:'{"text":"@_user_1 hello","file_key":"file"}'}};
+  provider.pages.push({items:[mention,file,{...file,update_time:String(at+7000),parent_id:"quoted"}]});
+  const edits=await adapter.history("oc_a",at-1,at+8000);
+  assert.deepEqual(edits.map(m=>channels.receive(m)),[true,true,true]);
+});
