@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ChannelGateway } from "../src/channels/gateway.ts";
 import { ChannelStore } from "../src/channels/store.ts";
 import { configuredFeishu } from "../src/channels/config.ts";
 import { FeishuChannel } from "../src/channels/feishu.ts";
@@ -99,7 +100,9 @@ test("SDK frames fail on missing message keys but acknowledge durable duplicates
   const store = new ChannelStore(":memory:");
   t.after(() => store.close());
   const inserts = [];
-  const send = frameSender(t, configuredFeishu(ws).adapter, m => { inserts.push(store.receive(m)); });
+  const {adapter} = configuredFeishu({...ws, CC_FEISHU_RECOVERY_ROOMS:"room"});
+  const gateway = new ChannelGateway({store,adapters:[adapter]});
+  const send = frameSender(t, adapter, m => { inserts.push(gateway.receive(m)); });
   const receive = "im.message.receive_v1", recall = "im.message.recalled_v1";
   const message = { chat_id: "room", message_id: "m", content: '{"text":"hello"}' };
   const codes = [
@@ -111,6 +114,9 @@ test("SDK frames fail on missing message keys but acknowledge durable duplicates
   assert.deepEqual(inserts, [true, false, true, false]);
   assert.equal(store.isRecalled("feishu", "room", "m"), true);
   assert.deepEqual(codes, [500, 500, 200, 200, 200, 200]);
+  assert.equal(await send(receive, {message:{...message,chat_id:"oc_pending"}}),200);
+  assert.equal(inserts.at(-1),false);
+  assert.equal(store.conversationMessages("feishu","oc_pending",0,10).items.length,1);
 });
 
 test("reaction frames require the operator app ID in the body, independent of the recipient", async t => {

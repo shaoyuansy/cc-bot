@@ -30,13 +30,13 @@ export function configuredFeishu(env: NodeJS.ProcessEnv) {
   if (mode === "websocket" && !/^cli_[0-9a-fA-F]{16}$/.test(env.CC_FEISHU_APP_ID))
     throw new Error("Invalid CC_FEISHU_APP_ID");
   if (mode === "webhook" && !env.CC_FEISHU_VERIFICATION_TOKEN) return undefined;
+  const rooms = (env.CC_FEISHU_RECOVERY_ROOMS ?? "").split(",").map(room => room.trim()).filter(Boolean);
   const saved = feishuRooms(env.CC_BOT_DATA_DIR ?? "data", env.CC_FEISHU_APP_ID);
   const adapter = new FeishuChannel({
-    rooms: saved,
+    rooms: saved, deployedRooms: rooms,
     appId: env.CC_FEISHU_APP_ID, appSecret: env.CC_FEISHU_APP_SECRET,
     verificationToken: env.CC_FEISHU_VERIFICATION_TOKEN,
     encryptKey: env.CC_FEISHU_ENCRYPT_KEY, botOpenId: env.CC_FEISHU_BOT_ID
   });
-  const rooms = (env.CC_FEISHU_RECOVERY_ROOMS ?? "").split(",").map(room => room.trim()).filter(Boolean);
   return { adapter, rooms: [...new Set([...rooms, ...saved.rows().map(r => r.conversationId)])], websocket: mode === "websocket" };
 }

@@ -164,11 +164,11 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
   const feishu = adapters.find((a): a is FeishuChannel => a.id === "feishu" && a instanceof FeishuChannel);
   const feishuRoom = (id: string) => feishu?.rooms?.rows().find(r => r.conversationId === id);
   const roomType = (channel: string, id: string) => channel === webChannel ? "chat"
-    : channel === "feishu" ? channels.conversationType(channel, id) ?? "chat"
+    : channel === "feishu" ? channels.conversationType(channel, id)
     : configuredRooms(channel).find(room => room.id === id)?.type ?? (id.startsWith("cid") ? "chat-room" : "chat");
   const singleRoom = (channel: string) => adapters.find(adapter => adapter.id === channel)?.singleConversation;
-  const roomName = (channel: string, id: string) => (singleRoom(channel)?.id === id ? singleRoom(channel)?.name : undefined) || options.conversationName?.(channel, id) ||
-    (roomType(channel, id) === "chat-room" ? "未命名群聊" : "未命名单聊");
+  const roomName = (channel: string, id: string, type = roomType(channel, id)) => (singleRoom(channel)?.id === id ? singleRoom(channel)?.name : undefined) || options.conversationName?.(channel, id) ||
+    (type === "chat-room" ? "未命名群聊" : type === "chat" ? "未命名单聊" : "未命名会话");
   const decodeRoom = (value: string) => {
     try {
       const r: unknown = JSON.parse(value);
@@ -200,11 +200,13 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     return [...rooms].map(([id, { channel, conversationId, updatedAt }]) => {
       const subscribed = configuredRooms(channel).some(room => room.id === conversationId);
       const connection = options.conversationConnected?.(channel, conversationId);
+      const type = roomType(channel, conversationId);
       const managed = channel === "feishu" ? feishuRoom(conversationId) : undefined;
       const saved = channel === "dingtalk" ? options.dingtalkSubscriptions?.rows().find(row => row.subscription.conversationId === conversationId) : undefined;
-      return { id, channelId: channel, type: roomType(channel, conversationId), ...(channel === "feishu" && {feishuChatId:conversationId}),
-        ...(managed && {feishuChannelId: managed.channelId, writesAuthorized: managed.writesAuthorized}),
-        name: managed?.name || aliases[id] || managed?.channelId || saved?.name || roomName(channel, conversationId),
+      return { id, channelId: channel === "feishu" && subscribed ? managed?.channelId ?? "feishu-" + conversationId : channel,
+        type: type ?? "unknown", ...(channel === "feishu" && {feishuChatId:conversationId}),
+        ...(channel === "feishu" && !subscribed && {pendingSubscription:true}),
+        name: managed?.name || aliases[id] || managed?.channelId || saved?.name || roomName(channel, conversationId, type),
         customName: aliases[id] ?? null, updatedAt: updatedAt === undefined ? undefined : new Date(updatedAt).toISOString(),
         ...(subscribed && { subscriptionState: channels.store.intake(channel).paused ? "paused" : connection === true ? "ready" : connection === false ? "reconnecting" : "unknown" }) };
     });
@@ -238,7 +240,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       id: row.subscription.conversationId, type: row.conversationType
     })) ?? [])];
   };
-  const listChannels = async () => {
+  const listTransports = async () => {
     const custom = await names();
     return knownChannels.map(channelId => {
       const intake = channels.store.intake(channelId);
@@ -255,6 +257,21 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
           requestedPaused: intake.paused, state: issue ? "error" : intake.paused ? "paused" : web ? "unavailable" : "receiving",
           errorCode: issue ? "CHANNEL_HISTORY_RECOVERY_FAILED" : null } };
     });
+  };
+  const listChannels = async () => {
+    const transports = await listTransports();
+    const transport = transports.find(row => row.channelId === "feishu");
+    if (!transport || !feishu) return transports;
+    const aliases = await names();
+    const bindings = configuredRooms("feishu").map(({id}) => {
+      const saved = feishuRoom(id);
+      const destinationId = roomKey("feishu", id);
+      return {...transport, channelId: saved?.channelId ?? "feishu-" + id, destinationId, feishuChatId:id,
+        conversationType: channels.conversationType("feishu", id), writesAuthorized: feishu.allowsOutboundConversation(id),
+        name: saved?.name || aliases[destinationId] || saved?.channelId || id, editable: !!saved,
+        ingress: {...transport.ingress, available:false}};
+    });
+    return [...transports.filter(row => row !== transport), ...bindings];
   };
   const operator = options.env?.CC_BOT_CONSOLE_OPERATOR || "Operator";
   const taskAt = (id: string) => ledger.task(decodeURIComponent(id)) ?? webError(404, "TASK_NOT_FOUND");
@@ -340,6 +357,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
           return webError(400, "INVALID_ASSISTANCE_FALLBACK");
         const requested = "destinationId" in value ? value.destinationId : undefined;
         const room = typeof requested === "string" ? decodeRoom(requested) : undefined;
+        if (value.channelId === "feishu" && !room) return webError(422, "ASSISTANCE_FALLBACK_CHANNEL_UNAVAILABLE");
         if (requested !== undefined && (!room || room[0] !== value.channelId ||
             !(room[0] === webChannel && room[1] === webRoom) &&
             !configuredRooms(room[0]).some(item => item.id === room[1])))
@@ -352,16 +370,16 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         ...(channelId && conversationId && {destinationId:roomKey(channelId,conversationId),privateConversation})});
     }
     if (get && path === "/settings/channels") {
-      const rows = await listChannels();
+      const rows = await listTransports();
       return ok({ version: revisionOf(JSON.stringify(rows.map(x => x.channelId))),
         items: rows.map(x => ({ type: x.type, name: x.name, configurable: false, fields: null })),
         feishuAvailable: !!feishu?.rooms,
         dingtalkReceiveOnlyCreate: !!options.dingtalkSubscriptions,
         channels: rows.map(x => ({ type: x.type, channelId: x.channelId, enabled: x.enabled, editable: false, config: null })) });
     }
-    if (path === "/channels/feishu" && method === "POST" ||
+    if ((path === "/channels/feishu" || path === "/channels/feishu/groups") && method === "POST" ||
         /^\/channels\/feishu\/[a-zA-Z0-9._-]+$/.test(path) && (get || method === "PATCH"))
-      return configureFeishu(request, feishu, names, [...knownChannels, ...(options.dingtalkSubscriptions?.rows().map(r => r.channelId) ?? [])]);
+      return configureFeishu(request, feishu, [...knownChannels, ...(options.dingtalkSubscriptions?.rows().map(r => r.channelId) ?? [])]);
     if (method === "POST" && path === "/channels/dingtalk") {
       if (!options.dingtalkSubscriptions || !knownChannels.includes("dingtalk"))
         return webError(501, "DINGTALK_CHANNEL_CREATE_UNAVAILABLE");
@@ -453,7 +471,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         catch { ingressErrors.add(channel); }
       }
       return ok({ ok: true, changed, restartRequired: false, liveApplied: !ingressErrors.has(channel),
-        channel: (await listChannels()).find(x => x.channelId === channel) });
+        channel: (await listTransports()).find(x => x.channelId === channel) });
     }
     if (get && path === "/feedback") return ok({ target: "zzusp/cc-bot", model: null, submissionAvailable: false });
     if (method === "POST" && path === "/feedback/draft") {
@@ -529,7 +547,7 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     if (get && (path === "/chat" || path === "/recent-conversations")) {
       const rooms: {id: string; title: string; updatedAt: string; kind: "web" | "channel"}[] = [];
       if (path === "/recent-conversations") for (const room of await listRooms()) {
-        if (!room.updatedAt) continue;
+        if (!room.updatedAt || room.pendingSubscription) continue;
         rooms.push({ id: room.id, title: room.name, updatedAt: room.updatedAt, kind: "channel" });
       }
       const web = channels.store.conversationSummaries().find(x => x.channel === webChannel && x.conversationId === webRoom);

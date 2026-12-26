@@ -7,6 +7,7 @@ import type { feishuRooms } from "./feishu-subscriptions.ts";
 
 interface FeishuOptions {
   rooms?: ReturnType<typeof feishuRooms>;
+  deployedRooms?: readonly string[];
   id?: string;
   appId: string;
   appSecret: string;
@@ -86,8 +87,14 @@ export class FeishuChannel implements ChannelAdapter {
     return this.rooms?.rows().find(row => row.conversationId === id)?.conversationType;
   }
 
+  // One application transport delivers events for every chat. Match subscriptions by chat ID only.
+  subscribed(id: string) {
+    return !this.rooms || this.#options.deployedRooms?.includes(id) || this.rooms.rows().some(r => r.conversationId === id);
+  }
+
   allowsOutboundConversation(id: string) {
-    return this.rooms?.rows().find(row => row.conversationId === id)?.writesAuthorized ?? true;
+    return this.rooms?.rows().find(row => row.conversationId === id)?.writesAuthorized
+      ?? this.subscribed(id);
   }
 
   async chatType(id: string) {
@@ -95,21 +102,25 @@ export class FeishuChannel implements ChannelAdapter {
     return chat.chat_mode === "p2p" ? "chat" : chat.chat_mode === "group" || chat.chat_mode === "topic" ? "chat-room" : undefined;
   }
 
-  async groupIds(name: string) {
-    const matches = new Set<string>(), seen = new Set<string>();
+  async searchGroups(name: string) {
+    const matches = new Map<string, string>(), seen = new Set<string>();
     const signal = AbortSignal.timeout(12000);
     let cursor = "";
     do {
-      const query = new URLSearchParams({page_size:"100", ...(cursor && {page_token:cursor})});
-      const page = await this.#json("/im/v1/chats?" + query, {signal});
+      const query = new URLSearchParams({query:name, page_size:"50", ...(cursor && {page_token:cursor})});
+      const page = await this.#json("/im/v1/chats/search?" + query, {signal});
       if (!Array.isArray(page.items)) throw Error("Incomplete Feishu chat list");
-      for (const item of page.items) if (item.name === name && typeof item.chat_id === "string") matches.add(item.chat_id);
+      for (const item of page.items) {
+        if (item.chat_mode === "p2p" || (item.chat_status && item.chat_status !== "normal")) continue;
+        if (typeof item.name === "string" && typeof item.chat_id === "string" && /^oc_[\w-]+$/.test(item.chat_id))
+          matches.set(item.chat_id, item.name);
+      }
       if (!page.has_more) break;
       cursor = text(page.page_token) ?? "";
       if (!cursor || seen.has(cursor)) throw Error("Invalid Feishu pagination");
       seen.add(cursor);
     } while (cursor);
-    return matches;
+    return [...matches].map(([id, name]) => ({id, name}));
   }
 
   #normalize(message: unknown, senderValue?: unknown): InboundMessage | undefined {
@@ -297,6 +308,7 @@ export class FeishuChannel implements ChannelAdapter {
   }
 
   async history(conversationId: string, from: number, to: number): Promise<InboundMessage[]> {
+    if (!this.subscribed(conversationId)) return [];
     const output: InboundMessage[] = [];
     let cursor: string | undefined;
     do {
@@ -308,7 +320,7 @@ export class FeishuChannel implements ChannelAdapter {
       const result = await this.#json(`/im/v1/messages?${params}`);
       for (const source of Array.isArray(result.items) ? result.items : []) {
         const m = this.#normalize(source);
-        if (m && m.occurredAt >= from && m.occurredAt < to) output.push({ ...m, origin: "history" });
+        if (m?.conversationId === conversationId && m.occurredAt >= from && m.occurredAt < to) output.push({ ...m, origin: "history" });
       }
       const next = result.has_more === true ? text(result.page_token) : undefined;
       if (result.has_more === true && (!next || next === cursor)) throw new Error("Feishu history did not advance");

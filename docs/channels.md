@@ -6,6 +6,9 @@
 
 - **钉钉：** 使用已登录的官方 `dws` CLI。版本需要提供 `event consume --flatten`、`chat +chat-messages` 和发送回执查询。初始化 `DingTalkChannel` 时传入当前发送身份的 `selfSenderId`（openDingTalkId）、可选的 `profile`、`binary`，以及用于重启后单聊补拉的 `directPeers`（会话 ID → 对端 openDingTalkId）。`listen` 支持指定群、指定单聊、全部群或全部单聊。指定会话还可订阅撤回和表情回应。
 - **飞书：** 自建应用配置应用 ID 和 Secret，可选机器人 open ID。长连接模式设置 `CC_FEISHU_MODE=websocket`，不设置 `CC_FEISHU_WEBHOOK_PORT`，在飞书事件配置中选择长连接。官方 SDK 负责连接和重连，无需公网入口。默认 HTTP 回调模式另需事件 Verification Token 和监听端口，启用事件加密时传入 Encrypt Key。将原始回调正文和请求头交给 `FeishuChannel.webhook`，直接返回它给出的 HTTP 响应。两种模式均可订阅接收消息及撤回事件；需要接收表情时，可另外订阅 `im.message.reaction.created_v1` 和 `im.message.reaction.deleted_v1`，并允许应用按 ID 读取原消息所在会话。应用权限按需要开通查看、发送、撤回和下载。
+  - 同一应用复用一个事件入口，每个会话独立展示为渠道，按飞书会话 ID 绑定、授权和选择兜底。控制台支持粘贴会话 ID 或通过飞书群搜索选定群 ID。需允许应用读取群信息，搜索结果只包含机器人可见的群。
+  - `CC_FEISHU_RECOVERY_ROOMS` 中的会话按部署配置收发。网页保存的订阅按会话授权，二者重叠时优先采用网页授权。新增的网页渠道默认关闭外发。
+  - 升级前请检查现有飞书会话。未配置的会话进入「待收录渠道」，推送消息按原键存入收件箱，不交办、不外发。网页收录后沿用原历史，已存档的消息不会因重复推送而重新交办。
 - **本地调用：** `new ChannelStore(path)` 打开 SQLite，`new ChannelGateway({ store, adapters })` 组合已配置的渠道。关闭宿主时先停止入口，再调用 `store.close()`。不同账号配置为不同渠道 ID。
 
 ```ts

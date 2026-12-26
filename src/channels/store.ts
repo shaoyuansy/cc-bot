@@ -154,7 +154,7 @@ export class ChannelStore {
 
   close(): void { this.#db.close(); }
 
-  receive(message: InboundMessage, receivedAt = Date.now()): boolean {
+  receive(message: InboundMessage, receivedAt = Date.now(), archiveOnly = false): boolean {
     const own = message.own === true || (message.kind !== "reaction" && this.ownMessage(message));
     const { channel, conversationId, messageId, kind, revision } = message;
     const stored = own ? { ...message, own: true } : message;
@@ -163,8 +163,8 @@ export class ChannelStore {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (channel, conversation_id, message_id, kind, revision) DO UPDATE
         SET body = json_set(channel_inbox.body, '$.own', json('true')), acknowledged = 1
-      WHERE excluded.acknowledged = 1 AND channel_inbox.acknowledged = 0`)
-      .run(channel, conversationId, messageId, kind, revision, JSON.stringify(stored), receivedAt, Date.now(), Number(own));
+      WHERE json_extract(excluded.body, '$.own') = 1 AND channel_inbox.acknowledged = 0`)
+      .run(channel, conversationId, messageId, kind, revision, JSON.stringify(stored), receivedAt, Date.now(), Number(own || archiveOnly));
     // History can arrive without a type before the live event. Enrich without redelivering.
     if (message.conversationType && (inserted.changes === 0 || own)) {
       this.#db.prepare(`UPDATE channel_inbox SET body = json_set(body, '$.conversationType', ?)
@@ -179,7 +179,7 @@ export class ChannelStore {
       .run(channel, conversationId, messageId);
     if (own && kind === "message") this.markOwn(message);
     if (inserted.changes === 1 && message.own && kind === "message") this.#bindObservedSend(message, receivedAt);
-    if (inserted.changes !== 1 || own) return false;
+    if (inserted.changes !== 1 || own || archiveOnly) return false;
     if (kind === "reaction") return true;
     const archived = this.#db.prepare(`UPDATE channel_inbox AS inbox SET acknowledged = 1
       WHERE channel = ? AND conversation_id = ? AND message_id = ? AND acknowledged = 0 AND handed_off_at IS NULL

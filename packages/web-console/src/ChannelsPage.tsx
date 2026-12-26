@@ -54,13 +54,16 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
   const selectedPlugin = addablePlugins?.find(item => item.type === type);
   const showingForm = editing || feishu || type === 'dingtalk-dws';
   const [draft, setDraft] = useState(() => ({ ...emptyChannel(), channelId: channelId ?? '' }));
+  const pendingRooms = conversations?.filter(room => room.pendingSubscription && room.feishuChatId) ?? [];
+  const finding = feishu && !editing && draft.targetKind === 'name';
+  const [groups, setGroups] = useState<{id:string; name:string; bound:boolean}[] | null>(null);
   const [loadedDetail, setLoadedDetail] = useState<DingtalkChannelDetail | null>(null);
   const version = loadedDetail?.version ?? null;
   const managedOutbound = managed && loadedDetail?.writesEditable !== true;
   const targetEdited = editing && loadedDetail !== null && (draft.conversationType !== loadedDetail.conversationType || draft.targetKind !== loadedDetail.targetKind || draft.target.trim() !== loadedDetail.target);
   const [stale, setStale] = useState(false);
   const [errors, setErrors] = useState<FieldErrors>({});
-  const [busy, setBusy] = useState<'loading' | 'saving' | 'checking' | null>(null);
+  const [busy, setBusy] = useState<'loading' | 'saving' | 'checking' | 'searching' | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [feedback, setFeedback] = useState('');
   const [saved, setSaved] = useState(false);
@@ -101,6 +104,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
     'aria-describedby': [key === 'writesAuthorized' ? `${prefix}-${key}-help` : '', errors[key] ? `${prefix}-${key}-error` : ''].filter(Boolean).join(' ') || undefined,
   });
   const edit = (key: 'channelId' | 'target' | 'name', value: string) => {
+    if (key === 'target') { setGroups(null); setError(null); }
     setDraft(previous => ({ ...previous, [key]: value, ...(key === 'target' ? {writesAuthorized: false} : {}) }));
     setErrors(previous => ({ ...previous, [key]: undefined }));
   };
@@ -156,8 +160,23 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
     if (writing.current || locked || composing.current) return;
     const body: DingtalkChannelInput = { ...draft, channelId: draft.channelId.trim(), target: draft.target.trim(),
       name: draft.name?.trim() || undefined };
+    if (finding) {
+      setGroups(null); setError(null); setFeedback('');
+      if (!body.target || body.target.length > 128) { setErrors({target:'请输入不超过 128 个字符的群名。'}); return; }
+      setErrors({}); setBusy('searching'); writing.current = true;
+      try {
+        const result = await api<{items: NonNullable<typeof groups>}>('/channels/feishu/groups', {method:'POST', body:{query:body.target}});
+        if (live.current) setGroups(result.items);
+      } catch (cause) { if (live.current) setError(cause); }
+      finally { writing.current = false; if (live.current) setBusy(null); }
+      return;
+    }
+    if (feishu && !editing) body.channelId = 'feishu-' + body.target;
     const invalid: FieldErrors = {};
-    if (!body.channelId || (!managed && body.channelId.length > 128) || body.channelId.includes(String.fromCharCode(0))) invalid.channelId = '请输入不超过 128 个字符的渠道标识，不含空字符。';
+    if (feishu && !editing && (!/^oc_[a-zA-Z0-9_-]+$/.test(body.target) || body.channelId.length > 128))
+      invalid.target = '请填写 oc_ 开头的飞书会话 ID。';
+    if (feishu && (body.name?.length ?? 0) > 80) invalid.name = '显示名称最多 80 个字符。';
+    if (!feishu && (!body.channelId || (!managed && body.channelId.length > 128) || body.channelId.includes(String.fromCharCode(0)))) invalid.channelId = '请输入不超过 128 个字符的渠道标识，不含空字符。';
     if (!body.target || body.target.includes(String.fromCharCode(0))) invalid.target = `请输入${targetLabel}，不含空字符。`;
     if (body.name?.includes(String.fromCharCode(0))) invalid.name = '显示名称不能包含空字符。';
     setErrors(invalid); setError(null); setFeedback('');
@@ -180,7 +199,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
         const result = await api<DingtalkChannelCreated>(feishu ? '/channels/feishu' : '/channels/dingtalk', { method: 'POST', body });
         if (!live.current) return;
         if (!validChannelCreated(result, body.channelId, provider)) throw new ApiError(502, 'INVALID_RESPONSE');
-        setFeedback(`渠道「${body.channelId}」已保存。${receiveOnlyCreate ? '仅接收消息，连接情况以渠道卡片为准。' : channelApplicationText(result)}`);
+        setFeedback(`渠道「${body.name || body.channelId}」已保存。${receiveOnlyCreate ? '仅接收消息，连接情况以渠道卡片为准。' : channelApplicationText(result)}`);
       }
       setSaved(true); onSaved();
     } catch (cause) {
@@ -203,15 +222,34 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
     writing.current = true;
     try { await verify(unknownSave); } finally { writing.current = false; }
   };
-  const reset = () => { setDraft(emptyChannel()); setErrors({}); setError(null); setFeedback(''); setSaved(false); setUnknownSave(null); };
+  const reset = () => { setGroups(null); setDraft(emptyChannel()); setErrors({}); setError(null); setFeedback(''); setSaved(false); setUnknownSave(null); };
   return <>
     {editing ? <ActionMenu label={`渠道操作：${channelId}`} actions={[{ label: '编辑配置', onSelect: openDialog, disabled: !managed && channelStatus?.configurationSource === 'runtime' },
       ...(onIngress && channelStatus ? [{ label: ingressPending ? '核对接收状态' : ingressAction(channelStatus), onSelect: onIngress, disabled: !ingressPending && !!ingressUnavailable(channelStatus), description: managed ? undefined : ingressPending ? '上次操作结果未确认，只读核对后才能继续。' : ingressMenuDescription(channelStatus) }] : []),
       ...(fallbackAction ? [fallbackAction] : []),
       ...(onDelete || managed ? [{ label: '删除渠道', onSelect: onDelete ?? (() => {}), danger: true, disabled: managed || channelStatus?.configurationSource === 'runtime' }] : [])]} />
-      : <button ref={addTriggerRef} type="button" className="channel-card channel-card--add" aria-haspopup="dialog" onClick={event => openDialog(event.currentTarget)}>
+      : <button ref={addTriggerRef} type="button" className="channel-card channel-card--add" aria-haspopup="dialog" onClick={event => {
+          if (saved) { reset(); setType(''); }
+          openDialog(event.currentTarget);
+        }}>
           <span className="channel-symbol" aria-hidden="true"><RiAddLine size={21} /></span><span>添加渠道</span>
         </button>}
+    {pendingRooms.length > 0 && <section className="feishu-pending">
+      <div className="section-heading"><div><h2>飞书 · 待收录渠道 <span>{pendingRooms.length}</span></h2>
+        <p>点击会话查看历史。收录前仅记录消息，不触发任务或回复。</p></div></div>
+      <div className="conversation-list">{pendingRooms.map(room =>
+        <div key={room.id} className="conversation-row">
+          <span className="conversation-symbol">{room.type === 'chat-room' ? <RiGroupLine size={21}/> : <RiChat3Line size={21}/>}</span>
+          <div><a href={'#/channels/' + encodeURIComponent(room.id)}><strong>{room.name}</strong>
+            <span>{conversationType(room.type)} · {room.feishuChatId}</span></a></div>
+          <Button variant="secondary" disabled={!!unknownSave || !!busy || !plugins.data?.feishuAvailable} onClick={event => {
+            reset(); setType('feishu');
+            setDraft({...emptyChannel(), conversationType:room.type === 'chat' ? 'chat' : 'chat-room',
+              target:room.feishuChatId!, name:room.customName ?? ''});
+            openDialog(event.currentTarget);
+          }}>收录为渠道</Button>
+        </div>)}</div>
+    </section>}
     <dialog ref={dialog} className={showingForm ? "channel-create-dialog dingtalk-config-dialog" : "channel-create-dialog"} aria-labelledby={`${prefix}-title`}
       onClose={() => {
         // A queued close event from an earlier opening must not close or steal
@@ -247,7 +285,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
               ? <Button variant="secondary" busy={busy === 'checking'} disabled={!!busy} onClick={() => void check()}>核对保存状态</Button>
               : <Button variant="secondary" busy={busy === 'loading'} disabled={!!busy} onClick={() => void load()}>重新加载最新配置</Button>}
           </div>}
-          {busy && <p className="field-help dingtalk-config-status" role="status">{busy === 'saving' ? '正在保存…' : busy === 'loading' ? '正在读取配置…' : '正在核对保存状态…'}</p>}
+          {busy && <p className="field-help dingtalk-config-status" role="status">{busy === 'searching' ? '正在查询飞书群聊…' : busy === 'saving' ? '正在保存…' : busy === 'loading' ? '正在读取配置…' : '正在核对保存状态…'}</p>}
           {(!editing || version) && <form className="dingtalk-config-form" ref={form} noValidate onSubmit={event => void submit(event)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
           onKeyDown={event => { if (event.key === 'Enter' && (composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)) event.preventDefault(); }}>
             <fieldset className="channel-create-fields dingtalk-config-fields" disabled={locked}><legend className="sr-only">{feishu ? '飞书' : '钉钉'}渠道配置</legend>
@@ -258,33 +296,39 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
                     <legend>会话类型</legend>
                     <div>{([{value: 'chat-room', label: '群聊'}, {value: 'chat', label: '私聊'}] as const).map(option =>
                       <label key={option.value}><input type="radio" name="conversationType" value={option.value} checked={draft.conversationType === option.value}
-                        onChange={() => { setDraft(previous => ({ ...previous, conversationType: option.value, target: '', writesAuthorized: false })); setErrors(previous => ({ ...previous, target: undefined })); }} />
+                        onChange={() => { setGroups(null); setError(null); setDraft(previous => ({ ...previous, conversationType: option.value, targetKind: feishu && option.value === 'chat' ? 'id' : previous.targetKind, target: '', writesAuthorized: false })); setErrors(previous => ({ ...previous, target: undefined })); }} />
                         <span>{option.label}</span></label>)}</div>
                   </fieldset>
                   <fieldset className="dingtalk-config-choice" disabled={managed}>
                     <legend>目标填写方式</legend>
                     <div>{([{value: 'id', label: '按 ID'}, {value: 'name', label: '按名称'}] as const).map(option =>
-                      <label key={option.value}><input type="radio" name="targetKind" value={option.value} checked={draft.targetKind === option.value}
-                        onChange={() => { setDraft(previous => ({ ...previous, targetKind: option.value, target: '', writesAuthorized: false })); setErrors(previous => ({ ...previous, target: undefined })); }} />
+                      <label key={option.value}><input type="radio" name="targetKind" disabled={feishu && draft.conversationType === 'chat' && option.value === 'name'} value={option.value} checked={draft.targetKind === option.value}
+                        onChange={() => { setGroups(null); setError(null); setDraft(previous => ({ ...previous, targetKind: option.value, target: '', writesAuthorized: false })); setErrors(previous => ({ ...previous, target: undefined })); }} />
                         <span>{option.label}</span></label>)}</div>
                   </fieldset>
                   <div className="channel-create-field channel-create-wide"><label htmlFor={`${prefix}-target`}>{targetLabel}</label>
                     <input {...field('target')} list={feishu && !editing && draft.targetKind === 'id' ? prefix + '-known' : undefined} readOnly={managed} autoComplete="off" value={draft.target} onChange={event => edit('target', event.target.value)} />
                     {feishu && !editing && draft.targetKind === 'id' && <datalist id={prefix + '-known'}>
-                      {conversations?.filter(c => c.feishuChatId && !c.feishuChannelId).map(c =>
+                      {pendingRooms.filter(c => c.type === draft.conversationType || c.type === 'unknown').map(c =>
                         <option key={c.id} value={c.feishuChatId}>{c.name}</option>)}
                     </datalist>}
-                    {feishu && !editing && <p className="field-help">{draft.targetKind === 'id' ? '从已有会话中选择，或填写 oc_ 开头的会话 ID。' : draft.conversationType === 'chat-room' ? '精确匹配机器人已加入的群名或控制台会话名称。重名请用 ID。' : '使用控制台已设置的会话名称。尚未命名时请用会话 ID。'}</p>}
+                    {feishu && !editing && <p className="field-help">{finding ? '输入群名后点击「查询群聊」，按 ID 选择要添加的群。' : '粘贴 oc_ 开头的群 ID 或私聊会话 ID，也可选择待收录会话。'}</p>}
+                    {finding && groups && (groups.length ? <div className="feishu-results" aria-label="飞书群聊查询结果">
+                      {groups.map(group => <button key={group.id} type="button" disabled={group.bound} onClick={() => {
+                        setDraft(previous => ({...previous,targetKind:'id',target:group.id,name:previous.name || group.name.slice(0,80)}));
+                        setGroups(null);
+                      }}><strong>{group.name}</strong><span>{group.id}</span><span>{group.bound ? '已收录' : '选择'}</span></button>)}
+                    </div> : <p className="field-help" role="status">没有找到可见的群聊，请换个名称或按 ID 添加。</p>)}
                     {errors.target && <p id={`${prefix}-target-error`} className="field-error" role="alert">{errors.target}</p>}</div>
                 </div>
               </section>
               <section className="dingtalk-config-section" aria-labelledby={prefix + '-identity'}>
                 <h3 id={prefix + '-identity'}>渠道信息</h3>
                 <div className="dingtalk-config-grid">
-                  <div className="channel-create-field"><label htmlFor={`${prefix}-channelId`}>渠道标识</label>
+                  {(!feishu || editing) && <div className="channel-create-field"><label htmlFor={`${prefix}-channelId`}>渠道标识</label>
                     <input {...field('channelId')} autoFocus={!editing} readOnly={editing} autoComplete="off" maxLength={128} value={draft.channelId} onChange={event => edit('channelId', event.target.value)} />
-                    {errors.channelId && <p id={`${prefix}-channelId-error`} className="field-error" role="alert">{errors.channelId}</p>}</div>
-                  <div className="channel-create-field"><label htmlFor={`${prefix}-name`}>显示名称（可选）</label>
+                    {errors.channelId && <p id={`${prefix}-channelId-error`} className="field-error" role="alert">{errors.channelId}</p>}</div>}
+                  <div className={feishu && !editing ? 'channel-create-field channel-create-wide' : 'channel-create-field'}><label htmlFor={`${prefix}-name`}>显示名称（可选）</label>
                     <input {...field('name')} autoComplete="off" value={draft.name} onChange={event => edit('name', event.target.value)} />
                     {errors.name && <p id={`${prefix}-name-error`} className="field-error" role="alert">{errors.name}</p>}</div>
                 </div>
@@ -295,7 +339,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
                 onChange={event => setDraft(previous => ({ ...previous, writesAuthorized: event.target.value === 'true' }))}>
                 <option value="false">关闭：仅接收消息</option><option value="true">开启：允许回复和通知</option>
               </BoardSelect>
-              <p id={`${prefix}-writesAuthorized-help`} className="field-help">{receiveOnlyCreate ? feishu ? '保存后此会话将仅接收消息，包括已有会话。请在渠道卡片中核对会话 ID 后再打开外发。其他会话不受影响。' : '网页新增只接收消息，不会开启外发。' : managedOutbound ? '外发授权由部署管理。' : targetEdited
+              <p id={`${prefix}-writesAuthorized-help`} className="field-help">{receiveOnlyCreate ? feishu ? '保存后只处理新消息。请在渠道卡片中核对会话 ID 后按需开启外发。' : '网页新增只接收消息，不会开启外发。' : managedOutbound ? '外发授权由部署管理。' : targetEdited
                 ? '目标已修改，外发授权已关闭；请先保存目标，再重新编辑授权。'
                 : '允许 Bot 向此会话发送回复、通知和附件，包括已排队未发送的通知。支持在线应用，是否生效以保存结果为准；关闭不会撤回已发送的消息。'}</p>
               </section>
@@ -303,7 +347,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
             <div className="channel-create-actions dingtalk-config-actions">
               {saved && (editing ? <Button disabled={!!busy} onClick={() => void load()}>重新读取并编辑</Button> : <Button onClick={reset}>添加另一个渠道</Button>)}
               <Button variant="ghost" disabled={!!busy || customBusy} onClick={() => setOpen(false)}>关闭</Button>
-              <Button type="submit" variant="primary" busy={busy === 'saving'} disabled={locked}>{editing ? '保存渠道修改' : feishu ? '保存飞书渠道' : '保存钉钉渠道'}</Button>
+              <Button type="submit" variant="primary" busy={busy === 'saving' || busy === 'searching'} disabled={locked}>{finding ? '查询群聊' : editing ? '保存渠道修改' : feishu ? '保存飞书渠道' : '保存钉钉渠道'}</Button>
             </div>
           </form>}
         </div>
@@ -410,12 +454,11 @@ export default function ChannelsPage({ id, initialChannel, onConversationRenamed
   const query = useChannelMessages(id);
   const subscriptions = (conversations.data?.items ?? []).filter(item => item.channelId === 'dingtalk' && item.subscriptionState);
   const sharedDingTalk = subscriptions.length ? channels.data?.items.find(item => item.channelId === 'dingtalk' && item.type === 'dingtalk-dws' && !item.conversationType) : undefined;
-  const feishuRooms = (conversations.data?.items ?? []).filter(room => room.channelId === 'feishu' && room.feishuChannelId);
-  const selectedSubscription = [...subscriptions, ...feishuRooms].find(room => room.id === channel);
+  const selectedSubscription = subscriptions.find(room => room.id === channel);
   const channelCards = [...(channels.data?.items ?? [])];
   // The legacy saved channel list placed Web before the nine subscriptions.
   if (sharedDingTalk) channelCards.sort((a, b) => Number(b.type === 'web-console') - Number(a.type === 'web-console'));
-  const items = (conversations.data?.items || []).filter(item => (!channel || (selectedSubscription ? channel === item.id : channel === item.channelId)) && `${item.name} ${item.channelId}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
+  const items = (conversations.data?.items || []).filter(item => !item.pendingSubscription && (!channel || (selectedSubscription ? channel === item.id : channel === item.channelId)) && `${item.name} ${item.channelId} ${item.feishuChatId ?? ""}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
   if (id) return <ConversationFrame channel label={`${selected?.name || '渠道会话'} · ${conversationType(selected?.type)}`}>
     {query.error && <Notice error={query.error} onRetry={query.refresh} stale={!!query.data} />}
     {query.loading && !query.data ? <Loading /> : !query.data && query.error ? null : <ConversationMessages accessError={query.error} accessUpdatedAt={query.updatedAt} key={id} older={query.older} messages={query.data?.items || []} userLabel="渠道成员" empty={<EmptyState title="暂无消息" />} />}
@@ -454,12 +497,28 @@ export default function ChannelsPage({ id, initialChannel, onConversationRenamed
           </div>
         </div>;
       });
+      if (item.type === 'feishu') {
+        const destination = item.destinationId;
+        if (!destination) return null;
+        const fallback = fallbackAction('feishu', destination);
+        return <div className="channel-card" data-channel-subscription="feishu" key={destination}>
+          <a className="channel-card-select" href={'#/channels/' + encodeURIComponent(destination)}>
+            <span className="channel-card-heading"><span className="channel-symbol" aria-hidden="true">{item.conversationType === 'chat-room' ? <RiGroupLine size={21}/> : <RiChat3Line size={21}/>}</span>
+              <span className="channel-card-identity"><strong>{item.name}</strong><span>飞书 · {conversationType(item.conversationType)} · {item.writesAuthorized ? '允许外发' : '仅接收'}</span></span>
+              {isFallback('feishu',destination) && <Badge tone="info">兜底</Badge>}
+            </span>
+            <span className="channel-card-bottom"><span className="feishu-chat-id">{item.feishuChatId}</span><ChannelCardHealth item={item}/></span>
+          </a>
+          <div className="channel-card-actions">{item.editable
+            ? <ChannelConfiguration managed channelStatus={item} channelId={item.channelId} onSaved={() => {channels.refresh(); conversations.refresh();}} fallbackAction={fallback}/>
+            : <ActionMenu label={`渠道操作：${item.channelId}`} actions={[fallback]}/>}</div>
+        </div>;
+      }
       const isWeb = item.type === 'web-console', current = currentWeb.data;
       const webTarget = isWeb && current?.channelId === item.channelId ? current : undefined;
       const name = webTarget?.customName || item.name || item.channelId;
-      // 插件渠道（如飞书）一个渠道下有多个会话：改名入口放卡片操作菜单，会话列表仍只负责导航。
-      const own = (conversations.data?.items ?? []).filter(conversation => conversation.channelId === item.channelId && !conversation.feishuChannelId);
-      const parent = <div className={`channel-card${channel === item.channelId ? ' selected' : ''}`} key={item.channelId}>
+      const own = (conversations.data?.items ?? []).filter(conversation => conversation.channelId === item.channelId);
+      return <div className={`channel-card${channel === item.channelId ? ' selected' : ''}`} key={item.channelId}>
       <button type="button" className="channel-card-select" aria-pressed={channel === item.channelId} onClick={() => setChannel(channel === item.channelId ? '' : item.channelId)}>
         <span className="sr-only">查看渠道会话：</span>
         <span className="channel-card-heading"><span aria-hidden="true" className={`channel-symbol ${item.type === 'dingtalk-dws' ? 'dingtalk' : ''}`}><RiGlobalLine size={21} /></span>
@@ -482,22 +541,6 @@ export default function ChannelsPage({ id, initialChannel, onConversationRenamed
           fallbackAction(item.channelId),
           { label: '删除渠道', danger: true, disabled: item.configurationSource === 'runtime', onSelect: trigger => setRemovalRequest({ item, trigger }) }]} />}</div>}
     </div>;
-      if (item.type !== 'feishu') return parent;
-      return [parent, ...feishuRooms.map(room => {
-        const active = channel === room.id;
-        const row = {...item, channelId:room.feishuChannelId!, name:room.name};
-        return <div className={'channel-card' + (active ? ' selected' : '')} key={room.id}>
-          <button type="button" className="channel-card-select" aria-pressed={active} onClick={() => setChannel(active ? '' : room.id)}>
-            <span className="channel-card-heading"><span className="channel-symbol" aria-hidden="true">{room.type === 'chat-room' ? <RiGroupLine size={21}/> : <RiChat3Line size={21}/>}</span>
-              <span className="channel-card-identity"><strong>{room.name}</strong><span>飞书 · {conversationType(room.type)} · {row.channelId}</span></span>
-              {isFallback(item.channelId,room.id) && <Badge tone="info">兜底</Badge>}
-            </span>
-            <span className="channel-card-bottom">{room.writesAuthorized ? '允许外发' : '仅接收'} · <ChannelCardHealth item={item}/></span>
-          </button>
-          <div className="channel-card-actions"><ChannelConfiguration managed channelStatus={row} channelId={row.channelId}
-            onSaved={conversations.refresh} fallbackAction={fallbackAction(item.channelId,room.id)}/></div>
-        </div>;
-      })];
     })}<ChannelConfiguration conversations={conversations.data?.items} addTriggerRef={addChannelTrigger} onSaved={() => { channels.refresh(); conversations.refresh(); }} /></div>
     <div className="section-heading"><div><h2>渠道会话 <span>{!conversations.data ? '—' : items.length}</span></h2>{channel && <Badge>{selectedSubscription?.name || channel}</Badge>}</div><Search value={search} onChange={setSearch} label="搜索会话" /></div>
     {conversations.error && <Notice error={conversations.error} onRetry={conversations.refresh} stale={!!conversations.data} />}
@@ -505,7 +548,7 @@ export default function ChannelsPage({ id, initialChannel, onConversationRenamed
     <div className="conversation-list">{items.map(item =>
       <a key={item.id} href={`#/channels/${encodeURIComponent(item.id)}`} className="conversation-row">
         <span className="conversation-symbol">{item.type === 'chat-room' ? <RiGroupLine size={21} /> : <RiChat3Line size={21} />}</span>
-        <div><strong>{item.name || '未命名会话'}</strong><span>{item.channelId === 'dingtalk' ? '钉钉' : item.channelId} · {conversationType(item.type)}</span></div>
+        <div><strong>{item.name || '未命名会话'}</strong><span>{item.feishuChatId ? '飞书 · ' + item.feishuChatId : item.channelId === 'dingtalk' ? '钉钉' : item.channelId} · {conversationType(item.type)}</span></div>
         <RiArrowRightLine size={18} />
       </a>)}</div>}
   </div>;
