@@ -2,8 +2,8 @@ import type { FeishuChannel } from "../channels/feishu.ts";
 import { validRoom, type FeishuRoom } from "../channels/feishu-subscriptions.ts";
 import { revisionOf, webError, type WebRequest } from "./web.ts";
 
-const version = (room: FeishuRoom) => revisionOf(JSON.stringify(room));
-const detail = (room: FeishuRoom) => ({...room, version: version(room), writesEditable: true});
+export const feishuVersion = (room: FeishuRoom, pausedAt?:number) => revisionOf(JSON.stringify(pausedAt ? [room,pausedAt] : room));
+const detail = (room: FeishuRoom) => ({...room, version: feishuVersion(room), writesEditable: true});
 const directoryFailed = () => webError(400,"FEISHU_DIRECTORY_FAILED");
 const lookupFailed = () => webError(400, "FEISHU_CHAT_LOOKUP_FAILED");
 
@@ -51,10 +51,13 @@ export async function configureFeishu(request: WebRequest, adapter: FeishuChanne
       conversationId = matches[0]!.id;
     }
     if (!contact && !/^oc_[\w-]+$/.test(conversationId)) return webError(400, "FEISHU_CHAT_ID_INVALID");
-    const channelId = input.channelId ?? "feishu-" + conversationId;
+    const archived = config.bindings().find(r => r.removed && r.conversationId === conversationId);
+    const channelId = input.channelId ?? archived?.channelId ?? "feishu-" + conversationId;
     if (typeof channelId !== "string") return webError(400, "FEISHU_INVALID");
     row = {channelId, conversationId, target:target.trim(), targetKind, conversationType, name:name.trim(), writesAuthorized:false};
-    if (contact) row.peerId = contact.id;
+    const peerId = conversationType === "chat" ? contact?.id ?? adapter.peerId(conversationId) : undefined;
+    if (peerId) row.peerId = peerId;
+    if (archived?.chatId) row.chatId = archived.chatId;
     if (!validRoom(row)) return webError(400, "FEISHU_INVALID");
     const actual = contact && conversationId === contact.id ? {type:"chat", name:contact.name}
       : await adapter.chatInfo(conversationId).catch(lookupFailed);
@@ -67,20 +70,23 @@ export async function configureFeishu(request: WebRequest, adapter: FeishuChanne
       row = prior;
     } else {
       if (adapter.subscribed(conversationId) || config.rows().some(r => r.chatId === conversationId)) return webError(409, "FEISHU_TARGET_EXISTS");
-      if (reserved(channelId)) return webError(409, "FEISHU_EXISTS");
-      row.subscribedAt = Date.now();
+      if (reserved(channelId) || config.bindings().some(r => r.channelId === channelId && r !== archived) ||
+          archived && archived.channelId !== channelId) return webError(409, "FEISHU_EXISTS");
+      if (row.peerId && config.bindings().some(r => r !== archived && r.peerId === row.peerId))
+        return webError(409, "FEISHU_TARGET_EXISTS");
+      row.subscribedAt = Math.max(Date.now(), (archived?.subscribedAt ?? 0)+1);
       if (contact || actual.name) row.resolvedName = contact?.name ?? actual.name;
     }
   } else {
     const prior = current() ?? webError(404, "FEISHU_NOT_FOUND");
-    if (input.expectedVersion !== version(prior)) return webError(409, "FEISHU_VERSION_CONFLICT");
+    if (input.expectedVersion !== feishuVersion(prior)) return webError(409, "FEISHU_VERSION_CONFLICT");
     if (target !== prior.target || targetKind !== prior.targetKind || conversationType !== prior.conversationType)
       return webError(400, "FEISHU_INVALID");
     row = {...prior, name:name.trim(), writesAuthorized};
     changed = prior.name !== row.name || prior.writesAuthorized !== writesAuthorized;
     if (!validRoom(row)) return webError(400, "FEISHU_INVALID");
   }
-  const savedVersion = version(row);
+  const savedVersion = feishuVersion(row);
   if (changed) config.save(row);
   return {status:create && changed ? 201 : 200, value:{ok:true, changed, liveApplied:true, restartRequired:false, detail:detail(row),
     channel:{channelId:row.channelId, type:"feishu", enabled:true, savedVersion, runningVersion:savedVersion,

@@ -42,7 +42,7 @@ export interface ChannelIngress {
   state: 'paused' | 'pausing' | 'receiving' | 'recovering' | 'error' | 'unavailable'; errorCode: string | null;
 }
 export interface Channel {
-  destinationId?: string; feishuChatId?: string; editable?: boolean;
+  destinationId?: string; feishuChatId?: string; editable?: boolean; removable?: boolean;
   channelId: string; type: string; enabled: boolean; connected?: boolean;
   connectionState?: ChannelConnectionState; errorCode?: 'CHANNEL_MESSAGE_ID_CONFLICT' | 'CHANNEL_HISTORY_INCOMPLETE' | 'CHANNEL_HISTORY_RECOVERY_FAILED' | 'CHANNEL_AUTH_REQUIRED' | 'CHANNEL_ADAPTER_ERROR' | 'DINGTALK_CHANNEL_SWITCH_BLOCKED' | 'CHANNEL_DRAIN_FAILED' | 'CHANNEL_CONFIGURATION_COMMIT_UNCERTAIN' | null;
   configurationSource?: "runtime";

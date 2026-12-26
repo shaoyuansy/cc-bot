@@ -118,31 +118,55 @@ export class FeishuChannel implements ChannelAdapter {
     if (!/^oc_[\w-]+$/.test(chatId) || !/^ou_[\w-]+$/.test(peerId) || peerId === this.#options.botOpenId) return;
     const prior = this.#peers.get(chatId);
     this.#peers.set(chatId, prior === undefined || prior === peerId ? peerId : "");
+    const room = this.rooms?.rows().find(r => r.conversationId === chatId && r.conversationType === "chat");
+    if (room && !room.peerId && this.#peers.get(chatId) === peerId &&
+        !this.rooms!.bindings().some(r => r.peerId === peerId)) this.rooms!.save({...room,peerId});
   }
 
-  #chatId(id: string) {
-    return this.rooms?.rows().find(row => row.conversationId === id)?.chatId ?? id;
+  peerId(chatId: string) {
+    return this.rooms?.bindings().find(r => r.conversationId === chatId)?.peerId ?? this.#peers.get(chatId);
   }
 
-  #localId(chatId: string) {
-    return this.rooms?.rows().find(row => row.chatId === chatId)?.conversationId ?? chatId;
+  // One application transport, one stable business channel per conversation.
+  address(id: string) {
+    const row = this.rooms?.bindings().find(r => r.conversationId === id || r.peerId === id);
+    return {channel:row?.channelId ?? (this.#options.deployedRooms?.includes(id) ? "feishu-"+id : this.id),
+      conversationId:row?.conversationId ?? id};
   }
 
-  // Learn the remote chat address from the real send result or an authenticated p2p event.
+  // Only first-contact channels ever used the peer ID as a conversation key.
+  originalId(chatId: string) {
+    return this.rooms?.bindings().find(row => row.chatId === chatId)?.peerId ?? chatId;
+  }
+
+  binding(channel: string) {
+    return this.rooms?.bindings().find(r => r.channelId === channel)?.conversationId ??
+      this.#options.deployedRooms?.find(id => "feishu-"+id === channel);
+  }
+
+  matches(channel: string, id: string) {
+    return channel === this.id || this.address(id).channel === channel;
+  }
+
+  fileTarget(conversationId: string) {
+    const peer = this.peerId(conversationId);
+    return peer ? {privateRecipientId:peer} : {};
+  }
+
   #bindChat(peerId: string, chatId: string) {
     const rooms = this.rooms;
-    if (!rooms) return;
-    const room = rooms.rows().find(row => row.conversationId === peerId);
+    if (!rooms || !/^oc_[\w-]+$/.test(chatId) || this.#options.deployedRooms?.includes(chatId)) return;
     if (this.#peers.has(chatId) && this.#peers.get(chatId) !== peerId) return;
-    if (!room || !/^oc_[\w-]+$/.test(chatId) || this.#options.deployedRooms?.includes(chatId)) return;
-    if (room.chatId) return room.chatId === chatId;
-    if (rooms.rows().some(row => (row.chatId ?? row.conversationId) === chatId)) return;
-    rooms.save({...room, chatId});
+    const room = rooms.bindings().find(row => row.peerId === peerId);
+    if (!room) return;
+    if (room.conversationId !== peerId) return room.conversationId === chatId;
+    if (rooms.bindings().some(row => row.conversationId === chatId)) return;
+    rooms.save({...room, chatId, conversationId:chatId});
     return true;
   }
 
   peerConversation(peerId: string) {
-    const saved = this.rooms?.rows().find(row => row.peerId === peerId);
+    const saved = this.rooms?.bindings().find(row => row.peerId === peerId);
     if (saved) return saved.conversationId;
     const known = [...this.#peers].filter(([,id]) => id === peerId);
     if (known.length > 1) throw Error("Ambiguous Feishu peer");
@@ -156,9 +180,9 @@ export class FeishuChannel implements ChannelAdapter {
     if (matches?.length !== 1) return;
     const conversationId = matches[0]!.conversationId;
     if (!this.allowsOutboundConversation(conversationId)) return;
-    const observed = this.#peers.get(this.#chatId(conversationId));
+    const observed = this.#peers.get(conversationId);
     if (observed !== undefined && observed !== recipientId) return;
-    return {channel:this.id, conversationId, recipientId};
+    return {...this.address(conversationId), recipientId};
   }
 
   async resolveDirectAssistanceRecipient(name: string, signal?: AbortSignal, observedPeerId?: string) {
@@ -199,9 +223,14 @@ export class FeishuChannel implements ChannelAdapter {
   }
 
   readonly recoveryFailures = new Set<string>();
+  readonly startedAt = Date.now();
   get rooms() { return this.#options.rooms; }
+  get channelIds() {
+    return [...(this.#options.deployedRooms ?? []).map(id => this.address(id).channel),
+      ...(this.rooms?.rows().map(r => r.channelId) ?? [])];
+  }
   get roomIds() {
-    return [...new Set([...(this.#options.deployedRooms ?? []), ...(this.rooms?.rows().filter(r => r.chatId || r.conversationId.startsWith("oc_")).map(r => r.conversationId) ?? [])])];
+    return [...new Set([...(this.#options.deployedRooms ?? []), ...(this.rooms?.rows().filter(r => r.conversationId.startsWith("oc_")).map(r => r.conversationId) ?? [])])];
   }
 
   configuredConversationType(id: string) {
@@ -209,8 +238,10 @@ export class FeishuChannel implements ChannelAdapter {
   }
 
   // One application transport delivers events for every chat. Match subscriptions by chat ID only.
+  deployed(id: string) { return this.#options.deployedRooms?.includes(id) === true; }
+
   subscribed(id: string, occurredAt?: number) {
-    if (!this.rooms || this.#options.deployedRooms?.includes(id)) return true;
+    if (!this.rooms || this.deployed(id)) return true;
     const room = this.rooms.rows().find(r => r.conversationId === id);
     return !!room && (occurredAt === undefined || room.subscribedAt === undefined || occurredAt >= room.subscribedAt);
   }
@@ -219,9 +250,11 @@ export class FeishuChannel implements ChannelAdapter {
     const room = this.rooms?.rows().find(row => row.conversationId === id);
     if (id.startsWith("ou_")) {
       if (!room?.writesAuthorized || room.peerId !== id || room.conversationType !== "chat" || id === this.#options.botOpenId) return false;
-      if (room.chatId && this.#peers.has(room.chatId) && this.#peers.get(room.chatId) !== id) return false;
-      if (this.rooms?.rows().some(r => r !== room && this.#peers.get(r.conversationId) === id)) return false;
+      // An unresolved chat-only binding could be this person's existing read-only channel.
+      if (this.rooms?.rows().some(r => r !== room && r.conversationType === "chat" &&
+          (!this.peerId(r.conversationId) || this.peerId(r.conversationId) === id))) return false;
     }
+    if (room?.peerId && this.#peers.has(id) && this.#peers.get(id) !== room.peerId) return false;
     return room?.writesAuthorized ?? this.subscribed(id);
   }
 
@@ -258,13 +291,13 @@ export class FeishuChannel implements ChannelAdapter {
     const chatId = text(m.chat_id), messageId = text(m.message_id);
     if (!chatId || !messageId) return undefined;
     if (chatId.startsWith("ou_")) return;
-    const conversationId = this.#localId(chatId);
+    const {channel,conversationId} = this.address(chatId);
     const senderId = text(actor.open_id, actor.user_id, actor.union_id, sender.id, m.sender_id) ?? "";
-    if (conversationId !== chatId && (m.chat_type === "group" ||
-        m.chat_type === "p2p" && sender.sender_type === "user" && senderId !== conversationId)) return;
+    const peer = this.peerId(chatId);
+    if (peer && (m.chat_type === "group" || m.chat_type === "p2p" && sender.sender_type === "user" && senderId !== peer)) return;
     const sentAt = timestamp(m.create_time);
     if (m.deleted === true) return {
-      channel: this.id, conversationId, messageId, senderId: "", kind: "recall",
+      channel, conversationId, messageId, senderId: "", kind: "recall",
       revision: "recalled", text: "", occurredAt: sentAt
     };
     const body = parseContent(fields(m.body).content ?? m.content);
@@ -280,18 +313,17 @@ export class FeishuChannel implements ChannelAdapter {
         if (attachment.kind === "file") attachment.kind = media === "audio" ? "audio" : "video";
       }
     }
-    const own = (sender.sender_type === "app" || sender.sender_type === "bot")
-      && (senderId === this.#options.appId || senderId === this.#options.botOpenId);
+    const direct = m.chat_type === "p2p" || (!m.chat_type && this.configuredConversationType(chatId) === "chat");
+    const peerId = direct && sender.sender_type === "user" && /^ou_[\w-]+$/.test(senderId) && senderId !== this.#options.botOpenId ? senderId : undefined;
     return {
-      channel: this.id, conversationId, messageId, senderId,
+      channel, conversationId, messageId, senderId, ...(peerId && {peerId}),
       ...(m.chat_type === "group" ? { conversationType: "chat-room" as const }
-        : m.chat_type === "p2p" ? { conversationType: "chat" as const } : {}),
+        : direct ? { conversationType: "chat" as const, privateConversation:true as const } : {}),
       kind: "message", revision: m.updated === true ? String(m.update_time ?? "edited") : "original",
       ...(media === "merge_forward" ? {forwardedChat:true as const, forwardedChatCount:0, text:"[合并转发 · 暂未获取明细]"} : {text:body.text}),
       occurredAt: sentAt, ...(replyTo ? { replyTo } : {}),
       ...(body.attachments.length ? { attachments: body.attachments } : {}),
-      ...(mentions.length ? { mentions } : {}),
-      ...(own ? { own: true } : {})
+      ...(mentions.length ? { mentions:[...new Set(mentions)] } : {})
     };
   }
 
@@ -339,7 +371,7 @@ export class FeishuChannel implements ChannelAdapter {
       const hit = (Array.isArray(result.items) ? result.items : []).map(fields).find(item => item.message_id === messageId);
       const conversationId = text(hit?.chat_id);
       if (!conversationId) return new Response(null, { status: 502 });
-      await receive({ channel: this.id, conversationId:this.#localId(conversationId), messageId, senderId, kind: "reaction", revision,
+      await receive({ ...this.address(conversationId), messageId, senderId, kind: "reaction", revision,
         text: "", occurredAt: timestamp(event.action_time, header.create_time), origin: "live",
         reaction: { name, operation: type === "im.message.reaction.created_v1" ? "add" : "remove" },
         ...(event.operator_type === "app" && senderId === this.#options.appId ? { own: true } : {}) });
@@ -348,12 +380,9 @@ export class FeishuChannel implements ChannelAdapter {
         ? this.#normalize(event.message, event.sender)
         : this.#normalize({ ...event, deleted: true, create_time: event.recall_time });
       if (!message) return new Response(null, { status: 400 });
-      if (message.conversationType === "chat" && !message.own && fields(event.sender).sender_type === "user") {
-        const chatId = text(fields(event.message).chat_id)!, peerId = text(fields(fields(event.sender).sender_id).open_id);
-        if (peerId) {
-          this.observePeer(chatId, peerId);
-          if (this.#bindChat(peerId,chatId)) message.conversationId = peerId;
-        }
+      if (message.peerId) {
+        this.observePeer(message.conversationId, message.peerId);
+        if (this.#bindChat(message.peerId,message.conversationId)) message.channel = this.address(message.conversationId).channel;
       }
       const expanded = message.forwardedChat && this.subscribed(message.conversationId, message.occurredAt)
         ? await this.#expand(message, AbortSignal.timeout(1600)) : message;
@@ -392,8 +421,9 @@ export class FeishuChannel implements ChannelAdapter {
   }
 
   async send({ id, channel, conversationId, text: body, replyTo, file, mentions }: SendIntent): Promise<DeliveryReceipt> {
-    const receipt = { id, channel, conversationId };
-    if (!this.allowsOutboundConversation(conversationId))
+    const receipt = {id,...this.address(conversationId)};
+    if (!this.matches(channel,conversationId) || !this.allowsOutboundConversation(conversationId) ||
+        (file?.privateRecipientId && file.privateRecipientId !== this.peerId(conversationId)))
       return { ...receipt, state: "failed", reason: "channel-receive-only" };
     let value: { msg_type: string; content: string };
     let sentText: string | undefined;
@@ -416,7 +446,7 @@ export class FeishuChannel implements ChannelAdapter {
         } else value = { msg_type: file.kind, content: JSON.stringify({ [key]: upload[key] }) };
       } catch { return { ...receipt, state: "failed", reason: "Attachment upload did not complete" }; }
     } else {
-      const tags = this.configuredConversationType(conversationId) === "chat" ? [] : mentions?.map(id => '<at user_id="' + escapeMarkup(id) + '">' + escapeMarkup(id) + '</at>') ?? [];
+      const tags = [...new Set(mentions)].map(id => '<at user_id="' + escapeMarkup(id) + '">' + escapeMarkup(id) + '</at>');
       value = { msg_type: "text", content: JSON.stringify({ text: [...tags, body].join(" ") }) };
       sentText = body;
     }
@@ -444,7 +474,7 @@ export class FeishuChannel implements ChannelAdapter {
         return {...receipt, state:"pending", providerId:messageId, sentText};
       if (firstContact ? !this.#bindChat(conversationId, text(result.chat_id) ?? "")
         : result.chat_id !== undefined && result.chat_id !== conversationId) return { ...receipt, state: "unknown" };
-      return { ...receipt, state: "sent", messageId, sentText };
+      return { ...receipt, ...this.address(conversationId), state: "sent", messageId, sentText };
     } catch (error) {
       if (error instanceof FeishuError && (error.status < 500 && error.status !== 408 && error.status !== 429)) {
         return { ...receipt, state: "failed", reason: error.message };
@@ -455,26 +485,31 @@ export class FeishuChannel implements ChannelAdapter {
 
   async status(receipt: DeliveryReceipt, signal?: AbortSignal): Promise<DeliveryReceipt> {
     const messageId = receipt.messageId ?? receipt.providerId;
-    if (!messageId || receipt.channel !== this.id || !this.subscribed(receipt.conversationId) ||
+    if (!messageId || !this.matches(receipt.channel,receipt.conversationId) || !this.subscribed(this.address(receipt.conversationId).conversationId) ||
         !["pending","unknown","sent","recall-unknown"].includes(receipt.state)) return receipt;
     const deadline = AbortSignal.timeout(5000);
     const result = await this.#json("/im/v1/messages/" + encodeURIComponent(messageId),
       {signal:signal ? AbortSignal.any([signal,deadline]) : deadline});
     const row = Array.isArray(result.items) && result.items.find(item => item?.message_id === messageId && !item.upper_message_id);
     if (!row || !text(row.chat_id)) throw Error("Unconfirmed Feishu message");
-    if (!receipt.messageId && !this.#normalize(row)?.own) return receipt;
-    const address = this.#chatId(receipt.conversationId);
+    if (!receipt.messageId) {
+      const sender = fields(row.sender);
+      if (!["app","bot"].includes(String(sender.sender_type)) || !text(sender.id) ||
+          (sender.id !== this.#options.appId && sender.id !== this.#options.botOpenId)) return receipt;
+    }
+    const address = this.address(receipt.conversationId).conversationId;
     if (address.startsWith("ou_")) {
       if (!/^oc_[\w-]+$/.test(row.chat_id) || receipt.messageId || (await this.chatInfo(row.chat_id))?.type !== "chat" ||
           signal?.aborted || !this.#bindChat(address,row.chat_id)) return receipt;
     } else if (row.chat_id !== address) throw Error("Mismatched Feishu chat");
+    receipt = {...receipt,...this.address(receipt.conversationId)};
     if (row.deleted === true) return {...receipt, messageId, state:"recalled"};
     if (receipt.state === "recall-unknown") return receipt;
     return {...receipt, messageId, state:"sent"};
   }
 
   async readCount(receipt: DeliveryReceipt) {
-    if (receipt.state !== "sent" || !receipt.messageId || receipt.channel !== this.id || !this.subscribed(receipt.conversationId)) return;
+    if (receipt.state !== "sent" || !receipt.messageId || !this.matches(receipt.channel,receipt.conversationId) || !this.subscribed(this.address(receipt.conversationId).conversationId)) return;
     const readers = new Set<string>(), seen = new Set<string>();
     const signal = AbortSignal.timeout(6000);
     const query = new URLSearchParams({user_id_type:"open_id",page_size:"100"});
@@ -494,7 +529,7 @@ export class FeishuChannel implements ChannelAdapter {
   }
 
   async recall(receipt: DeliveryReceipt): Promise<DeliveryReceipt> {
-    if (!receipt.messageId || !this.allowsOutboundConversation(receipt.conversationId)) return receipt;
+    if (receipt.state !== "sent" || !receipt.messageId || !this.matches(receipt.channel,receipt.conversationId) || !this.allowsOutboundConversation(receipt.conversationId)) return receipt;
     await this.#json(`/im/v1/messages/${encodeURIComponent(receipt.messageId)}`, { method: "DELETE" }, receipt.conversationId);
     return { ...receipt, state: "recalled" };
   }
@@ -502,7 +537,7 @@ export class FeishuChannel implements ChannelAdapter {
   async #expand(message: InboundMessage, signal: AbortSignal) {
     try {
       const result = await this.#json("/im/v1/messages/" + encodeURIComponent(message.messageId), {signal});
-      if (Array.isArray(result.items)) return expandForward(message, result.items, this.#chatId(message.conversationId));
+      if (Array.isArray(result.items)) return expandForward(message, result.items, message.conversationId);
     } catch { /* Keep the original envelope. Recovery can complete it without replaying it. */ }
     return message;
   }
@@ -513,15 +548,16 @@ export class FeishuChannel implements ChannelAdapter {
     const result = await this.#json("/im/v1/messages/" + encodeURIComponent(messageId),
       {signal: signal ? AbortSignal.any([signal,timeout]) : timeout});
     if (!Array.isArray(result.items)) return;
-    const row = result.items.find(m => m?.message_id === messageId && !m.upper_message_id && m.chat_id === this.#chatId(conversationId));
+    const row = result.items.find(m => m?.message_id === messageId && !m.upper_message_id && m.chat_id === conversationId);
     const message = this.#normalize(row);
     if (message?.kind === "message") return {
-      ...(message.forwardedChat ? expandForward(message, result.items, this.#chatId(conversationId)) : message), origin: "history" as const
+      ...(message.forwardedChat ? expandForward(message, result.items, conversationId) : message), origin: "history" as const
     };
   }
 
   async history(conversationId: string, from: number, to: number, signal?: AbortSignal): Promise<InboundMessage[]> {
-    if (!this.subscribed(conversationId) || this.#chatId(conversationId).startsWith("ou_")) return [];
+    conversationId = this.address(conversationId).conversationId;
+    if (!this.subscribed(conversationId) || conversationId.startsWith("ou_")) return [];
     const output: InboundMessage[] = [];
     const seen = new Set<string>();
     const timeout = AbortSignal.timeout(15000);
@@ -529,7 +565,7 @@ export class FeishuChannel implements ChannelAdapter {
     let cursor: string | undefined;
     do {
       const params = new URLSearchParams({
-        container_id_type: "chat", container_id: this.#chatId(conversationId), start_time: String(Math.floor(from / 1000)),
+        container_id_type: "chat", container_id: conversationId, start_time: String(Math.floor(from / 1000)),
         end_time: String(Math.ceil(to / 1000)), sort_type: "ByCreateTimeAsc", page_size: "50"
       });
       if (cursor) params.set("page_token", cursor);
@@ -540,8 +576,10 @@ export class FeishuChannel implements ChannelAdapter {
         if (source?.upper_message_id) continue;
         const m = this.#normalize(source);
         if (!m || !Number.isSafeInteger(Number(source.create_time)) || Number(source.create_time) <= 0) throw new Error("Invalid Feishu history row");
-        if (m.conversationId === conversationId && m.occurredAt >= from && m.occurredAt < to && this.subscribed(conversationId, m.occurredAt))
+        if (m.conversationId === conversationId && m.occurredAt >= from && m.occurredAt < to && this.subscribed(conversationId, m.occurredAt)) {
+          if (m.peerId) this.observePeer(conversationId,m.peerId);
           output.push({ ...(m.forwardedChat ? await this.#expand(m, deadline) : m), origin: "history" });
+        }
         deadline.throwIfAborted();
       }
       if (!result.has_more) break;

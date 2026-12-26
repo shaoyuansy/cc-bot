@@ -17,6 +17,7 @@ export interface Attachment {
 export interface InboundMessage extends Destination {
   conversationType?: "chat" | "chat-room";
   privateConversation?: true;
+  peerId?: string;
   messageId: string;
   senderId: string;
   senderName?: string;

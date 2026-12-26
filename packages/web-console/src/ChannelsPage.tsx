@@ -198,8 +198,13 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
         setDraft(detailDraft(result.detail)); setLoadedDetail(result.detail);
         setFeedback(`${result.changed ? '配置已保存' : '配置未变化'}。${channelApplicationText(result)}`);
       } else {
-        const result = await api<DingtalkChannelCreated>(feishu ? '/channels/feishu' : '/channels/dingtalk', { method: 'POST', body:contactName ? {...body,contactName} : body });
+        const result = await api<DingtalkChannelCreated>(feishu ? '/channels/feishu' : '/channels/dingtalk', { method: 'POST', body:feishu ? {...body,channelId:undefined,contactName} : body });
         if (!live.current) return;
+        if (feishu) {
+          const detail = (result as DingtalkChannelCreated & {detail?: DingtalkChannelDetail}).detail;
+          if (!detail?.channelId || detail.target !== body.target) throw new ApiError(502, 'INVALID_RESPONSE');
+          body.channelId = detail.channelId;
+        }
         if (!validChannelCreated(result, body.channelId, provider)) throw new ApiError(502, 'INVALID_RESPONSE');
         setFeedback(feishu && !result.changed ? '该会话已收录，保留原有外发授权。' : `渠道「${body.name || body.channelId}」已保存。${receiveOnlyCreate ? '仅接收消息，连接情况以渠道卡片为准。' : channelApplicationText(result)}`);
       }
@@ -229,7 +234,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
     {editing ? <ActionMenu label={`渠道操作：${channelId}`} actions={[{ label: '编辑配置', onSelect: openDialog, disabled: !managed && channelStatus?.configurationSource === 'runtime' },
       ...(onIngress && channelStatus ? [{ label: ingressPending ? '核对接收状态' : ingressAction(channelStatus), onSelect: onIngress, disabled: !ingressPending && !!ingressUnavailable(channelStatus), description: managed ? undefined : ingressPending ? '上次操作结果未确认，只读核对后才能继续。' : ingressMenuDescription(channelStatus) }] : []),
       ...(fallbackAction ? [fallbackAction] : []),
-      ...(onDelete || managed ? [{ label: '删除渠道', onSelect: onDelete ?? (() => {}), danger: true, disabled: managed || channelStatus?.configurationSource === 'runtime' }] : [])]} />
+      ...(onDelete || managed ? [{ label: '删除渠道', onSelect: onDelete ?? (() => {}), danger: true, disabled: feishu ? !onDelete : managed || channelStatus?.configurationSource === 'runtime' }] : [])]} />
       : <button ref={addTriggerRef} type="button" className="channel-card channel-card--add" aria-haspopup="dialog" onClick={event => {
           if (saved) { reset(); setType(''); }
           openDialog(event.currentTarget);
@@ -548,15 +553,18 @@ export default function ChannelsPage({ id, initialChannel, onConversationRenamed
         return <div className="channel-card" data-channel-subscription="feishu" key={destination}>
           <a className="channel-card-select" href={'#/channels/' + encodeURIComponent(destination)}>
             <span className="channel-card-heading"><span className="channel-symbol" aria-hidden="true">{item.conversationType === 'chat-room' ? <RiGroupLine size={21}/> : <RiChat3Line size={21}/>}</span>
-              <span className="channel-card-identity"><strong>{item.name}</strong><span>飞书 · {conversationType(item.conversationType)} · {item.writesAuthorized ? '允许外发' : '仅接收'}</span></span>
+              <span className="channel-card-identity"><strong>{item.name}</strong><span>飞书 · {conversationType(item.conversationType)} · {item.ingress?.requestedPaused ? '已暂停接收' : item.writesAuthorized ? '允许外发' : '仅接收'}</span></span>
               {active && <Badge tone={item.writesAuthorized ? 'info' : 'warning'}>{item.writesAuthorized ? '兜底' : '兜底未授权'}</Badge>}
             </span>
             <span className="channel-card-bottom"><span className="feishu-chat-id">{item.feishuChatId}</span><ChannelCardHealth item={item}/></span>
             {channelRecoveryError(item.errorCode) && <span className="channel-card-error">{channelRecoveryError(item.errorCode)}</span>}
           </a>
           <div className="channel-card-actions">{item.editable
-            ? <ChannelConfiguration managed channelStatus={item} channelId={item.channelId} onSaved={() => {channels.refresh(); conversations.refresh();}} fallbackAction={fallback}/>
-            : <ActionMenu label={`渠道操作：${item.channelId}`} actions={[fallback]}/>}</div>
+            ? <ChannelConfiguration managed channelStatus={item} channelId={item.channelId} onSaved={() => {channels.refresh(); conversations.refresh();}} fallbackAction={fallback}
+                onDelete={item.removable ? trigger=>setRemovalRequest({item,trigger}) : undefined} onIngress={trigger=>setIngressRequest({item,trigger})}
+                ingressPending={pendingIngress.has(item.channelId)}/>
+            : <ActionMenu label={`渠道操作：${item.channelId}`} actions={[fallback,
+                {label:ingressAction(item),onSelect:trigger=>setIngressRequest({item,trigger}),disabled:!!ingressUnavailable(item)}]}/>}</div>
         </div>;
       }
       const isWeb = item.type === 'web-console', current = currentWeb.data;

@@ -57,7 +57,6 @@ const service = await startService({
 });
 
 if (channelExtension) channelExtension.attach(service);
-if (feishu) for (const {chatId,peerId} of service.channels.store.feishuPeers()) feishu.observePeer(chatId,peerId);
 
 if (feishu && (feishuConfig?.websocket || env.CC_FEISHU_WEBHOOK_PORT)) {
   // A merge_forward can arrive without a push, or before its children are readable.
@@ -67,7 +66,7 @@ if (feishu && (feishuConfig?.websocket || env.CC_FEISHU_WEBHOOK_PORT)) {
       if (service.signal.aborted) return;
       const through = Date.now();
       try {
-        await service.channels.recoverForwarded({channel:feishu.id, conversationId:id},
+        await service.channels.recoverForwarded(feishu.address(id),
           Math.max(since, (checked.get(id) ?? since) - 60_000), through, service.signal);
         checked.set(id, through);
       } catch {

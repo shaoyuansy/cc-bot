@@ -46,7 +46,7 @@ export function listenFeishu(credentials: { appId: string; appSecret: string }, 
       if (signal.aborted) return;
       const since = adapter.rooms?.rows().find(r => r.conversationId === id)?.subscribedAt ?? startedAt;
       try {
-        await recovery.recover(() => gateway.catchUp(adapter.id, id, since, through));
+        await recovery.recover(() => gateway.catchUp(adapter.address(id).channel, id, since, through));
         adapter.recoveryFailures.delete(id);
       } catch {
         if (signal.aborted) return;

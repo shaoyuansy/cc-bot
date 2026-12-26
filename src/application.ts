@@ -2035,7 +2035,7 @@ export class CCApplication {
   #replyFacts(entry: InboxEntry) {
     const { message } = entry;
     const env = this.#options.env ?? process.env;
-    const bot = message.channel === "dingtalk" ? env.CC_DINGTALK_SELF_ID : message.channel === "feishu" ? env.CC_FEISHU_BOT_ID : undefined;
+    const bot = message.channel === "dingtalk" ? env.CC_DINGTALK_SELF_ID : this.channels.isFeishu(message.channel) ? env.CC_FEISHU_BOT_ID : undefined;
     const quote = quoteOf(entry);
     const quoted = quote && this.channels.store.message(quote.channel, quote.conversationId, quote.messageId, true);
     const reply=this.channels.store.receipt(operationOf(entry)+":reply");
@@ -3070,7 +3070,7 @@ export class CCApplication {
 
 
   #audience({channel, conversationId}: Pick<SourceRef,"channel" | "conversationId">, message?: InboundMessage) {
-    const conversationType = channel === "feishu" ? this.channels.conversationType(channel, conversationId)
+    const conversationType = this.channels.isFeishu(channel) ? this.channels.conversationType(channel, conversationId)
       : message?.conversationType ?? (message?.privateConversation ? "chat" : undefined);
     return { conversationType: conversationType ?? "unknown",
       privateConversation: conversationType === undefined ? null : conversationType === "chat" };
@@ -3108,7 +3108,7 @@ export class CCApplication {
     if (task.sources.some(ref => ref.conversationId === route)) return this.#destination(task,route);
     // The Lead selects the conversation; use channel authorization, not task membership.
     const matches = this.channels.outboundChannelIds().flatMap(channel => {
-      if (!this.channels.allowsOutboundConversation(channel,route)) return [];
+      if (this.channels.destination(channel,route).channel !== channel || !this.channels.allowsOutboundConversation(channel,route)) return [];
       const anchor = this.channels.store.conversationAnchor(channel,route);
       return anchor ? [{source:{channel,conversationId:route,messageId:anchor.messageId},sequence:anchor.sequence}] : [];
     });
@@ -3253,8 +3253,9 @@ export class CCApplication {
     let privateConversation: boolean | undefined;
     if (configured?.startsWith("[")) {
       const [channel, room, privateRoom] = JSON.parse(configured) as [string,string,boolean];
-      channelId = channel; conversationId = room;
-      privateConversation = channel === "feishu" ? this.#audience({channel, conversationId:room}).privateConversation === true : privateRoom;
+      const target = this.channels.destination(channel,room);
+      channelId = target.channel; conversationId = target.conversationId;
+      privateConversation = this.channels.isFeishu(channel) ? this.#audience(target).privateConversation === true : privateRoom;
     }
     return { channelId: channelId && channels.includes(channelId) ? channelId : null, channels,
       ...(conversationId && { conversationId, privateConversation }) };
@@ -3610,12 +3611,16 @@ export class CCApplication {
   }
 
   #observeAssistance(pending: Receipt, receipt: DeliveryReceipt, onFollowUp?: () => void) {
-    if (receipt.id !== pending.id || receipt.channel !== pending.assistance?.channel ||
-        receipt.conversationId !== pending.assistance.conversationId) return false;
+    if (receipt.id !== pending.id || !pending.assistance) return false;
+    const target = this.channels.destination(pending.assistance.channel,pending.assistance.conversationId);
+    if (receipt.channel !== target.channel || receipt.conversationId !== target.conversationId) return false;
     const outcome = receipt.state === "sent" && receipt.messageId ? "sent"
       : receipt.state === "failed" ? "failed" : "unknown";
     if (outcome === "unknown") return true;
-    this.ledger.recordReceipt({ ...pending, outcome, messageId: receipt.messageId, at: undefined });
+    const resolved = outcome === "sent" && this.channels.isFeishu(target.channel) &&
+      pending.assistance.conversationId !== target.conversationId;
+    this.ledger.recordReceipt({ ...pending, ...(resolved && {assistance:{...pending.assistance,...target}}),
+      outcome, messageId: receipt.messageId, at: undefined }, resolved);
     this.#observedReceipt(receipt.id, "assistance", outcome, pending.taskId);
     if (outcome === "failed") {
       const task = this.ledger.task(pending.taskId);
