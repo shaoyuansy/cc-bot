@@ -38,5 +38,5 @@ export function configuredFeishu(env: NodeJS.ProcessEnv) {
     verificationToken: env.CC_FEISHU_VERIFICATION_TOKEN,
     encryptKey: env.CC_FEISHU_ENCRYPT_KEY, botOpenId: env.CC_FEISHU_BOT_ID
   });
-  return { adapter, rooms: [...new Set([...rooms, ...saved.rows().map(r => r.conversationId)])], websocket: mode === "websocket" };
+  return { adapter, get rooms() { return adapter.roomIds; }, websocket: mode === "websocket" };
 }

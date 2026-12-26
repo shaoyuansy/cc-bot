@@ -199,7 +199,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
         const result = await api<DingtalkChannelCreated>(feishu ? '/channels/feishu' : '/channels/dingtalk', { method: 'POST', body });
         if (!live.current) return;
         if (!validChannelCreated(result, body.channelId, provider)) throw new ApiError(502, 'INVALID_RESPONSE');
-        setFeedback(`渠道「${body.name || body.channelId}」已保存。${receiveOnlyCreate ? '仅接收消息，连接情况以渠道卡片为准。' : channelApplicationText(result)}`);
+        setFeedback(feishu && !result.changed ? '该会话已收录，保留原有外发授权。' : `渠道「${body.name || body.channelId}」已保存。${receiveOnlyCreate ? '仅接收消息，连接情况以渠道卡片为准。' : channelApplicationText(result)}`);
       }
       setSaved(true); onSaved();
     } catch (cause) {
@@ -444,7 +444,9 @@ export default function ChannelsPage({ id, initialChannel, onConversationRenamed
           setFallbackOverride(saved);
           setChannelFeedback({title:channelId?'已设为兜底渠道':'已取消兜底渠道',description:'已生效，无需重启。'});
         })
-        .catch(()=>setChannelFeedback({title:'未确认兜底渠道是否保存',description:'刷新页面核对当前设置。'}))
+        .catch(error=>setChannelFeedback(error instanceof ApiError && error.code === 'FEISHU_FALLBACK_RECEIVE_ONLY'
+          ? {title:'无法设置飞书兜底渠道',description:'请先在渠道配置中开启外发。'}
+          : {title:'未确认兜底渠道是否保存',description:'刷新页面核对当前设置。'}))
         .finally(()=>setFallbackBusy(false));
     },
   });
@@ -500,14 +502,20 @@ export default function ChannelsPage({ id, initialChannel, onConversationRenamed
       if (item.type === 'feishu') {
         const destination = item.destinationId;
         if (!destination) return null;
+        const active = isFallback('feishu',destination);
         const fallback = fallbackAction('feishu', destination);
+        if (!item.writesAuthorized && !active) {
+          fallback.disabled = true;
+          fallback.description = '此渠道仅接收消息，请先开启外发再设置兜底。';
+        }
         return <div className="channel-card" data-channel-subscription="feishu" key={destination}>
           <a className="channel-card-select" href={'#/channels/' + encodeURIComponent(destination)}>
             <span className="channel-card-heading"><span className="channel-symbol" aria-hidden="true">{item.conversationType === 'chat-room' ? <RiGroupLine size={21}/> : <RiChat3Line size={21}/>}</span>
               <span className="channel-card-identity"><strong>{item.name}</strong><span>飞书 · {conversationType(item.conversationType)} · {item.writesAuthorized ? '允许外发' : '仅接收'}</span></span>
-              {isFallback('feishu',destination) && <Badge tone="info">兜底</Badge>}
+              {active && <Badge tone={item.writesAuthorized ? 'info' : 'warning'}>{item.writesAuthorized ? '兜底' : '兜底未授权'}</Badge>}
             </span>
             <span className="channel-card-bottom"><span className="feishu-chat-id">{item.feishuChatId}</span><ChannelCardHealth item={item}/></span>
+            {channelRecoveryError(item.errorCode) && <span className="channel-card-error">{channelRecoveryError(item.errorCode)}</span>}
           </a>
           <div className="channel-card-actions">{item.editable
             ? <ChannelConfiguration managed channelStatus={item} channelId={item.channelId} onSaved={() => {channels.refresh(); conversations.refresh();}} fallbackAction={fallback}/>

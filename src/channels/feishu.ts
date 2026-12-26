@@ -81,15 +81,21 @@ export class FeishuChannel implements ChannelAdapter {
     this.#api = options.api ?? "https://open.feishu.cn/open-apis";
   }
 
+  readonly recoveryFailures = new Set<string>();
   get rooms() { return this.#options.rooms; }
+  get roomIds() {
+    return [...new Set([...(this.#options.deployedRooms ?? []), ...(this.rooms?.rows().map(r => r.conversationId) ?? [])])];
+  }
 
   configuredConversationType(id: string) {
     return this.rooms?.rows().find(row => row.conversationId === id)?.conversationType;
   }
 
   // One application transport delivers events for every chat. Match subscriptions by chat ID only.
-  subscribed(id: string) {
-    return !this.rooms || this.#options.deployedRooms?.includes(id) || this.rooms.rows().some(r => r.conversationId === id);
+  subscribed(id: string, occurredAt?: number) {
+    if (!this.rooms || this.#options.deployedRooms?.includes(id)) return true;
+    const room = this.rooms.rows().find(r => r.conversationId === id);
+    return !!room && (occurredAt === undefined || room.subscribedAt === undefined || occurredAt >= room.subscribedAt);
   }
 
   allowsOutboundConversation(id: string) {
@@ -97,9 +103,11 @@ export class FeishuChannel implements ChannelAdapter {
       ?? this.subscribed(id);
   }
 
-  async chatType(id: string) {
+  async chatInfo(id: string) {
     const chat = await this.#json("/im/v1/chats/" + encodeURIComponent(id), {signal: AbortSignal.timeout(10000)});
-    return chat.chat_mode === "p2p" ? "chat" : chat.chat_mode === "group" || chat.chat_mode === "topic" ? "chat-room" : undefined;
+    if (chat.chat_id !== undefined && chat.chat_id !== id || chat.chat_status && chat.chat_status !== "normal") return;
+    const type = chat.chat_mode === "p2p" ? "chat" : chat.chat_mode === "group" || chat.chat_mode === "topic" ? "chat-room" : undefined;
+    return { type, name: text(chat.name)?.trim() };
   }
 
   async searchGroups(name: string) {
@@ -109,7 +117,7 @@ export class FeishuChannel implements ChannelAdapter {
     do {
       const query = new URLSearchParams({query:name, page_size:"50", ...(cursor && {page_token:cursor})});
       const page = await this.#json("/im/v1/chats/search?" + query, {signal});
-      if (!Array.isArray(page.items)) throw Error("Incomplete Feishu chat list");
+      if (!Array.isArray(page.items) || (page.has_more !== undefined && typeof page.has_more !== "boolean")) throw Error("Incomplete Feishu chat list");
       for (const item of page.items) {
         if (item.chat_mode === "p2p" || (item.chat_status && item.chat_status !== "normal")) continue;
         if (typeof item.name === "string" && typeof item.chat_id === "string" && /^oc_[\w-]+$/.test(item.chat_id))
@@ -218,10 +226,10 @@ export class FeishuChannel implements ChannelAdapter {
     return Response.json({});
   }
 
-  async #authToken(): Promise<string> {
+  async #authToken(signal?: AbortSignal | null): Promise<string> {
     if (this.#auth && this.#auth.until > Date.now()) return this.#auth.token;
     const response = await this.#fetch(this.#api + "/auth/v3/tenant_access_token/internal", {
-      method: "POST", headers: { "content-type": "application/json" },
+      method: "POST", signal, headers: { "content-type": "application/json" },
       body: JSON.stringify({ app_id: this.#options.appId, app_secret: this.#options.appSecret })
     });
     const value = fields(await response.json());
@@ -234,7 +242,7 @@ export class FeishuChannel implements ChannelAdapter {
 
   async #request(path: string, init?: RequestInit, destination?: string): Promise<Response> {
     const headers = new Headers(init?.headers);
-    headers.set("authorization", `Bearer ${await this.#authToken()}`);
+    headers.set("authorization", `Bearer ${await this.#authToken(init?.signal)}`);
     if (destination && !this.allowsOutboundConversation(destination)) throw new FeishuError(403);
     return this.#fetch(this.#api + path, { ...init, headers });
   }
@@ -291,6 +299,8 @@ export class FeishuChannel implements ChannelAdapter {
         if (!(error instanceof FeishuError) || !replyTo || ![230011, 231003].includes(error.code ?? -1)) throw error;
         result = await json("/im/v1/messages?receive_id_type=chat_id", { ...value, uuid: providerId(id), receive_id: conversationId });
       }
+      // A contradictory destination cannot confirm delivery, even with a message ID.
+      if (result.chat_id !== undefined && result.chat_id !== conversationId) return { ...receipt, state: "unknown" };
       const messageId = text(result.message_id);
       return messageId ? { ...receipt, state: "sent", messageId, sentText } : { ...receipt, state: "unknown" };
     } catch (error) {
@@ -307,9 +317,23 @@ export class FeishuChannel implements ChannelAdapter {
     return { ...receipt, state: "recalled" };
   }
 
-  async history(conversationId: string, from: number, to: number): Promise<InboundMessage[]> {
+  async readMessage({conversationId, messageId}: Omit<ReceiveResource, "attachment">, signal?: AbortSignal) {
+    if (!this.subscribed(conversationId)) return;
+    const timeout = AbortSignal.timeout(5000);
+    const result = await this.#json("/im/v1/messages/" + encodeURIComponent(messageId),
+      {signal: signal ? AbortSignal.any([signal,timeout]) : timeout});
+    if (!Array.isArray(result.items)) return;
+    const row = result.items.find(m => m?.message_id === messageId && m.chat_id === conversationId);
+    const message = this.#normalize(row);
+    if (message?.kind === "message") return { ...message, origin: "history" as const };
+  }
+
+  async history(conversationId: string, from: number, to: number, signal?: AbortSignal): Promise<InboundMessage[]> {
     if (!this.subscribed(conversationId)) return [];
     const output: InboundMessage[] = [];
+    const seen = new Set<string>();
+    const timeout = AbortSignal.timeout(15000);
+    const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let cursor: string | undefined;
     do {
       const params = new URLSearchParams({
@@ -317,14 +341,19 @@ export class FeishuChannel implements ChannelAdapter {
         end_time: String(Math.ceil(to / 1000)), sort_type: "ByCreateTimeAsc", page_size: "50"
       });
       if (cursor) params.set("page_token", cursor);
-      const result = await this.#json(`/im/v1/messages?${params}`);
-      for (const source of Array.isArray(result.items) ? result.items : []) {
+      const result = await this.#json(`/im/v1/messages?${params}`, {signal:deadline});
+      if (!Array.isArray(result.items) || (result.has_more !== undefined && typeof result.has_more !== "boolean"))
+        throw new Error("Incomplete Feishu history");
+      for (const source of result.items) {
         const m = this.#normalize(source);
-        if (m?.conversationId === conversationId && m.occurredAt >= from && m.occurredAt < to) output.push({ ...m, origin: "history" });
+        if (!m || !Number.isSafeInteger(Number(source.create_time)) || Number(source.create_time) <= 0) throw new Error("Invalid Feishu history row");
+        if (m.conversationId === conversationId && m.occurredAt >= from && m.occurredAt < to && this.subscribed(conversationId, m.occurredAt))
+          output.push({ ...m, origin: "history" });
       }
-      const next = result.has_more === true ? text(result.page_token) : undefined;
-      if (result.has_more === true && (!next || next === cursor)) throw new Error("Feishu history did not advance");
-      cursor = next;
+      if (!result.has_more) break;
+      cursor = text(result.page_token);
+      if (!cursor || seen.has(cursor)) throw new Error("Feishu history did not advance");
+      seen.add(cursor);
     } while (cursor);
     return output;
   }

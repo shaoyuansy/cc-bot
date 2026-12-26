@@ -10,6 +10,8 @@ export type FeishuRoom = {
   target: string;
   name: string;
   writesAuthorized: boolean;
+  subscribedAt?: number;
+  resolvedName?: string;
 };
 
 export function validRoom(row: FeishuRoom) {
@@ -19,6 +21,8 @@ export function validRoom(row: FeishuRoom) {
     && ["chat", "chat-room"].includes(row.conversationType) && ["id", "name"].includes(row.targetKind)
     && typeof row.target === "string" && !!row.target.trim() && row.target.length <= 512
     && typeof row.name === "string" && row.name.length <= 80 && !(row.target + row.name).includes("\0")
+    && (row.subscribedAt === undefined || Number.isSafeInteger(row.subscribedAt) && row.subscribedAt > 0)
+    && (row.resolvedName === undefined || typeof row.resolvedName === "string")
     && typeof row.writesAuthorized === "boolean";
 }
 
@@ -37,7 +41,10 @@ export function feishuRooms(directory: string, account: string) {
   return {
     rows: (): readonly FeishuRoom[] => rows,
     save(row: FeishuRoom) {
-      const next = [...rows.filter(r => r.channelId !== row.channelId), row];
+      const next = rows.slice();
+      const index = next.findIndex(r => r.channelId === row.channelId);
+      if (index === -1) next.push(row);
+      else next[index] = row;
       mkdirSync(directory, {recursive:true});
       const temp = path + "." + randomUUID();
       try {

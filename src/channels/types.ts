@@ -147,7 +147,7 @@ export interface ChannelAdapter {
   localOnly?: true;
   configuredConversationType?(id: string): "chat" | "chat-room" | undefined;
   /** Events from unbound conversations are retained for discovery, without routing. */
-  subscribed?(conversationId: string): boolean;
+  subscribed?(conversationId: string, occurredAt?: number): boolean;
   /** The adapter may restrict outbound authorization by conversation. */
   allowsOutboundConversation?(conversationId: string): boolean;
   /** Omit for ingress-only channels. External operations are not channel sends. */

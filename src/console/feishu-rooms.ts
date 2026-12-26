@@ -7,7 +7,7 @@ const detail = (room: FeishuRoom) => ({...room, version: version(room), writesEd
 const lookupFailed = () => webError(400, "FEISHU_CHAT_LOOKUP_FAILED");
 
 export async function configureFeishu(request: WebRequest, adapter: FeishuChannel | undefined,
-  reserved: string[]) {
+  reserved: (channelId: string) => boolean) {
   if (!adapter?.rooms) return webError(409, "FEISHU_UNAVAILABLE");
   const config = adapter.rooms;
   const id = request.path.split("/")[3];
@@ -27,6 +27,7 @@ export async function configureFeishu(request: WebRequest, adapter: FeishuChanne
       !target.trim() || target.length > 512 || (targetKind !== "id" && targetKind !== "name") ||
       (conversationType !== "chat-room" && conversationType !== "chat")) return webError(400, "FEISHU_INVALID");
   let row: FeishuRoom;
+  let changed: boolean;
   if (create) {
     if (writesAuthorized) return webError(400, "FEISHU_INVALID");
     let conversationId = target.trim();
@@ -41,23 +42,32 @@ export async function configureFeishu(request: WebRequest, adapter: FeishuChanne
     if (typeof channelId !== "string") return webError(400, "FEISHU_INVALID");
     row = {channelId, conversationId, target:target.trim(), targetKind, conversationType, name:name.trim(), writesAuthorized:false};
     if (!validRoom(row)) return webError(400, "FEISHU_INVALID");
-    const actual = await adapter.chatType(conversationId).catch(lookupFailed);
-    if (!actual || actual !== conversationType) return webError(400, "FEISHU_TYPE_MISMATCH");
-    if (adapter.subscribed(conversationId)) return webError(409, "FEISHU_TARGET_EXISTS");
-    if (reserved.includes(channelId) || config.rows().some(r => r.channelId === channelId))
-      return webError(409, "FEISHU_EXISTS");
+    const actual = await adapter.chatInfo(conversationId).catch(lookupFailed);
+    if (actual?.type !== conversationType) return webError(400, "FEISHU_TYPE_MISMATCH");
+    // Recheck after the remote lookup. A concurrent save may have won the race.
+    const prior = config.rows().find(r => r.conversationId === conversationId);
+    changed = !prior;
+    if (prior && prior.channelId === row.channelId && prior.target === row.target && prior.targetKind === targetKind &&
+        prior.conversationType === conversationType && prior.name === row.name) {
+      row = prior;
+    } else {
+      if (adapter.subscribed(conversationId)) return webError(409, "FEISHU_TARGET_EXISTS");
+      if (reserved(channelId)) return webError(409, "FEISHU_EXISTS");
+      row.subscribedAt = Date.now();
+      if (actual.name) row.resolvedName = actual.name;
+    }
   } else {
     const prior = current() ?? webError(404, "FEISHU_NOT_FOUND");
     if (input.expectedVersion !== version(prior)) return webError(409, "FEISHU_VERSION_CONFLICT");
     if (target !== prior.target || targetKind !== prior.targetKind || conversationType !== prior.conversationType)
       return webError(400, "FEISHU_INVALID");
     row = {...prior, name:name.trim(), writesAuthorized};
+    changed = prior.name !== row.name || prior.writesAuthorized !== writesAuthorized;
     if (!validRoom(row)) return webError(400, "FEISHU_INVALID");
   }
   const savedVersion = version(row);
-  const changed = create || savedVersion !== input.expectedVersion;
   if (changed) config.save(row);
-  return {status:create ? 201 : 200, value:{ok:true, changed, liveApplied:true, restartRequired:false, detail:detail(row),
+  return {status:create && changed ? 201 : 200, value:{ok:true, changed, liveApplied:true, restartRequired:false, detail:detail(row),
     channel:{channelId:row.channelId, type:"feishu", enabled:true, savedVersion, runningVersion:savedVersion,
       liveApplied:true, restartRequired:false}}};
 }

@@ -63,7 +63,7 @@ export class ChannelGateway {
   }
 
   receive(message: InboundMessage, receivedAt?: number): boolean {
-    const archiveOnly = this.#adapters.get(message.channel)?.subscribed?.(message.conversationId) === false;
+    const archiveOnly = this.#adapters.get(message.channel)?.subscribed?.(message.conversationId, message.occurredAt) === false;
     const added = this.store.receive(message, receivedAt, archiveOnly);
     if (added) {
       if (message.origin && message.kind === "message" && (message.fromChannelAccount || message.sharedDws || !message.senderId)) this.#verifyPendingEchoes();

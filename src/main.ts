@@ -62,7 +62,7 @@ let callback: Server | undefined;
 if (feishu && feishuConfig?.websocket) {
   const { listenFeishu } = await import("./channels/feishu-websocket.ts");
   feishuStatus = listenFeishu({ appId: env.CC_FEISHU_APP_ID!, appSecret: env.CC_FEISHU_APP_SECRET! },
-    feishu, message => { service.channels.receive(message); }, service.signal);
+    feishu, message => { service.channels.receive(message); }, service.signal, service.channels);
 } else if (feishu && env.CC_FEISHU_WEBHOOK_PORT) {
   callback = createServer(async (request, response) => {
     if (request.method !== "POST" || request.url !== "/feishu/events") {
