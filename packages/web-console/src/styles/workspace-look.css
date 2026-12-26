@@ -262,3 +262,7 @@
 .feishu-results span:first-of-type { grid-column: 1; color: var(--board-muted); font-size: 12px; }
 .feishu-results span:last-child { grid-area: 1 / 2 / 3; align-self: center; }
 .feishu-chat-id { overflow-wrap: anywhere; }
+.feishu-deliveries { flex: none; max-height: 35vh; overflow: auto; padding: 8px 16px; font-size: 13px; border-bottom: 1px solid var(--board-border); }
+.feishu-deliveries summary { cursor: pointer; color: var(--board-muted); }
+.feishu-deliveries p { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; overflow-wrap: anywhere; }
+.feishu-deliveries p span:first-child { flex: 1 1 160px; }

@@ -4,6 +4,7 @@ import { revisionOf, webError, type WebRequest } from "./web.ts";
 
 const version = (room: FeishuRoom) => revisionOf(JSON.stringify(room));
 const detail = (room: FeishuRoom) => ({...room, version: version(room), writesEditable: true});
+const directoryFailed = () => webError(400,"FEISHU_DIRECTORY_FAILED");
 const lookupFailed = () => webError(400, "FEISHU_CHAT_LOOKUP_FAILED");
 
 export async function configureFeishu(request: WebRequest, adapter: FeishuChannel | undefined,
@@ -11,9 +12,13 @@ export async function configureFeishu(request: WebRequest, adapter: FeishuChanne
   if (!adapter?.rooms) return webError(409, "FEISHU_UNAVAILABLE");
   const config = adapter.rooms;
   const id = request.path.split("/")[3];
-  if (id === "groups" && request.method === "POST") {
+  if ((id === "groups" || id === "people") && request.method === "POST") {
     const {query} = await request.body();
     if (typeof query !== "string" || !query.trim() || query.length > 128) return webError(400, "FEISHU_INVALID");
+    if (id === "people") {
+      const people = await adapter.searchEmployees(query).catch(directoryFailed);
+      return {value:{items:people.map(person => ({...person,bound:adapter.subscribed(adapter.peerConversation(person.id) ?? person.id)}))}};
+    }
     const results = await adapter.searchGroups(query.trim()).catch(lookupFailed);
     return {value:{items:results.map(group => ({...group, bound:adapter.subscribed(group.id)}))}};
   }
@@ -31,18 +36,28 @@ export async function configureFeishu(request: WebRequest, adapter: FeishuChanne
   if (create) {
     if (writesAuthorized) return webError(400, "FEISHU_INVALID");
     let conversationId = target.trim();
-    if (targetKind === "name") {
-      if (conversationType !== "chat-room") return webError(400, "FEISHU_INVALID");
+    let contact: {id:string; name:string} | undefined;
+    if (conversationType === "chat" && (targetKind === "name" || conversationId.startsWith("ou_"))) {
+      const query = targetKind === "name" ? conversationId : input.contactName;
+      if (typeof query !== "string" || !query.trim() || query.length > 128) return webError(400,"FEISHU_INVALID");
+      const matches = (await adapter.searchEmployees(query).catch(directoryFailed))
+        .filter(person => targetKind === "name" || person.id === conversationId);
+      if (matches.length !== 1) return webError(400, "FEISHU_PERSON_AMBIGUOUS");
+      contact = matches[0]!;
+      conversationId = adapter.peerConversation(contact.id) ?? contact.id;
+    } else if (targetKind === "name") {
       const matches = (await adapter.searchGroups(conversationId).catch(lookupFailed)).filter(g => g.name === conversationId);
       if (matches.length !== 1) return webError(400, "FEISHU_NAME_AMBIGUOUS");
       conversationId = matches[0]!.id;
     }
-    if (!/^oc_[\w-]+$/.test(conversationId)) return webError(400, "FEISHU_CHAT_ID_INVALID");
+    if (!contact && !/^oc_[\w-]+$/.test(conversationId)) return webError(400, "FEISHU_CHAT_ID_INVALID");
     const channelId = input.channelId ?? "feishu-" + conversationId;
     if (typeof channelId !== "string") return webError(400, "FEISHU_INVALID");
     row = {channelId, conversationId, target:target.trim(), targetKind, conversationType, name:name.trim(), writesAuthorized:false};
+    if (contact) row.peerId = contact.id;
     if (!validRoom(row)) return webError(400, "FEISHU_INVALID");
-    const actual = await adapter.chatInfo(conversationId).catch(lookupFailed);
+    const actual = contact && conversationId === contact.id ? {type:"chat", name:contact.name}
+      : await adapter.chatInfo(conversationId).catch(lookupFailed);
     if (actual?.type !== conversationType) return webError(400, "FEISHU_TYPE_MISMATCH");
     // Recheck after the remote lookup. A concurrent save may have won the race.
     const prior = config.rows().find(r => r.conversationId === conversationId);
@@ -51,10 +66,10 @@ export async function configureFeishu(request: WebRequest, adapter: FeishuChanne
         prior.conversationType === conversationType && prior.name === row.name) {
       row = prior;
     } else {
-      if (adapter.subscribed(conversationId)) return webError(409, "FEISHU_TARGET_EXISTS");
+      if (adapter.subscribed(conversationId) || config.rows().some(r => r.chatId === conversationId)) return webError(409, "FEISHU_TARGET_EXISTS");
       if (reserved(channelId)) return webError(409, "FEISHU_EXISTS");
       row.subscribedAt = Date.now();
-      if (actual.name) row.resolvedName = actual.name;
+      if (contact || actual.name) row.resolvedName = contact?.name ?? actual.name;
     }
   } else {
     const prior = current() ?? webError(404, "FEISHU_NOT_FOUND");

@@ -8,16 +8,19 @@ import { feishuRooms } from "../src/channels/feishu-subscriptions.ts";
 import { createWebAPI } from "../src/console/web-api.ts";
 
 const input = {channelId:"team", targetKind:"id", target:"oc_group", conversationType:"chat-room", name:"Team"};
-async function fixture(t: TestContext, deployedRooms: string[] = []) {
+async function fixture(t: TestContext, deployedRooms: string[] = [], mock?: (url: URL, init?:RequestInit) => Response | undefined) {
   const dir = await mkdtemp(join(tmpdir(), "cc-feishu-config-"));
   const store = new ChannelStore(":memory:");
   t.after(async () => { store.close(); await rm(dir, {recursive:true, force:true}); });
   const writes: string[] = [];
   const provider = {lookup:undefined as (() => Promise<void>) | undefined, pages: [] as unknown[], receiptChat: undefined as string | undefined, quoted: [] as unknown[]};
   const adapter = new FeishuChannel({appId:"fixture", appSecret:"unused", deployedRooms, rooms:feishuRooms(dir, "fixture"),
-    fetch: async url => {
+    fetch: async (url,init) => {
       const path = new URL(String(url)).pathname;
       if (path.includes("/auth/")) return Response.json({code:0, tenant_access_token:"test", expire:3600});
+      const response = mock?.(new URL(String(url)),init);
+      if (response) return response;
+      if (path.endsWith("/employees/search")) return Response.json({code:0,data:{employees:[],page_response:{has_more:false}}});
       if (path.endsWith("/chats/search")) {
         const params = new URL(String(url)).searchParams;
         assert.ok(params.get("query"));
@@ -87,7 +90,7 @@ test("Feishu name lookup rejects ambiguity, wrong types and duplicate chat bindi
   await add({target:"Team"});
   await assert.rejects(add({target:"Team",channelId:"another"}),/FEISHU_TARGET_EXISTS/);
   await writeFile(join(dir,"console-conversation-names.json"),JSON.stringify({[JSON.stringify(["feishu","oc_dm"])]:"Alice"}));
-  await assert.rejects(add({channelId:"direct",conversationType:"chat",target:"Alice"}),/FEISHU_INVALID/);
+  await assert.rejects(add({channelId:"direct",conversationType:"chat",target:"Alice"}),/FEISHU_PERSON_AMBIGUOUS/);
   await add({channelId:"direct",conversationType:"chat",targetKind:"id",target:"oc_dm"});
   assert.equal(channels.conversationType("feishu","oc_dm"),"chat");
   assert.equal(channels.conversationType("feishu","oc_group"),"chat-room");
@@ -287,4 +290,225 @@ test("Feishu history cancellation applies to the token request too",async()=>{
   }});
   await assert.rejects(adapter.history("oc_demo",0,1000,signal),{name:"AbortError"});
   assert.equal(messagesRead,0);
+});
+
+const success = (data:unknown) => Response.json({code:0,data});
+const person = (employee_id:string, name="陈一") => ({base_info:{employee_id,name:{name:{default_value:name}}}});
+const direct = {conversationType:"chat",targetKind:"id",target:"ou_one",contactName:"陈一",channelId:"contact"};
+const open = async (request: Awaited<ReturnType<typeof fixture>>["request"], enabled:boolean) => {
+  const path = "/channels/feishu/contact";
+  const {version} = await request("GET",path) as {version:string};
+  await request("PATCH",path,{...direct,writesAuthorized:enabled,expectedVersion:version});
+};
+
+test("Feishu direct search checks all pages and authorizes only the selected person; first contact keeps one route", async t => {
+  let ambiguous = true;
+  const sent:unknown[] = [];
+  const {adapter,channels,request,dir} = await fixture(t,[],(url,init)=>{
+    if (url.pathname.endsWith("/employees/search")) {
+      const body = JSON.parse(String(init?.body));
+      assert.equal(url.searchParams.get("employee_id_type"),"open_id");
+      assert.deepEqual(body.required_fields,["base_info.employee_id","base_info.name.name"]);
+      if (body.page_request.page_token === "next") return success({employees:ambiguous?[person("ou_two")]:[],page_response:{has_more:false}});
+      return success({employees:[person("ou_one"),person("ou_other","陈一二")],page_response:{has_more:true,page_token:"next"}});
+    }
+    if (url.searchParams.has("receive_id_type")) {
+      sent.push([url.searchParams.get("receive_id_type"),JSON.parse(String(init?.body)).receive_id]);
+      return success({message_id:"om_first",chat_id:"oc_real"});
+    }
+    if (url.searchParams.has("container_id")) {
+      assert.equal(url.searchParams.get("container_id"),"oc_real");
+      return success({items:[]});
+    }
+  });
+  const base="/channels/feishu";
+  const lookup = () => channels.resolveDirectAssistanceRecipient("feishu","陈一");
+  assert.deepEqual(await request("POST",base+"/people",{query:"陈一"}),{items:[
+    {id:"ou_one",name:"陈一",bound:false},{id:"ou_two",name:"陈一",bound:false}]});
+  await assert.rejects(request("POST",base,{...direct,targetKind:"name",target:"陈一"}),/FEISHU_PERSON_AMBIGUOUS/);
+  await assert.rejects(request("POST",base,{...direct,target:"ou_other"}),/FEISHU_PERSON_AMBIGUOUS/);
+  await request("POST",base,direct);
+  assert.equal(await lookup(),undefined);
+  assert.deepEqual(adapter.roomIds,[]);
+  await open(request,true);
+  assert.equal(await lookup(),undefined);
+  ambiguous = false;
+  assert.equal(await channels.resolveDirectAssistanceRecipient("feishu","陈一","ou_two"),undefined);
+  const destination = await lookup();
+  assert.deepEqual(destination,{channel:"feishu",conversationId:"ou_one",recipientId:"ou_one"});
+  assert.deepEqual(sent,[]);
+  const intent = {channel:"feishu",conversationId:"ou_one",id:"first",text:"你好"};
+  assert.equal((await channels.send(intent)).state,"sent");
+  assert.equal((await channels.send(intent)).state,"sent");
+  assert.deepEqual(sent,[["open_id","ou_one"]]);
+  assert.equal(feishuRooms(dir,"fixture").rows()[0]?.chatId,"oc_real");
+  assert.deepEqual(adapter.roomIds,["ou_one"]);
+  await adapter.history("ou_one",0,Date.now());
+  await adapter.handleEvent({event_type:"im.message.receive_v1"},{
+    sender:{sender_type:"user",sender_id:{open_id:"ou_one"}},
+    message:{chat_type:"p2p",chat_id:"oc_real",message_id:"om_reply",parent_id:"om_first",content:'{"text":"在的"}'}
+  },message=>{channels.receive(message);});
+  assert.equal(channels.nextBatch(1)[0]?.message.conversationId,"ou_one");
+  assert.equal((await request("GET","/conversations") as {items:unknown[]}).items.length,1);
+  await open(request,false);
+  assert.equal(await lookup(),undefined);
+  assert.equal((await channels.send({...intent,id:"another"})).state,"failed");
+  assert.equal(sent.length,1);
+});
+
+test("Feishu contact lookup cannot override an existing receive-only DM or bind a partial directory result",async t=>{
+  let broken = false;
+  const {request,adapter,channels} = await fixture(t,[],url=>url.pathname.endsWith("/employees/search") ?
+    success({employees:[person("ou_one")],page_response:{has_more:broken}}) : undefined);
+  adapter.observePeer("oc_dm","ou_one");
+  await request("POST","/channels/feishu",{...input,conversationType:"chat",target:"oc_dm"});
+  await assert.rejects(request("POST","/channels/feishu",direct),/FEISHU_TARGET_EXISTS/);
+  assert.equal(await channels.resolveDirectAssistanceRecipient("feishu","陈一"),undefined);
+  broken = true;
+  await assert.rejects(request("POST","/channels/feishu/people",{query:"陈一"}),/FEISHU_DIRECTORY_FAILED/);
+});
+
+test("Feishu merged messages stay quoted; history fills a missing card and enriches duplicates once",async t=>{
+  const at = Date.now(), root = {chat_id:"oc_group",message_id:"om_root",create_time:String(at),msg_type:"merge_forward"};
+  const child = (message_id:string, upper_message_id:string, text:string) => ({message_id,upper_message_id,
+    msg_type:"text",body:{content:JSON.stringify({text})},sender:{id:"ou_child"},mentions:[{id:"ou_at"}]});
+  const nested = {...child("nest","om_root",""),msg_type:"merge_forward"};
+  const rows = [root,child("a","nest","nested"),nested,child("b","om_root","hello"),child("b","om_root","duplicate"),
+    child("leak","unrelated","unrelated"),{...child("gone","om_root","hidden"),deleted:true}];
+  let ready = false;
+  const {adapter,channels,provider} = await fixture(t,["oc_group"],url=>url.pathname.endsWith("/messages/om_root")
+    ? ready ? success({items:rows}) : Response.json({code:999}) : undefined);
+  await adapter.handleEvent({event_type:"im.message.receive_v1"},{message:{...root,chat_type:"group"},sender:{sender_id:{open_id:"ou_parent"}}},
+    message=>{channels.receive(message);});
+  assert.equal(channels.nextBatch(1)[0]?.message.forwardedChatCount,0);
+  ready = true;
+  provider.pages.push({items:rows},{items:rows},{items:rows});
+  const target = {channel:"feishu",conversationId:"oc_group"};
+  assert.equal(await channels.recoverForwarded(target,at-1,at+1),0);
+  const batch = channels.nextBatch(10);
+  assert.equal(batch.length,1);
+  const message = batch[0]!.message;
+  assert.equal(message.senderId,"ou_parent");
+  assert.equal(message.mentions,undefined);
+  assert.equal(message.forwardedChatCount,4);
+  assert.match(message.text,/nested/);
+  assert.match(message.text,/hello/);
+  assert.doesNotMatch(message.text,/duplicate|unrelated|hidden/);
+  assert.equal((await adapter.readMessage(message))?.text,message.text);
+  channels.acknowledge([batch[0]!.sequence]);
+  assert.equal(await channels.recoverForwarded(target,at-1,at+1),0);
+  assert.deepEqual(channels.nextBatch(10),[]);
+  const second = new ChannelStore(":memory:");
+  t.after(()=>second.close());
+  const fresh = new ChannelGateway({store:second,adapters:[adapter]});
+  assert.equal(await fresh.recoverForwarded(target,at-1,at+1),1);
+  assert.equal(fresh.nextBatch(10)[0]?.message.text,message.text);
+});
+
+test("Feishu async status verifies the exact chat and reports read evidence separately without resending",async t=>{
+  let chat = "oc_group", deleted = false, unavailable = false, reads=0;
+  const {request,channels,writes} = await fixture(t,["oc_group","oc_other"],url=>{
+    if (url.pathname.endsWith("/messages/out")) return success({items:[{chat_id:chat,message_id:"out",deleted,sender:{sender_type:"app",id:"fixture"}}]});
+    if (url.pathname.endsWith("/out/read_users")) {
+      reads++;
+      if (unavailable) return Response.json({code:230033});
+      return url.searchParams.has("page_token") ? success({items:[{user_id:"ou_a"},{user_id:"ou_b"}],has_more:false}) :
+        success({items:[{user_id:"ou_a"}],has_more:true,page_token:"next"});
+    }
+  });
+  const intent = {id:"receipt",channel:"feishu",conversationId:"oc_group",text:"hi"};
+  await channels.send(intent);
+  const path="/channels/feishu/deliveries/query";
+  const query=()=>request("POST",path,intent);
+  assert.deepEqual(await query(),{state:"sent",verified:true,readers:2});
+  await assert.rejects(request("POST",path,{...intent,conversationId:"oc_other"}),/FEISHU_NOT_FOUND/);
+  unavailable=true;
+  assert.deepEqual(await query(),{state:"sent",verified:true,readers:undefined});
+  chat="oc_other";
+  assert.deepEqual(await query(),{state:"sent",verified:false,readers:undefined});
+  channels.store.reserve({...intent,id:"pending",state:"pending",providerId:"out"});
+  assert.equal((await channels.refresh("pending"))?.state,"pending");
+  chat="oc_group";
+  assert.equal((await channels.refresh("pending"))?.state,"sent");
+  deleted=true;
+  assert.equal((await query() as {state:string}).state,"recalled");
+  assert.equal(reads,3);
+  assert.equal(writes.length,1);
+});
+
+test("Router can start a reviewed private request by name without a prior conversation",async t=>{
+  const {CCApplication} = await import("../src/application.ts");
+  const {TaskLedger} = await import("../src/ledger/index.ts");
+  const {withReplyReview} = await import("./fixtures/reply-review.ts");
+  const sent:string[]=[];
+  const {request,channels,dir} = await fixture(t,["oc_group"],(url,init)=>{
+    if (url.pathname.endsWith("/employees/search")) return success({employees:[person("ou_one")],page_response:{has_more:false}});
+    if (url.searchParams.has("receive_id_type")) {
+      sent.push(JSON.parse(String(init?.body)).receive_id);
+      return success({message_id:"om_private",chat_id:"oc_actual"});
+    }
+  });
+  await request("POST","/channels/feishu",direct);
+  await open(request,true);
+  const ledger = new TaskLedger(":memory:");
+  const app = new CCApplication({dataDir:dir,workspace:dir,channels,ledger,
+    run:withReplyReview(async()=>({sessionId:"test",durationMs:1,text:"",output:{action:"assist",title:"Verify",
+      assistance:{channelId:"feishu",privateOnly:true,recipientName:"陈一",text:"请确认时间。",nextStep:"核对时间",checkAt:"2090-01-01T00:00:00Z"}}}))});
+  t.after(async()=>{await app.close();ledger.close();});
+  channels.receive({channel:"feishu",conversationId:"oc_group",messageId:"om_start",senderId:"ou_other",
+    conversationType:"chat-room",kind:"message",revision:"original",text:"请私聊陈一确认时间",occurredAt:Date.now()});
+  await app.poll();
+  await app.waitForControl();
+  assert.deepEqual(sent,["ou_one"]);
+  const plan=ledger.tasks()[0]?.followUp?.plan;
+  assert.ok(plan?.kind==="person");
+  assert.equal(ledger.receipt(plan.receiptId)?.messageId,"om_private");
+});
+
+test("Feishu incomplete send receipt is checked asynchronously without a second send or an unverified binding",async t=>{
+  let sender = "another-app", chat = "oc_group", sends = 0;
+  const {request,channels,adapter,dir} = await fixture(t,[],url=>{
+    if (url.pathname.endsWith("/employees/search")) return success({employees:[person("ou_one")],page_response:{has_more:false}});
+    if (url.searchParams.has("receive_id_type")) {
+      sends++;
+      return success({message_id:"om_pending"});
+    }
+    if (url.pathname.endsWith("/messages/om_pending")) return success({items:[{
+      message_id:"om_pending",chat_id:chat,sender:{id:sender,sender_type:"app"}
+    }]});
+  });
+  await request("POST","/channels/feishu",direct);
+  await open(request,true);
+  const intent={id:"attempt",channel:"feishu",conversationId:"ou_one",text:"核对"};
+  assert.equal((await channels.send(intent)).state,"pending");
+  assert.equal((await channels.refresh(intent.id))?.state,"pending");
+  sender="fixture";
+  assert.equal((await channels.refresh(intent.id))?.state,"pending");
+  assert.deepEqual(adapter.roomIds,[]);
+  chat="oc_dm";
+  assert.equal((await channels.refresh(intent.id))?.messageId,"om_pending");
+  assert.equal((await channels.send(intent)).state,"sent");
+  assert.equal(sends,1);
+  const restarted=new FeishuChannel({appId:"fixture",appSecret:"unused",rooms:feishuRooms(dir,"fixture"),fetch:async()=>{throw Error("unexpected");}});
+  assert.deepEqual(restarted.roomIds,["ou_one"]);
+  const inbound=(id:string)=>restarted.handleEvent({event_type:"im.message.receive_v1"},{
+    sender:{sender_type:"user",sender_id:{open_id:id}},message:{chat_type:"p2p",chat_id:chat,message_id:"reply"}
+  },message=>{channels.receive(message);});
+  assert.equal((await inbound("ou_other")).status,400);
+  assert.equal((await inbound("ou_one")).status,200);
+  assert.equal(channels.nextBatch(1)[0]?.message.conversationId,"ou_one");
+});
+
+test("Feishu uncertain send without a message ID stays unknown; checking status never replays it",async t=>{
+  let attempts=0;
+  const {channels,request}=await fixture(t,["oc_chat"],url=>{
+    if (url.searchParams.has("receive_id_type")) { attempts++; throw Error("timeout"); }
+    throw Error("unexpected lookup");
+  });
+  const intent={channel:"feishu",conversationId:"oc_chat",id:"unknown",text:"where?"};
+  assert.equal((await channels.send(intent)).state,"unknown");
+  const result=await request("POST","/channels/feishu/deliveries/query",intent) as {state:string};
+  assert.equal(result.state,"unknown");
+  assert.equal((await channels.send(intent)).state,"unknown");
+  assert.equal(attempts,1);
 });

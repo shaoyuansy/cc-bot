@@ -201,6 +201,8 @@ export function errorText(error: unknown) {
     if (error.code === 'EVOLUTION_CONTENT_TOO_LARGE') return '此条目内容过大，暂不能在此查看。';
     if (error.code === 'EVOLUTION_BUSY') return '自进化记录正在更新，请稍后重新获取。';
     if (error.code === 'EVOLUTION_READ_FAILED' || error.code === 'EVOLUTION_UNAVAILABLE') return '内容暂不可读，请检查连接或稍后重试。';
+    if (error.code === 'FEISHU_DIRECTORY_FAILED') return '无法读取飞书联系人，请检查应用的搜索员工、查看员工姓名权限和通讯录授权范围。';
+    if (error.code === 'FEISHU_PERSON_AMBIGUOUS') return '未找到唯一匹配的联系人，请重新查询并核对人员 ID。';
     if (error.code === 'FEISHU_CHAT_LOOKUP_FAILED') return '无法读取飞书会话，请检查会话 ID、机器人是否已加入及应用的群信息读取权限。';
     if (error.code === 'FEISHU_NAME_AMBIGUOUS') return '未找到唯一匹配的会话，请改用飞书会话 ID。';
     if (error.code === 'FEISHU_TYPE_MISMATCH') return '飞书返回的会话类型与所选类型不一致，请核对群聊或私聊。';

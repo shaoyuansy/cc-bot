@@ -68,6 +68,46 @@ A receive-only extension omits `adapter.send`. Its incoming messages still reach
 
 An ingress extension can also set `adapter.localOnly: true` to keep Router messages in its local conversation. The gateway stores these messages locally without calling a provider transport. Local receipts are distinct from task delivery and cannot be used as external assistance destinations.
 
+### 飞书联系人、合并转发和投递查询
+
+复用当前自建应用的机器人身份和 `tenant_access_token`。管理员在飞书开放平台的权限管理中开通所需的应用权限，配置通讯录数据范围和应用可用范围并发布生效。无需个人登录或在控制台粘贴令牌。
+
+| 功能 | 飞书接口 | 应用权限 |
+| --- | --- | --- |
+| 按完整姓名查找 | [POST /directory/v1/employees/search](https://open.feishu.cn/document/directory-v1/employee/search) | `directory:employee:search` 和 `directory:employee.base.name.name:read`。已有员工基础信息读取权限可覆盖姓名字段 |
+| 首次私聊 | [POST /im/v1/messages](https://open.feishu.cn/document/server-docs/im-v1/message/create) | `im:message:send_as_bot` 或已有 `im:message`。收件人应在应用可用范围内 |
+| 合并转发和消息核验 | [GET /im/v1/messages/:message_id](https://open.feishu.cn/document/server-docs/im-v1/message/get) 和 [GET /im/v1/messages](https://open.feishu.cn/document/server-docs/im-v1/message/list) | `im:message:readonly` 或已有 `im:message`。群聊另需 `im:message.group_msg`，机器人须在群中 |
+| 查询已读人数 | [GET /im/v1/messages/:message_id/read_users](https://open.feishu.cn/document/server-docs/im-v1/message/read_users) | 上述消息读取权限已覆盖。限当前机器人在 7 天内发出的消息 |
+
+**首次私聊**　在控制台选择「添加渠道 → 飞书 → 私聊 → 按名称」。输入完整姓名，核对人员 Open ID 后保存，在渠道卡片单独开启外发。搜索只取姓名和 Open ID。名称模糊匹配、同名未确认、无权限或结果不完整时，按姓名发起的私聊不会自动选择人员。仅当有明确人员标识才能区分同名者。外发授权绑定到人，修改显示名不会改变收件人。
+
+首次联系使用 `receive_id_type=open_id`。查询和保存不发送探测消息。新联系人以 `ou_` 作为稳定的本地会话键，收到真实[单聊会话 ID](https://open.feishu.cn/document/group/faq) 后保存 `oc_` 映射，后续回信和历史沿用同一渠道。已有明确私聊记录时沿用原会话。应用不能用未授权的联系人替代已收录目标。
+
+**合并转发**　实时推送和引用读取按 `upper_message_id` 还原嵌套引用，保留发言人、时间和文本。非文本子消息显示类型，已撤回内容显示占位。已绑定且有会话 ID 的渠道约每 30 秒检查一次近期历史，补拉漏推的合并转发和暂缺的明细。补齐内容不会重新交办已处理的消息。
+
+**投递查询**　打开飞书渠道会话，展开「最近 20 条外发回执」，对有消息 ID 的记录点「查询状态」。控制台核对消息 ID 和会话，另行查询已读人数。普通消息没有[批量消息进度](https://open.feishu.cn/document/server-docs/im-v1/batch_message/get_progress)。飞书已受理、消息已撤回、暂无已读记录和已读信息不可用分别展示。首次私聊只有消息 ID 时，已有回执核对流程可异步查询消息并确认单聊。超时未取得消息 ID 时保留未知结果，不自动重发。
+
+<details>
+<summary>用 lark-cli 预览飞书请求</summary>
+
+以下示例均使用虚构标识和 `--dry-run`，只打印请求。搜索下一页时把 `page_response.page_token` 放入 `page_request.page_token`。历史和已读查询使用查询参数 `page_token`。上述接口的文档频率上限为每分钟 1000 次、每秒 50 次，发送消息还受同一会话限流约束。
+
+```sh
+lark-cli api POST /open-apis/directory/v1/employees/search --as bot --dry-run \
+  --params '{"employee_id_type":"open_id"}' \
+  --data '{"query":"示例姓名","page_request":{"page_size":100},"required_fields":["base_info.employee_id","base_info.name.name"]}'
+lark-cli api POST /open-apis/im/v1/messages --as bot --dry-run \
+  --params '{"receive_id_type":"open_id"}' \
+  --data '{"receive_id":"ou_example","msg_type":"text","content":"{\"text\":\"示例消息\"}"}'
+lark-cli api GET /open-apis/im/v1/messages/om_example --as bot --dry-run
+lark-cli api GET /open-apis/im/v1/messages --as bot --dry-run \
+  --params '{"container_id_type":"chat","container_id":"oc_example","page_size":50}'
+lark-cli api GET /open-apis/im/v1/messages/om_example/read_users --as bot --dry-run \
+  --params '{"user_id_type":"open_id","page_size":100}'
+```
+
+</details>
+
 ### Feishu message resources
 
 For images and files sent by users, CC Bot downloads the resource through Feishu's `GET /im/v1/messages/:message_id/resources/:file_key` API. The Feishu application must have a published version with resource access (`im:resource`) and a message-read scope (`im:message` or `im:message:readonly`) in addition to the event subscription scope used to receive private messages. The narrower receive-event scope alone can deliver the message while still denying resource downloads. When Feishu rejects a resource request, the stored attachment receipt preserves the HTTP/API error detail for diagnosis.

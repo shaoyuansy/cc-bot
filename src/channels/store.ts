@@ -165,6 +165,7 @@ export class ChannelStore {
         SET body = json_set(channel_inbox.body, '$.own', json('true')), acknowledged = 1
       WHERE json_extract(excluded.body, '$.own') = 1 AND channel_inbox.acknowledged = 0`)
       .run(channel, conversationId, messageId, kind, revision, JSON.stringify(stored), receivedAt, Date.now(), Number(own || archiveOnly));
+    if (channel === "feishu" && !inserted.changes && message.forwardedChat) this.enrichForwardedChat(message);
     // History can arrive without a type before the live event. Enrich without redelivering.
     if (message.conversationType && (inserted.changes === 0 || own)) {
       this.#db.prepare(`UPDATE channel_inbox SET body = json_set(body, '$.conversationType', ?)
@@ -576,6 +577,19 @@ export class ChannelStore {
       WHERE current.sequence = ? AND current.kind = 'message' AND current.acknowledged NOT IN (?, ?)
         AND coalesce(json_array_length(json_extract(current.body, '$.attachments')), 0) = 0
         AND current.sequence = (${currentMessageSequence("current")})`).run(JSON.stringify(attachments), sequence, refused, failed);
+  }
+
+  feishuPeers() {
+    return this.#db.prepare(`SELECT DISTINCT conversation_id AS chatId, json_extract(body,'$.senderId') AS peerId
+      FROM channel_inbox WHERE channel='feishu' AND kind='message' AND conversation_id GLOB 'oc_*'
+        AND json_extract(body,'$.conversationType')='chat' AND json_extract(body,'$.senderId') GLOB 'ou_*'
+        AND coalesce(json_extract(body,'$.own'),0)=0`).all() as {chatId:string; peerId:string}[];
+  }
+
+  recentFeishuReceipts(conversationId: string): DeliveryReceipt[] {
+    const rows = this.#db.prepare(`SELECT body FROM channel_receipt WHERE json_extract(body, '$.channel') = 'feishu'
+      AND json_extract(body, '$.conversationId') = ? ORDER BY rowid DESC LIMIT 20`).all(conversationId) as {body:string}[];
+    return rows.map(row => JSON.parse(row.body) as DeliveryReceipt);
   }
 
   receipt(id: string): DeliveryReceipt | undefined {

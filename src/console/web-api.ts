@@ -387,7 +387,22 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         dingtalkReceiveOnlyCreate: !!options.dingtalkSubscriptions,
         channels: rows.map(x => ({ type: x.type, channelId: x.channelId, enabled: x.enabled, editable: false, config: null })) });
     }
-    if ((path === "/channels/feishu" || path === "/channels/feishu/groups") && method === "POST" ||
+    if (method === "POST" && path === "/channels/feishu/deliveries/query") {
+      const {conversationId, id} = await body();
+      if (!feishu || typeof conversationId !== "string" || !feishu.subscribed(conversationId))
+        return webError(404, "FEISHU_NOT_FOUND");
+      if (id === undefined) return ok({items:channels.store.recentFeishuReceipts(conversationId)
+        .map(({id,state,messageId,providerId,sentText}) => ({id,state,messageId:messageId ?? providerId,preview:sentText?.slice(0,60)}))});
+      const prior = typeof id === "string" && channels.store.receipt(id);
+      if (!prior || prior.channel !== feishu.id || prior.conversationId !== conversationId)
+        return webError(404, "FEISHU_NOT_FOUND");
+      const observed = await feishu.status(prior).catch(() => undefined);
+      const readers = observed && await feishu.readCount(observed).catch(() => undefined);
+      const current = channels.store.receipt(prior.id);
+      if (current?.state !== prior.state) return ok({state:current?.state});
+      return ok({state:observed?.state ?? prior.state, verified:!!observed?.messageId && observed.state === "sent", readers});
+    }
+    if ((path === "/channels/feishu" || path === "/channels/feishu/groups" || path === "/channels/feishu/people") && method === "POST" ||
         /^\/channels\/feishu\/[a-zA-Z0-9._-]+$/.test(path) && (get || method === "PATCH"))
       return configureFeishu(request, feishu, reservedForFeishu);
     if (method === "POST" && path === "/channels/dingtalk") {

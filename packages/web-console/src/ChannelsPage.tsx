@@ -55,6 +55,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
   const showingForm = editing || feishu || type === 'dingtalk-dws';
   const [draft, setDraft] = useState(() => ({ ...emptyChannel(), channelId: channelId ?? '' }));
   const pendingRooms = conversations?.filter(room => room.pendingSubscription && room.feishuChatId) ?? [];
+  const direct = feishu && draft.conversationType === 'chat';
   const finding = feishu && !editing && draft.targetKind === 'name';
   const [groups, setGroups] = useState<{id:string; name:string; bound:boolean}[] | null>(null);
   const [loadedDetail, setLoadedDetail] = useState<DingtalkChannelDetail | null>(null);
@@ -75,7 +76,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
   const prefix = useId();
   const locked = unavailable || dingtalkCreateUnavailable || !!busy || saved || !!unknownSave || stale || (editing && !version);
   const title = editing ? feishu ? '编辑飞书渠道' : '编辑钉钉渠道' : '添加渠道';
-  const targetLabel = feishu ? draft.targetKind === 'id' ? '飞书会话 ID' : draft.conversationType === 'chat-room' ? '群名称' : '已命名的私聊' : `${draft.conversationType === 'chat-room' ? '群' : '用户'}${draft.targetKind === 'id' ? ' ID' : '名称'}`;
+  const targetLabel = feishu ? draft.targetKind === 'id' ? direct && draft.target.startsWith('ou_') ? '飞书联系人 Open ID' : '飞书会话 ID' : draft.conversationType === 'chat-room' ? '群名称' : '联系人姓名' : `${draft.conversationType === 'chat-room' ? '群' : '用户'}${draft.targetKind === 'id' ? ' ID' : '名称'}`;
   useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
   const restoreTriggerFocus = () => {
     if (!returnFocusPending.current) return;
@@ -162,10 +163,10 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
       name: draft.name?.trim() || undefined };
     if (finding) {
       setGroups(null); setError(null); setFeedback('');
-      if (!body.target || body.target.length > 128) { setErrors({target:'请输入不超过 128 个字符的群名。'}); return; }
+      if (!body.target || body.target.length > 128) { setErrors({target:direct ? '请输入不超过 128 个字符的姓名。' : '请输入不超过 128 个字符的群名。'}); return; }
       setErrors({}); setBusy('searching'); writing.current = true;
       try {
-        const result = await api<{items: NonNullable<typeof groups>}>('/channels/feishu/groups', {method:'POST', body:{query:body.target}});
+        const result = await api<{items: NonNullable<typeof groups>}>(direct ? '/channels/feishu/people' : '/channels/feishu/groups', {method:'POST', body:{query:body.target}});
         if (live.current) setGroups(result.items);
       } catch (cause) { if (live.current) setError(cause); }
       finally { writing.current = false; if (live.current) setBusy(null); }
@@ -173,8 +174,9 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
     }
     if (feishu && !editing) body.channelId = 'feishu-' + body.target;
     const invalid: FieldErrors = {};
-    if (feishu && !editing && (!/^oc_[a-zA-Z0-9_-]+$/.test(body.target) || body.channelId.length > 128))
-      invalid.target = '请填写 oc_ 开头的飞书会话 ID。';
+    const contactName = direct && groups?.find(person => person.id === body.target)?.name;
+    if (feishu && !editing && ((!contactName && !/^oc_[a-zA-Z0-9_-]+$/.test(body.target)) || body.channelId.length > 128))
+      invalid.target = direct ? '请按姓名查询并选择联系人，或填写 oc_ 开头的私聊会话 ID。' : '请填写 oc_ 开头的飞书会话 ID。';
     if (feishu && (body.name?.length ?? 0) > 80) invalid.name = '显示名称最多 80 个字符。';
     if (!feishu && (!body.channelId || (!managed && body.channelId.length > 128) || body.channelId.includes(String.fromCharCode(0)))) invalid.channelId = '请输入不超过 128 个字符的渠道标识，不含空字符。';
     if (!body.target || body.target.includes(String.fromCharCode(0))) invalid.target = `请输入${targetLabel}，不含空字符。`;
@@ -196,7 +198,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
         setDraft(detailDraft(result.detail)); setLoadedDetail(result.detail);
         setFeedback(`${result.changed ? '配置已保存' : '配置未变化'}。${channelApplicationText(result)}`);
       } else {
-        const result = await api<DingtalkChannelCreated>(feishu ? '/channels/feishu' : '/channels/dingtalk', { method: 'POST', body });
+        const result = await api<DingtalkChannelCreated>(feishu ? '/channels/feishu' : '/channels/dingtalk', { method: 'POST', body:contactName ? {...body,contactName} : body });
         if (!live.current) return;
         if (!validChannelCreated(result, body.channelId, provider)) throw new ApiError(502, 'INVALID_RESPONSE');
         setFeedback(feishu && !result.changed ? '该会话已收录，保留原有外发授权。' : `渠道「${body.name || body.channelId}」已保存。${receiveOnlyCreate ? '仅接收消息，连接情况以渠道卡片为准。' : channelApplicationText(result)}`);
@@ -275,7 +277,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
         <div className="dingtalk-config" hidden={!showingForm}>
           <dl className="channel-account"><dt>账号</dt><dd>{feishu ? '当前部署的飞书机器人' : editing ? '已保存账号' : 'Bot 当前登录账号'}</dd></dl>
           {unavailable && <p className="channel-create-feedback" role="status">请先在部署环境配置飞书应用凭据和事件接收方式。</p>}
-          {feishu && loadedDetail?.conversationId && <p className="field-help">绑定会话 ID　{loadedDetail.conversationId}</p>}
+          {feishu && loadedDetail?.conversationId && <p className="field-help">{loadedDetail.conversationId.startsWith('ou_') ? '联系人 Open ID' : '绑定会话 ID'}　{loadedDetail.conversationId}</p>}
           {statusNote && <p className="channel-create-feedback">{statusNote}</p>}
           {dingtalkCreateUnavailable && <p className="channel-create-feedback" role="status">此部署的钉钉订阅由部署管理，不能在网页新增。</p>}
           {error != null && <Notice error={error} />}
@@ -302,7 +304,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
                   <fieldset className="dingtalk-config-choice" disabled={managed}>
                     <legend>目标填写方式</legend>
                     <div>{([{value: 'id', label: '按 ID'}, {value: 'name', label: '按名称'}] as const).map(option =>
-                      <label key={option.value}><input type="radio" name="targetKind" disabled={feishu && draft.conversationType === 'chat' && option.value === 'name'} value={option.value} checked={draft.targetKind === option.value}
+                      <label key={option.value}><input type="radio" name="targetKind" value={option.value} checked={draft.targetKind === option.value}
                         onChange={() => { setGroups(null); setError(null); setDraft(previous => ({ ...previous, targetKind: option.value, target: '', writesAuthorized: false })); setErrors(previous => ({ ...previous, target: undefined })); }} />
                         <span>{option.label}</span></label>)}</div>
                   </fieldset>
@@ -312,13 +314,13 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
                       {pendingRooms.filter(c => c.type === draft.conversationType || c.type === 'unknown').map(c =>
                         <option key={c.id} value={c.feishuChatId}>{c.name}</option>)}
                     </datalist>}
-                    {feishu && !editing && <p className="field-help">{finding ? '输入群名后点击「查询群聊」，按 ID 选择要添加的群。' : '粘贴 oc_ 开头的群 ID 或私聊会话 ID，也可选择待收录会话。'}</p>}
-                    {finding && groups && (groups.length ? <div className="feishu-results" aria-label="飞书群聊查询结果">
+                    {feishu && !editing && <p className="field-help">{direct ? finding ? '输入完整姓名后查询，核对人员 ID。查询和保存均不会发送消息。' : draft.target.startsWith('ou_') ? '已选择飞书联系人。开启外发后可发起首次私聊。' : '填写 oc_ 开头的私聊会话 ID，或按名称查询联系人。' : finding ? '输入群名后点击「查询群聊」，按 ID 选择要添加的群。' : '粘贴 oc_ 开头的群 ID 或私聊会话 ID，也可选择待收录会话。'}</p>}
+                    {finding && groups && (groups.length ? <div className="feishu-results" aria-label={direct ? '飞书联系人查询结果' : '飞书群聊查询结果'}>
                       {groups.map(group => <button key={group.id} type="button" disabled={group.bound} onClick={() => {
                         setDraft(previous => ({...previous,targetKind:'id',target:group.id,name:previous.name || group.name.slice(0,80)}));
-                        setGroups(null);
+                        if (!direct) setGroups(null);
                       }}><strong>{group.name}</strong><span>{group.id}</span><span>{group.bound ? '已收录' : '选择'}</span></button>)}
-                    </div> : <p className="field-help" role="status">没有找到可见的群聊，请换个名称或按 ID 添加。</p>)}
+                    </div> : <p className="field-help" role="status">{direct ? '没有找到姓名完全匹配的联系人，请检查姓名和授权范围。' : '没有找到可见的群聊，请换个名称或按 ID 添加。'}</p>)}
                     {errors.target && <p id={`${prefix}-target-error`} className="field-error" role="alert">{errors.target}</p>}</div>
                 </div>
               </section>
@@ -347,7 +349,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
             <div className="channel-create-actions dingtalk-config-actions">
               {saved && (editing ? <Button disabled={!!busy} onClick={() => void load()}>重新读取并编辑</Button> : <Button onClick={reset}>添加另一个渠道</Button>)}
               <Button variant="ghost" disabled={!!busy || customBusy} onClick={() => setOpen(false)}>关闭</Button>
-              <Button type="submit" variant="primary" busy={busy === 'saving' || busy === 'searching'} disabled={locked}>{finding ? '查询群聊' : editing ? '保存渠道修改' : feishu ? '保存飞书渠道' : '保存钉钉渠道'}</Button>
+              <Button type="submit" variant="primary" busy={busy === 'saving' || busy === 'searching'} disabled={locked}>{finding ? direct ? '查询联系人' : '查询群聊' : editing ? '保存渠道修改' : feishu ? '保存飞书渠道' : '保存钉钉渠道'}</Button>
             </div>
           </form>}
         </div>
@@ -359,6 +361,40 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
       </ReadErrorVisibility></ReadErrorScope>
     </dialog>
   </>;
+}
+
+function FeishuDeliveries({conversationId}: {conversationId:string}) {
+  const labels = {sent:'飞书已受理', pending:'待确认', unknown:'结果未知', failed:'发送失败', recalled:'已撤回', 'recall-unknown':'撤回结果未知'};
+  type Receipt = {id:string; state:keyof typeof labels; preview?:string; messageId?:string; verified?:boolean; readers?:number};
+  const [rows,setRows] = useState<Receipt[]>();
+  const [busy,setBusy] = useState(false);
+  const [failed,setFailed] = useState(false);
+  const refresh = async (id?:string) => {
+    if (busy) return;
+    setBusy(true);
+    setFailed(false);
+    try {
+      const result = await api<{items:Receipt[]} | Receipt>('/channels/feishu/deliveries/query',{method:'POST',body:{conversationId,id}});
+      if ('items' in result) setRows(result.items);
+      else setRows(previous => previous?.map(row => row.id === id ? {...row,readers:undefined,verified:false,...result} : row));
+    } catch { setFailed(true); }
+    finally { setBusy(false); }
+  };
+  return <details className="feishu-deliveries" onToggle={event => { if (event.currentTarget.open) void refresh(); }}>
+    <summary>最近 20 条外发回执</summary>
+    {failed && <p role="alert">查询失败，请稍后重试。</p>}
+    {busy && <p role="status">正在查询…</p>}
+    {rows?.length === 0 && <p>暂无外发回执</p>}
+    {rows?.map(row => <p key={row.id}>
+      <span>{row.preview || row.messageId || row.id}{row.preview && row.messageId && <small className="muted">　{row.messageId}</small>}</span>
+      <span>{labels[row.state]}{row.state === 'sent' && row.verified !== undefined &&
+        (!row.verified ? ' · 暂无法核实' : row.readers === undefined ? ' · 已读信息不可用' :
+          row.readers ? ' · ' + row.readers + ' 人已读' : ' · 暂无已读记录')}</span>
+      {row.state === 'unknown' && !row.messageId && <span>缺少消息 ID，无法向飞书核实</span>}
+      {row.messageId && ['sent','pending','unknown','recall-unknown'].includes(row.state) &&
+        <Button variant="secondary" disabled={busy} onClick={() => refresh(row.id)}>查询状态</Button>}
+    </p>)}
+  </details>;
 }
 
 const pendingRestart = (item: Channel) => item.restartRequired === true || item.connectionState === 'pending-restart';
@@ -462,6 +498,7 @@ export default function ChannelsPage({ id, initialChannel, onConversationRenamed
   if (sharedDingTalk) channelCards.sort((a, b) => Number(b.type === 'web-console') - Number(a.type === 'web-console'));
   const items = (conversations.data?.items || []).filter(item => !item.pendingSubscription && (!channel || (selectedSubscription ? channel === item.id : channel === item.channelId)) && `${item.name} ${item.channelId} ${item.feishuChatId ?? ""}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
   if (id) return <ConversationFrame channel label={`${selected?.name || '渠道会话'} · ${conversationType(selected?.type)}`}>
+    {selected?.feishuChatId && !selected.pendingSubscription && <FeishuDeliveries key={id} conversationId={selected.feishuChatId}/>}
     {query.error && <Notice error={query.error} onRetry={query.refresh} stale={!!query.data} />}
     {query.loading && !query.data ? <Loading /> : !query.data && query.error ? null : <ConversationMessages accessError={query.error} accessUpdatedAt={query.updatedAt} key={id} older={query.older} messages={query.data?.items || []} userLabel="渠道成员" empty={<EmptyState title="暂无消息" />} />}
   </ConversationFrame>;

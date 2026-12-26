@@ -12,12 +12,18 @@ export type FeishuRoom = {
   writesAuthorized: boolean;
   subscribedAt?: number;
   resolvedName?: string;
+  // A first-contact channel keeps its open_id as its stable local key.
+  chatId?: string;
+  peerId?: string;
 };
 
 export function validRoom(row: FeishuRoom) {
   return row && typeof row.channelId === "string" && /^[a-z0-9][a-z0-9._-]{0,127}$/i.test(row.channelId)
     && !["web", "dingtalk", "feishu"].includes(row.channelId.toLowerCase())
-    && typeof row.conversationId === "string" && /^oc_[\w-]+$/.test(row.conversationId)
+    && typeof row.conversationId === "string" && (/^oc_[\w-]+$/.test(row.conversationId)
+      || row.peerId === row.conversationId && !!row.peerId)
+    && (row.peerId === undefined || row.conversationType === "chat" && typeof row.peerId === "string" && /^ou_[\w-]+$/.test(row.peerId))
+    && (row.chatId === undefined || row.peerId === row.conversationId && typeof row.chatId === "string" && /^oc_[\w-]+$/.test(row.chatId))
     && ["chat", "chat-room"].includes(row.conversationType) && ["id", "name"].includes(row.targetKind)
     && typeof row.target === "string" && !!row.target.trim() && row.target.length <= 512
     && typeof row.name === "string" && row.name.length <= 80 && !(row.target + row.name).includes("\0")
@@ -33,7 +39,8 @@ export function feishuRooms(directory: string, account: string) {
   if (existsSync(path)) {
     const saved = JSON.parse(readFileSync(path, "utf8"));
     if (saved.account !== account || !Array.isArray(saved.rows) || !saved.rows.every(validRoom) ||
-        new Set(saved.rows.map((r: FeishuRoom) => r.conversationId)).size !== saved.rows.length ||
+        new Set(saved.rows.map((r: FeishuRoom) => r.chatId ?? r.conversationId)).size !== saved.rows.length ||
+        new Set(saved.rows.map((r: FeishuRoom) => r.peerId ?? r.conversationId)).size !== saved.rows.length ||
         new Set(saved.rows.map((r: FeishuRoom) => r.channelId)).size !== saved.rows.length)
       throw Error("Invalid Feishu subscriptions or changed application");
     rows = saved.rows;
@@ -41,6 +48,9 @@ export function feishuRooms(directory: string, account: string) {
   return {
     rows: (): readonly FeishuRoom[] => rows,
     save(row: FeishuRoom) {
+      if (!validRoom(row) || rows.some(r => r.channelId !== row.channelId &&
+          ((row.chatId ?? row.conversationId) === (r.chatId ?? r.conversationId) || row.peerId && r.peerId === row.peerId)))
+        throw Error("Conflicting Feishu conversation");
       const next = rows.slice();
       const index = next.findIndex(r => r.channelId === row.channelId);
       if (index === -1) next.push(row);
