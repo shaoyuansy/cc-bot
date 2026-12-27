@@ -3010,6 +3010,14 @@ export class CCApplication {
       ...accountContext
     ];
     const history = ["Quoted message: " + original.message.text, ...accountContext];
+    if (original.message.own) {
+      const outbound = this.channels.store.outbound(quote.channel, quote.conversationId, { messageId: quote.messageId })
+        .find(receipt => receipt.sentText || receipt.messageId);
+      history.push("Recipient's current reply is linked to this Bot outbound message: " + JSON.stringify({
+        botMessageId: quote.messageId,
+        ...(outbound && { receiptId: outbound.id, deliveryState: outbound.state, sentText: outbound.sentText?.slice(0, 800) })
+      }));
+    }
     if (entry.message.senderId && entry.message.senderId === original.message.senderId && !original.message.own) {
       history.push("The quoted request is from the same requester as the current message.");
       const prior = this.channels.store.receipt(operationOf(original) + ":reply");

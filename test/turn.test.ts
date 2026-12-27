@@ -181,3 +181,12 @@ test("peer context keeps the original task data but does not repeat the envelope
   assert.ok(think.includes("/task/TASK.md"));
   assert.doesNotMatch(think,/<turn>|Internal execution direction|Private role settings|ledger-notice/);
 });
+
+test("role prompts compare a recipient reply with the Bot message it answers", () => {
+  for (const role of ["router", "work", "review", "control"] as const) {
+    const guidance = formatRoleGuidance({ role });
+    assert.match(guidance, /compare the recipient's reply with the exact Bot message it answers/);
+    assert.match(guidance, /Distinguish misunderstanding from disagreement, correction, new information/);
+    assert.match(guidance, /If the evidence is insufficient, do not assert that the recipient misunderstood/);
+  }
+});

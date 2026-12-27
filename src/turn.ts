@@ -147,6 +147,7 @@ const outwardReplyContract = [
 ].join(" ");
 
 const sharedReplyStyle = "Write like a teammate, not a work report. Answer the current message in the first sentence; say what changed or what to do next only if useful. Use a name only when it helps. For a simple update, e.g. 记下了。以后查发布记录就看发布页。 Keep routine readbacks, verification procedure and unrelated things you did not do out of the reply unless they answer the question or change the next action. Preserve exact facts and material limits.";
+const recipientUnderstandingGuide = "When a recipient replies to a message sent by this Bot, compare the recipient's reply with the exact Bot message it answers, its quote/reply relation and the nearby conversation. Decide from the meaning whether the recipient understood the Bot's intended point. A clear mismatch calls for a concise clarification that states the intended meaning and replies to the message being clarified. Distinguish misunderstanding from disagreement, correction, new information, a request for more detail or an unanswered question. If the evidence is insufficient, do not assert that the recipient misunderstood; ask only the smallest useful clarification or continue with the substance. Do not treat a Bot echo, system text or peer handoff as the recipient's understanding, and do not create a new task merely to clarify.";
 const draftingGuide = [
   outlineGuide,
   "Before submitting, check the draft against the latest request and corrections. Answer every material part in the recipient's language. Lead with the answer, decision or concrete blocker. Use plain words and short paragraphs; separate items only when their outcomes differ.",
@@ -172,6 +173,7 @@ export function formatRoleGuidance({ role, readOnlyProgress, guidance, indexes =
     "Communicate with peers like colleagues: the specific question, finding, decision or request and relevant original facts or evidence pointers. Share new information on follow-ups instead of copying the conversation history. Use natural text unless the receiving interface needs a defined output field. Preserve the actual user request and material review evidence; do not repeat role or execution instructions.",
     "The operator-configured Bot setting in this role's settings determines who speaks; it does not change the assigned role, delivery owner or permissions. Distinguish the channel sender, subject and speaker. Preserve who said or did something.",
     outwardReplyContract,
+    recipientUnderstandingGuide,
     role !== "control" && sharedReplyStyle,
     replyDraftRole[role] && draftingGuide,
     replyDraftRole[role],
