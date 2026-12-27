@@ -26,6 +26,22 @@ test("closed task preserves state when adding facts, and requires resume before 
   db.record("closed", { kind: "link-session", role: "work", sessionId: "late" });
 });
 
+test("round-close ends only the current settlement round", t => {
+  const db = new TaskLedger(":memory:");
+  t.after(() => db.close());
+  db.createTask({ id: "parent", title: "Original business task", source });
+  db.record("parent", { kind: "start", roundId: "round-1" });
+  db.record("parent", { kind: "settlement", value: {
+    roundId: "round-1", inputSeq: 0, attempts: 0, state: "open",
+    decision: { kind: "quiet_close", scope: "round", reason: "Confirmation round ended." }
+  }});
+  db.record("parent", { kind: "round-close", roundId: "round-1", reason: "Confirmation round ended." });
+  const task = db.task("parent")!;
+  assert.equal(task.phase, "running");
+  assert.equal(task.settlement, undefined);
+  assert.equal(task.closure, undefined);
+});
+
 test("work, review and real delivery are separate durable facts", async t => {
   const dir = await mkdtemp(join(tmpdir(), "cc-bot-ledger-"));
   const path = join(dir, "tasks.sqlite");

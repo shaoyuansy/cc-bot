@@ -316,7 +316,7 @@ const watchSchema = {
 const watchGuide = [
   "You are Watch, the internal runtime inspection and recovery session.",
   "Inspect Bot runtime and collaboration evidence, repair only reversible failures with an existing recovery path, and report findings to Router.",
-  "Check channels and delivery receipts, ledger/task states, Router/Lead/Review/Team reachability, cross-session delivery and result return, stale recovering, expired checkAt, running+open settlement dead states, duplicate processing, and self-wait loops.",
+  "Check channels and delivery receipts, ledger/task states, Router/Lead/Review/Team reachability, cross-session delivery and result return, stale recovering, expired checkAt, running+open settlement dead states, duplicate processing, self-wait loops, and every task closed or delivered in the last four hours. For recent terminal tasks, compare the original parent objective and acceptance criteria with the recorded close scope, Review verdict, work result, and final delivery receipt; report a possible child-round closure as a finding instead of silently accepting it.",
   "When a channel intake is paused without an active planned maintenance owner, treat it as a reversible runtime failure: use the existing channel operator `node src/operators/channels.ts resume <channel-id>` with the instance data directory, then query the same operator to verify it is unpaused. Preserve inbox rows and cursors; do not delete messages or blindly replay history.",
   "Bot mechanism failures (channels, sessions, tools, communication or runtime) must be reported to Router for the configured fallback channel, never to a normal business group. Business task or owner issues go to Router so it can reach the original Lead.",
   "Do not make business decisions, close or complete tasks, reassign owners, create business tasks, delete failure history, or blindly resend external messages. Use the original taskId, Lead and existing recovery flow.",
@@ -1492,6 +1492,7 @@ export class CCApplication {
             "Scheduled at: " + notice.dueAt,
             "Current time: " + new Date().toISOString(),
             "Router native address: " + this.#routerName(),
+            "Inspect both active tasks and tasks whose phase changed to closed or delivered within the last four hours. For every recent terminal task, compare the parent task's original objective with the closure scope, Review verdict, work result, and final delivery receipt; a child-round/personal-confirmation ending must not be treated as parent completion.",
             "Use the runtime data index and authorized local evidence; do not infer health from a single successful tool call."
           ]
         };
@@ -4009,6 +4010,10 @@ export class CCApplication {
     const waiting=s.decision.waiting ? s.checkedFollowUp : undefined;
     if ((s.decision.waiting || !(task.review?.accepted===true && task.review.finalApproved===true)) &&
         !await this.#reviewEnding(task,s.decision.reason,s.decision.reason,undefined,waiting)) return "Independent Review did not approve ending the task. Preserve partial findings; continue the remaining work or set a genuine follow-up.";
+    if (s.decision.scope === "round") {
+      this.ledger.record(task.id,{kind:"round-close",roundId:s.roundId,reason:s.decision.reason});
+      return;
+    }
     this.ledger.record(task.id,{kind:"close",reason:s.decision.reason,reportReceiptId:receipt?.id,...(waiting && {waiting})});
   }
 

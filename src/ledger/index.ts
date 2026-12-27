@@ -1152,6 +1152,16 @@ export class TaskLedger {
         task.followUp = undefined;
         task.interruption = undefined;
         return;
+      case "round-close":
+        if (!task.settlement || task.settlement.roundId !== event.roundId || isTerminal(task))
+          throw new Error("Round close has no matching open settlement");
+        delete task.settlement;
+        delete task.candidateEventId;
+        task.followUp = undefined;
+        task.interruption = undefined;
+        // The current round is finished, but the parent task remains active.
+        task.phase = "running";
+        return;
       case "follow-up": {
         if (!event.plan) {
           task.followUp = undefined;

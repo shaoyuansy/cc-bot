@@ -13,6 +13,7 @@ test("Lead settlement waits only for a dependency that prevents remaining work",
   assert.match(settlementGuide,/Before choosing wait or blocked, finish the independently achievable task work/);
   assert.match(settlementGuide,/Wait only for a real dependency that prevents further progress/);
   assert.match(settlementGuide,/resolve pending receipt checks and internal cooperation independently unless the remaining work actually depends on them/);
+  assert.match(settlementGuide,/scope:'round'/);
 });
 
 test("Lead may block while choosing a timed follow-up", () => {
@@ -25,6 +26,12 @@ test("Lead may block while choosing a timed follow-up", () => {
   });
   assert.equal(parsed?.decision.kind,"blocked");
   assert.equal(parsed?.plan?.kind,"time");
+});
+
+test("round-scoped settlement does not close the parent task", () => {
+  const parsed = parseSettlement({decision:{kind:"quiet_close",scope:"round",reason:"Only the confirmation round is complete."}});
+  assert.equal(parsed?.decision.scope,"round");
+  assert.equal(parseSettlement({decision:{kind:"complete",scope:"round",reason:"Invalid parent completion."}}),undefined);
 });
 
 const timer=(checkAt:string)=>({decision:{kind:"wait",reason:"等待核查结果"},update:{action:"follow_up",plan:{
