@@ -5,7 +5,7 @@ const object = (properties: Record<string, unknown>, required = Object.keys(prop
   ({type:"object", properties, required, additionalProperties:false});
 const kinds = ["wait","blocked","complete","quiet_close"];
 export const settlementSchema = object({
-  decision:object({kind:{type:"string",enum:kinds},reason:text,waiting:{type:"boolean",description:"True only to close without completion after the final unchanged external follow-up."}},["kind","reason"]),
+  decision:object({kind:{type:"string",enum:kinds},reason:text,waiting:{type:"boolean",description:"True only to close without completion after the final unchanged external follow-up."},scope:{type:"string",enum:["task","round"],description:"Whether this ending applies to the original task or only the current execution round."}},["kind","reason"]),
   update:object({action:{type:"string",enum:["follow_up"]},plan:object({
     kind:{type:"string",enum:["time","person"]},assignee:text,nextStep:text,checkAt:text,
     trigger:{type:"string",enum:["automatic","agreed"]},condition:text,receiptId:text,lastCheck:{type:"boolean",description:"True when this is the one additional check after an unchanged due external follow-up."}
@@ -15,7 +15,7 @@ export const settlementSchema = object({
 export const settlementGuide = "Return one StructuredOutput for the current input: decision {kind, reason}. Before choosing wait or blocked, finish the independently achievable task work. Wait only for a real dependency that prevents further progress; resolve pending receipt checks and internal cooperation independently unless the remaining work actually depends on them. When waiting, include update {action: 'follow_up', plan} in that same result, even while dependencies are running. " +
   "For internal work or a scheduled check use wait with plan {kind: 'time', trigger, condition, assignee, nextStep, checkAt}. For human help use blocked with plan {kind: 'person', receiptId, assignee, nextStep, checkAt} after independent review and Router delivery. " +
   "Check the receipt, assignee and future timestamp before returning. Keep the internal checkAt separate from externally promised completion and progress-report times. Consider outstanding promises and changed dependencies; if a promise needs revision, explain it to the original requester in the reviewed reply and carry the revised commitment in the outward handoff. Do not replace a public promise with a private check. On correction address the stated gap only. " +
-  "Lead proposes successful completion only after independent Review confirms the original task goal and all acceptance criteria are met. A completed round or verified subset is not completion of the task. Use complete only when the independently reviewed final delivery for the current round is confirmed and recorded as such. A sent ordinary reply or an earlier round's receipt is not confirmation of this round's final delivery. " +
+  "Lead proposes successful completion only after independent Review confirms the original task goal and all acceptance criteria are met. A completed round or verified subset is not completion of the task. Use complete only when the independently reviewed final delivery for the current round is confirmed and recorded as such. A sent ordinary reply or an earlier round's receipt is not confirmation of this round's final delivery. When the latest input only finishes a child follow-up, personal confirmation, clarification or other sub-round while the original task remains open, return scope:'round' so the round can end without closing the parent task; use scope:'task' for the original task. Never infer parent completion from a child-round result. " +
   "For an external dependency that will provide progress through a channel, check the due wait once. When no material progress is found, set lastCheck=true on the one additional follow-up plan, retaining the existing confirmed receipt where relevant. If that marked check is due and still unchanged, use quiet_close with waiting=true and a reason explaining the unresolved dependency, not complete. Retain the waiting facts and update TASK.md; independent Review approves this ending without completion. Material progress starts a new wait without lastCheck. Respect explicit ongoing monitoring and real outstanding commitments; do not apply this policy to active internal execution. A new actionable message may resume the original task. " +
   "If the task is already answered, the latest input only shares information without a new request, and no further work or reply is needed, use quiet_close. Do not send again just to close. Omit update for both.";
 
@@ -28,8 +28,10 @@ const present=(s:unknown):s is string=>typeof s==="string" && !!s.trim();
 export function parseSettlement(value:unknown): {decision:Decision; plan?:FollowUp} | undefined {
   if (!fields(value,["decision","update"])) return;
   const {decision,update}=value;
-  if (!fields(decision,["kind","reason","waiting"]) || !present(decision.kind) || !kinds.includes(decision.kind) || !present(decision.reason)) return;
-  const result=decision as Decision;
+  if (!fields(decision,["kind","reason","waiting","scope"]) || !present(decision.kind) || !kinds.includes(decision.kind) || !present(decision.reason)) return;
+  if (decision.scope !== undefined && decision.scope !== "task" && decision.scope !== "round") return;
+  if (decision.scope === "round" && decision.kind !== "quiet_close") return;
+  const result={...decision,scope:decision.scope ?? "task"} as Decision;
   if (decision.waiting !== undefined && (typeof decision.waiting !== "boolean" || result.kind!=="quiet_close")) return;
   if (result.kind==="complete" || result.kind==="quiet_close") return update===undefined ? {decision:result} : undefined;
   if (!fields(update,["action","plan"]) || update.action!=="follow_up") return;
