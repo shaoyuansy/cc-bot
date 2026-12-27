@@ -364,6 +364,17 @@ const reviewSchema = {
   additionalProperties: false
 };
 
+const goalReviewSchema = {
+  type: "object", required: ["accepted", "reason", "goalStatus", "finalApproved"],
+  properties: {
+    accepted: { type: "boolean" },
+    reason: { type: "string" },
+    goalStatus: { enum: ["complete", "partial", "superseded", "waiting", "deviated", "unclear"] },
+    finalApproved: { type: "boolean", description: "True only when the proposed ending is consistent with the current effective goal. A waiting or superseded goal may pass without claiming successful completion; an unexplained goal shrink or deviation must fail." }
+  },
+  additionalProperties: false
+};
+
 const approvalEvidenceGuide = "Separate an observed denial, a pending approval, and an untested capability. Continue safe independent read-only checks; do not repeat a denied action. A past denial cannot prove present access: when access may have changed, verify a distinct, harmless operation. Never ask the requester to look for an approval screen or record that does not exist.";
 
 const focusedReplyGuide = "Treat the reply as part of an ongoing conversation, not a standalone work report. Consider the recipient, what they already know from the exchange, and what this message is meant to accomplish. Naturally pick up where the conversation left off; include names, background and full task descriptions only when they help the recipient understand or act. Choose the address, tone, wording and amount of detail that fit the relationship and situation, like a colleague. A formal report can be complete; a routine exchange can be brief. Answer the current question, not the whole thread. For blockers distinguish a missing link, a missing identity, a missing permission, and missing data. State the verified gap and make one actionable ask when the recipient can help. Do not repeat prior findings or list downstream checks unless they help the recipient act.";
@@ -685,6 +696,8 @@ export class CCApplication {
   readonly #workObservations = new Map<string, WorkObservation>();
   readonly #liveWork = new Map<string, { waiting?:boolean; advance:(inputId:string,waitId?:string)=>void; name: string; runner: ReturnType<typeof openRoleRunner>; onSupplement?: (entry: InboxEntry) => void }>();
   readonly #inquiryReviewers = new Map<string,InquiryReviewSlot>();
+  // Avoid re-running Goal Review when the same candidate is retried for delivery.
+  readonly #goalReviewedCandidates = new Set<string>();
   #routerIntakes = new Map<string, RouterIntake>();
   #residentRelay?: ResidentRelay;
   #residentPublication?: RouterPublication;
@@ -3308,7 +3321,58 @@ export class CCApplication {
     return [...people];
   }
 
+  async #goalReviewEnding(task: Task, reason: string, request: string, traceId?: string, waiting?: NonNullable<Task["closure"]>["waiting"]): Promise<boolean> {
+    // The normal test harness supplies a custom runner and mocks the existing
+    // Review session. Keep this additional production session independently
+    // testable without forcing every legacy fixture to emulate a new peer.
+    // Legacy in-process fixtures provide a custom runner (or no model router)
+    // and intentionally emulate only the existing Review peer. The production
+    // service supplies modelForRole, so the independent session is enabled
+    // there without changing those deterministic fixtures.
+    if (this.#options.run || !this.#options.modelForRole) return true;
+    const result = await this.#role("goal-review", {
+      task: task.id,
+      objective: "Independently review whether the task ending matches the effective goal",
+      message: request,
+      currentFacts: [
+        "Immutable original task title: " + task.title,
+        "Current task scope: parent task ending; do not close a child round as if it were the parent.",
+        "Proposed ending: " + reason,
+        ...(waiting ? ["Recorded wait that may justify an unfinished ending: " + JSON.stringify(waiting)] : []),
+        ...(task.work?.result ? ["Latest Lead result: " + task.work.result] : []),
+        ...(task.work?.instruction ? ["Latest Work instruction: " + task.work.instruction] : []),
+        ...(task.review?.reason ? ["Existing Review finding: " + task.review.reason] : [])
+      ],
+      history: this.#linkedTaskHistory(task)
+    }, {
+      taskId: task.id, traceId, schema: goalReviewSchema,
+      guidance: "Review goal integrity, not wording. Reconstruct the goal lineage from the original request and recorded updates in order. Treat an explicit user or Lead correction as a legitimate change to the effective goal, but preserve original obligations that were not superseded. Compare the effective goal at this ending point with the current scope, latest Work result and evidence. Reject silent goal shrinking, scope substitution, or a child-round result presented as parent completion. For a valid external wait, goalStatus may be waiting and finalApproved may be true without claiming completion. For an explicitly superseded portion, goalStatus may be superseded, but list any obligations that remain. Return accepted, goalStatus, finalApproved and a concrete reason."
+    });
+    const verdict = result.output as {accepted?:boolean; finalApproved?:boolean; goalStatus?:string};
+    return verdict.accepted===true && verdict.finalApproved===true &&
+      verdict.goalStatus !== "deviated" && verdict.goalStatus !== "unclear";
+  }
+
+  async #goalReviewCompletion(task: Task, traceId?: string): Promise<boolean> {
+    const work = task.work;
+    if (!work) return true;
+    const key = [task.id, work.eventId, task.requirementEventId ?? ""].join(":");
+    if (this.#goalReviewedCandidates.has(key)) return true;
+    const accepted = await this.#goalReviewEnding(task, "Proposed completed result", work.result ?? task.title, traceId);
+    if (!accepted) {
+      this.ledger.record(task.id, {
+        id: work.eventId + ":goal-review-rejected", kind: "interrupted",
+        reason: "goal-review-rejected",
+        detail: "Goal Review did not approve the proposed completion against the effective goal."
+      });
+      return false;
+    }
+    this.#goalReviewedCandidates.add(key);
+    return true;
+  }
+
   async #reviewEnding(task: Task, reason: string, request: string, traceId?: string, waiting?: NonNullable<Task["closure"]>["waiting"]): Promise<boolean> {
+    if (!await this.#goalReviewEnding(task, reason, request, traceId, waiting)) return false;
     const review = await this.#role("review", {
       task: task.id, objective: "Independently review the proposed task ending",
       message: request,
@@ -5005,6 +5069,7 @@ export class CCApplication {
       return decision.action === "close";
     };
     // The Lead owns direct platform delivery, and chooses whether to close the task.
+    if (verdict.finalApproved && !await this.#goalReviewCompletion(judged, traceId)) return;
     if (source && this.channels.usesPlatformReplies(source.channel) && verdict.finalApproved) return;
     const approvedDelivery: Decision | undefined = verdict.finalApproved ? source
       ? { action: "reply", text: verdict.requesterReply ?? work.result.trim(), artifact: verdict.artifact }
@@ -5598,7 +5663,7 @@ export class CCApplication {
     const { dataDir, run = runRole } = this.#options;
     const { model, env, effort } = this.#options.modelForRole?.(role) ?? this.#options;
     const abortController = input.publisher ?? this.#options.abortController;
-    const workspace = input.taskId && (role === "work" || role === "review") ? this.#taskWorkspace(input.taskId) : this.#options.workspace;
+    const workspace = input.taskId && (role === "work" || role === "review" || role === "goal-review") ? this.#taskWorkspace(input.taskId) : this.#options.workspace;
     await mkdir(workspace, { recursive: true });
     if (role === "router" && !input.openResident && !this.#available()) throw new RoleRunError("router-paused");
     this.#activeRoles.set(role, (this.#activeRoles.get(role) ?? 0) + 1);

@@ -99,7 +99,7 @@ export const script = `
 "use strict";
 const $ = id => document.getElementById(id);
 const map = (value, options) => Object.hasOwn(options, value) ? options[value] : value;
-const roles = {router:"Router",control:"Control",work:"Work",review:"审核"};
+const roles = {router:"Router",control:"Control",work:"Work",review:"Review","goal-review":"Goal Review"};
 const roleState = {idle:"空闲",running:"运行中",starting:"启动中",stopped:"已停止",paused:"已暂停",failed:"失败"};
 const taskState = {queued:"已入队",running:"执行中",working:"执行中",closed:"已完成",cancelled:"已完成",waiting:"待跟进",delivered:"已完成"};
 const waitKind = {person:"等人协助",prerequisite:"等前置任务完成",time:"等到指定时间"};
