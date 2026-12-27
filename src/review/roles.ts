@@ -9,7 +9,8 @@ const files = [
   ["type-design-analyzer", "Evaluate introduced or materially changed types and their invariants."],
   ["code-simplifier", "Identify unnecessary complexity in the changed code. Suggest edits to Work; do not edit."],
   ["memory-use-reviewer", "Compare applicable memory already in effect during Work with recorded execution."],
-  ["result-ownership-reviewer", "Check that the result states observed findings and concrete gaps, and that Work owns the next step rather than deflecting it."]
+  ["result-ownership-reviewer", "Check that the result states observed findings and concrete gaps, and that Work owns the next step rather than deflecting it."],
+  ["ui-ue-reviewer", "Review implemented UI and interactions for visual quality, accessibility and reproducible browser evidence."]
 ] as const;
 
 export const reviewAgents: Record<string, AgentDefinition> = Object.fromEntries(files.map(([name, description]) => {
@@ -19,7 +20,7 @@ export const reviewAgents: Record<string, AgentDefinition> = Object.fromEntries(
     description,
     prompt: prompt + "\n\nCC Bot assignment: inspect only the work assigned by the parent Review. Use the supplied change and evidence; a PR is not required. Report evidence and any proposed change to Review, never edit, commit, send, or update task state.",
     model: "inherit",
-    tools: ["Read", "Glob", "Grep"],
+    tools: name === "ui-ue-reviewer" ? ["Read", "Glob", "Grep", "Bash"] : ["Read", "Glob", "Grep"],
     omitClaudeMd: true
   }];
 }));
