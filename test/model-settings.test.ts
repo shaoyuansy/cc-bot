@@ -18,7 +18,7 @@ test("model settings persist route credentials and role assignments; activation 
   const ver=()=>web.project().modelVersion;
   const startup=web.project();
   assert.equal(startup.model.contextWindow,472000);
-  assert.deepEqual(startup.roleModels.roles.map(r=>r.role),["router","review","task"]);
+  assert.deepEqual(startup.roleModels.roles.map(r=>r.role),["router","review","goalReview","task"]);
   assert.equal(store.forRole("router").env?.ANTHROPIC_AUTH_TOKEN,oldKey);
   await api("/settings/provider",{provider:"fixture-2",api:"anthropic-messages",action:"create",model:"fast",baseURL:"https://secondary.example.test/api",expectedVersion:ver()});
   await api("/settings/model-catalog",{provider:"fixture-2",action:"edit",id:"fast",model:"fast",name:"Fast",reasoningEfforts:{low:null},expectedVersion:ver()});
@@ -60,7 +60,7 @@ test("an old Control selection does not override Router or keep a retired bridge
   const settings=openModelSettings(dir,{});
   assert.deepEqual(settings.forRole("control"),settings.forRole("router"));
   assert.equal(settings.forRole("control").model,"router-model");
-  assert.deepEqual(settings.project().roleModels.roles.map(r=>r.role),["router","review","task"]);
+  assert.deepEqual(settings.project().roleModels.roles.map(r=>r.role),["router","review","goalReview","task"]);
   assert.deepEqual(settings.catalog().providers.map(p=>p.provider),["claude"]);
   await assert.rejects(settings.saveRole({role:"control",provider:"claude",model:"router-model",expectedVersion:settings.catalog().version}),/SETTINGS_INPUT_INVALID/);
   assert.equal(await readFile(file,"utf8"),JSON.stringify(data));
@@ -115,7 +115,7 @@ test("OpenAI Chat uses a fixed Messages bridge and keeps explicit Claude roles a
     CC_BOT_MODEL:"original",CC_BOT_OPENAI_MODEL:"chat-model",CC_BOT_OPENAI_BRIDGE_URL:"http://bridge:4000",
     CC_BOT_OPENAI_BRIDGE_TOKEN:"bridge-secret",ANTHROPIC_CUSTOM_HEADERS:"other-secret"};
   const settings=openModelSettings(dir,env);
-  for (const role of ["router","control","work","review"] as const) {
+  for (const role of ["router","control","work","review","goal-review"] as const) {
     const route=settings.forRole(role);
     assert.equal(route.model,"chat-model");
     assert.equal(route.env?.ANTHROPIC_BASE_URL,env.CC_BOT_OPENAI_BRIDGE_URL);
@@ -174,7 +174,7 @@ test("removing the bridge requires releasing explicit role references, not delet
   const store=openModelSettings(dir,bridged);
   await store.saveRole({role:"router",provider:"openai-chat",model:"chat",expectedVersion:store.catalog().version});
   assert.throws(()=>openModelSettings(dir,original),/OpenAI/);
-  for (const role of ["router","review","task"]) {
+  for (const role of ["router","review","goalReview","task"]) {
     await store.saveRole({role,provider:"claude",model:"original",expectedVersion:store.catalog().version});
   }
   const restarted=openModelSettings(dir,bridged);

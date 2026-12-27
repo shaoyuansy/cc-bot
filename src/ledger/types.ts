@@ -1,4 +1,4 @@
-export type SessionRole = "router" | "control" | "work" | "review" | "think" | "watch";
+export type SessionRole = "router" | "control" | "work" | "review" | "goal-review" | "think" | "watch";
 export type TaskPhase = "queued" | "running" | "delivered" | "closed";
 export type ModelAvailability = "available" | "unavailable" | "quota";
 
@@ -25,7 +25,7 @@ export type FollowUp = FollowUpDetails & (
 );
 // 账本仍能读取升级前登记的前置任务，模型只生成上面的两类计划。
 export type RecordedFollowUp = FollowUp | (FollowUpDetails & {kind:"prerequisite"; taskId:string});
-export type InterruptionReason = "handoff-not-sent" | "disconnected" | "model-unavailable" | "model-quota" | "refused" | "unknown-effect" | "assistance-failed" | "assistance-unconfirmed" | "delivery-failed" | "review-decision-missing" | "unreviewed-result" | "review-requirements-changed" | "reply-review-rejected";
+export type InterruptionReason = "handoff-not-sent" | "disconnected" | "model-unavailable" | "model-quota" | "refused" | "unknown-effect" | "assistance-failed" | "assistance-unconfirmed" | "delivery-failed" | "review-decision-missing" | "unreviewed-result" | "review-requirements-changed" | "reply-review-rejected" | "goal-review-rejected";
 
 export type UnsentLeadAssignment = { source: SourceRef; revision: string; instruction: string };
 export type WorkProgressRequest = { source: SourceRef; sequence: number; deliveryTarget?: DeliveryTarget };

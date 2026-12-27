@@ -7,7 +7,7 @@ import { revisionOf, webError } from "./web.ts";
 import type { ChatGPTAuth } from "../models/chatgpt-auth.ts";
 export type ChatGPTSettings = { auth: ChatGPTAuth; baseURL: string; token: string };
 
-const roles = { router: "router", review: "review", task: "work" } as const;
+const roles = { router: "router", review: "review", goalReview: "goal-review", task: "work" } as const;
 type RoleName = keyof typeof roles;
 const supported = ["low", "medium", "high", "xhigh", "max"] as const;
 type Effort = typeof supported[number];
@@ -295,5 +295,5 @@ export function openModelSettings(dataDir: string, env: NodeJS.ProcessEnv = proc
     return {ok:true,state:secretState(getProvider(saved,id)!)};
   }
   const knownSecrets = () => [...new Set([...([saved,running].flatMap(c=>c.providers.flatMap(p=>auth(p)?.value??[]))),...(chatgpt?.auth.knownSecrets()??[])])];
-  return { project,catalog,saveCatalog,saveProvider,saveRole,saveTeamModels,saveSecret,knownSecrets,chatgpt:chatgpt?.auth,forRole: (r: Role) => runtime(running,r==="work"?"task":r==="control"||r==="watch"?"router":r), forTeam:()=>teamRuntime(running) };
+  return { project,catalog,saveCatalog,saveProvider,saveRole,saveTeamModels,saveSecret,knownSecrets,chatgpt:chatgpt?.auth,forRole: (r: Role) => runtime(running,r==="work"?"task":r==="goal-review"?"goalReview":r==="control"||r==="watch"?"router":r), forTeam:()=>teamRuntime(running) };
 }
