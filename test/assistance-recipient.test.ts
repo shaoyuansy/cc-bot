@@ -183,7 +183,7 @@ test("DingTalk exact contact discovery enables only a provider-verified outbound
   assert.equal(sent.messageId,"confirmed");
   const wires=()=>calls.filter(args=>args[1]==="+messages-send");
   const [wire]=wires();
-  assert.equal(wire?.[wire.indexOf("--open-dingtalk-id")+1],"actor-a");
+  assert.equal(wire?.[wire.indexOf("--chat-id")+1],"unconfigured-dm");
   assert.ok(!wire?.includes("--group"));
 
   channel.setOutboundAuthorization("unconfigured-dm",false);

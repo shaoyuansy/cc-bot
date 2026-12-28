@@ -35,7 +35,7 @@ test("DingTalk files require a known conversation after restart", async () => {
   await send("subscribed");
   await send("observed");
   await send("dm", "requester");
-  assert.deepEqual(calls.map(args => args.slice(4, 6)), [["--group","subscribed"],["--group","observed"],["--open-dingtalk-id","requester"]]);
+  assert.deepEqual(calls.map(args => args.slice(4, 6)), [["--group","subscribed"],["--group","observed"],["--chat-id","dm"]]);
 });
 
 const moment = 1_800_000_000_000;
@@ -748,7 +748,7 @@ test("verified DingTalk private send works without an inbound subscription",asyn
     assert.equal(sent.state,"pending");
     assert.equal((await g.refresh(sent.id))?.messageId,"confirmed");
     const wire=calls.find(x=>x.includes("+messages-send"))!;
-    assert.ok(wire.includes("--open-dingtalk-id")&&wire.includes("named-peer"));
+    assert.ok(wire.includes("--chat-id")&&wire.includes("private-room"));
     assert.equal(wire.includes("--group"),false);
     a.setOutboundAuthorization("private-room",false);
     assert.equal(await g.resolveDirectAssistanceRecipient(a.id,"Exact name","named-peer"),undefined);
