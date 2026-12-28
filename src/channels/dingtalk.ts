@@ -516,6 +516,14 @@ export class DingTalkChannel implements ChannelAdapter {
     return peer ? ["--open-dingtalk-id", peer] : ["--group", conversationId];
   }
 
+  #sendTarget(conversationId: string): string[] {
+    // The send CLI accepts a chat ID for direct messages. Using only the peer
+    // ID lets DWS choose another direct conversation for the same person, which
+    // breaks exact saved-route delivery when several chats share that peer.
+    return this.#peers.has(conversationId) || this.#resolvedDirectPeers.has(conversationId)
+      ? ["--chat-id", conversationId] : ["--group", conversationId];
+  }
+
   allowsOutboundConversation(conversationId: string): boolean {
     return !this.#receiveOnly.has(conversationId) && (this.#groups.has(conversationId) ||
       this.#outboundDirectPeers.has(conversationId) || this.#resolvedDirectPeers.has(conversationId));
@@ -534,7 +542,7 @@ export class DingTalkChannel implements ChannelAdapter {
     const fileTarget = intent.file && this.fileTarget(intent.conversationId);
     if (this.#receiveOnly.has(intent.conversationId) || intent.file && (!fileTarget || fileTarget.privateRecipientId !== intent.file.privateRecipientId))
       return { ...base, state: "failed" };
-    const target = this.#recipient(intent.conversationId);
+    const target = this.#sendTarget(intent.conversationId);
     const key = dedupeKey(intent.id);
     const groupMentions = target[0] === "--group" ? [...new Set(intent.mentions ?? [])] : [];
     const mentions = groupMentions.length ? ["--at-open-dingtalk-ids", groupMentions.join(",")] : [];
