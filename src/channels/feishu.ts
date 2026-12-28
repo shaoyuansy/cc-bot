@@ -52,7 +52,7 @@ function parseMentions(tags: unknown) {
   const refs: NonNullable<InboundMessage["mentionRefs"]> = {};
   const ambiguous = new Set<string>();
   for (const tag of Array.isArray(tags) ? tags : []) {
-    const {id, key, name} = fields(tag), actor = fields(id);
+    const { id, key, name } = fields(tag), actor = fields(id);
     const value = text(actor.open_id, actor.user_id, actor.union_id, id);
     if (!value) continue;
     ids.add(value);
@@ -62,15 +62,15 @@ function parseMentions(tags: unknown) {
       ambiguous.add(key);
       continue;
     }
-    refs[key] = {id:value, name:text(name,refs[key]?.name)};
+    refs[key] = { id: value, name: text(name, refs[key]?.name) };
   }
   return {
-    ...(ids.size && {mentions:[...ids]}),
-    ...(Object.keys(refs).length && {mentionRefs:refs})
+    ...(ids.size && { mentions: [...ids] }),
+    ...(Object.keys(refs).length && { mentionRefs: refs })
   };
 }
 
-export function displayMentions({text, mentionRefs}: Pick<InboundMessage, "text" | "mentionRefs">): string {
+export function displayMentions({ text, mentionRefs }: Pick<InboundMessage, "text" | "mentionRefs">): string {
   return mentionRefs ? text.replace(/@_user_\d+/g, key => {
     const name = mentionRefs[key]?.name;
     return name ? "@" + name : key;

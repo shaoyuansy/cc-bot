@@ -720,7 +720,10 @@ test("Feishu resolves mention keys per message without losing repeated names or 
   assert.deepEqual(live!.message.mentions,["ou_other","ou_bot"]);
   const {items:[room]}=await request("GET","/conversations") as {items:{id:string}[]};
   const messages=async()=> (await request("GET","/conversations/"+encodeURIComponent(room!.id)+"/messages") as {items:{text:string}[]}).items;
-  assert.equal((await messages())[0]?.text,"@助手 请找 @同事，抄送 @助手 和 @助手。保留 @_user_11");
+  const rendered="@助手 请找 @同事，抄送 @助手 和 @助手。保留 @_user_11";
+  const inbox=await request("GET","/router/inbox-summary") as {items:{title:string}[]};
+  assert.equal(inbox.items[0]?.title,rendered);
+  assert.equal((await messages())[0]?.text,rendered);
   assert.deepEqual(live!.message.mentionRefs,Object.fromEntries(mentions.map(({key,...person})=>[key,person])));
   channels.acknowledge([live!.sequence]);
   const history={...row,updated:true,update_time:String(at+1),sender:{id:"ou_sender"},body:{content:JSON.stringify({text:raw})}};
@@ -738,7 +741,7 @@ test("Feishu does not infer ambiguous mentions or replay a message when history 
     sender:{id:"ou_sender"},body:{content:'{"text":"@_user_1 @_user_2"}'}};
   const tags=[{key:"@_user_1",id:"ou_a",name:"甲"},{key:"@_user_2",id:"ou_b",name:"乙"}];
   provider.pages.push({items:[
-    {...row,mentions:tags.map(({id})=>({id}))},
+    {...row,mentions:tags.toReversed().map(({id})=>({id}))},
     {...row,mentions:tags,updated:true,update_time:String(at+1)},
     {...row,mentions:tags.map((m,i)=>({...m,key:tags[1-i]!.key})),updated:true,update_time:String(at+2)},
     {...row,message_id:"om_conflict",mentions:[...tags,{key:"@_user_1",id:"ou_b",name:"乙"}]}
@@ -749,7 +752,9 @@ test("Feishu does not infer ambiguous mentions or replay a message when history 
   channels.acknowledge([entry!.sequence]);
   assert.equal(channels.receive(full!),false);
   assert.deepEqual(channels.nextBatch(1),[]);
-  assert.deepEqual(channels.store.message("feishu-oc_group","oc_group","om_old")?.message.mentionRefs,full!.mentionRefs);
+  const enriched=channels.store.message("feishu-oc_group","oc_group","om_old")!;
+  assert.equal(enriched.sequence,entry!.sequence);
+  assert.deepEqual(enriched.message.mentionRefs,full!.mentionRefs);
   assert.equal(channels.receive(edit!),true);
   assert.deepEqual(conflict!.mentionRefs,{"@_user_2":{id:"ou_b",name:"乙"}});
 });
