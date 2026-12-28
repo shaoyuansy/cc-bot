@@ -4179,6 +4179,39 @@ export class CCApplication {
       this.ledger.checkLead(taskId,round,s.inputSeq,"returned");
       if (result && !accepted) {
         const latest = this.ledger.task(taskId);
+        const latestSettlement = latest?.settlement;
+        const invalidDecision = latestSettlement?.rejection === "Invalid decision or missing follow_up plan. Check kind, required fields and checkAt with timezone.";
+        if (invalidDecision && latest?.phase === "running" && latestSettlement?.state === "open" && latestSettlement.sessionId) {
+          // A blocked/awaiting result without its required follow-up plan is a
+          // recoverable protocol error. Ask the same Lead session to correct
+          // the settlement immediately, rather than leaving an open round with
+          // no assistance disposition or wake-up owner.
+          const correction = await this.#role("work", {
+            task: taskId,
+            objective: "Correct the rejected Lead settlement",
+            message: "The previous settlement output was rejected because it omitted the required update.follow_up.plan. Return one corrected StructuredOutput now. Preserve the actual blocked reason, and include update {action:'follow_up', plan:{kind:'person', receiptId, assignee, nextStep, checkAt}} whenever an external person, authorization, channel or result is still required. Do not return a plain blocked decision, and do not use quiet_close to bypass an unresolved dependency.",
+            currentFacts: [
+              "Rejected settlement: " + (latestSettlement.rejection ?? "Invalid decision"),
+              "Previous output: " + JSON.stringify(result.output),
+              "Current task remains running; no assistance disposition or external receipt has been recorded.",
+              "Use the existing assistance path and a real future checkAt."
+            ]
+          }, {
+            taskId,
+            traceId: claim.claimed + ":correction",
+            ledgerReminder: true,
+            resume: latestSettlement.sessionId,
+            readOnlyProgress: true,
+            schema: settlementSchema,
+            guidance: settlementGuide + " This is a correction of a rejected settlement. Do not omit update for a blocked decision."
+          });
+          if (correction && correction.sessionId !== latestSettlement.sessionId) throw new RoleRunError("settlement-session-mismatch");
+          const corrected = correction
+            ? this.ledger.leadResult(taskId, round, s.inputSeq, claim.claimed + ":correction", correction.output)
+            : false;
+          this.ledger.checkLead(taskId, round, s.inputSeq, "returned");
+          if (corrected) continue;
+        }
         if (latest?.settlement?.rejection === "Invalid follow-up or checkAt is not in the future.") {
           // A malformed/stale follow-up is a model output error, not an unfinished
           // business result. Do not leave an open settlement with no follow-up or
