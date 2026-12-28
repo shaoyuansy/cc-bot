@@ -1344,6 +1344,21 @@ test("resident batch-shaped singleton is applied once and does not block the nex
   assert.equal(f.channels.store.pendingCount(), 0);
 });
 
+test("resident zero-based batch-shaped singleton is applied once", async t => {
+  let turns = 0;
+  const f = await fixture(t, async () => {
+    turns++;
+    return result("router", "", { action: "batch", decisions: [
+      { position: 0, decision: { action: "reply", text: "Zero-based reply" } }
+    ] });
+  });
+  f.channels.receive(message("zero-based", "Zero-based request"));
+  await f.app.poll(10);
+  assert.equal(turns, 1);
+  assert.deepEqual(f.sent.map(v => [v.replyTo, v.text]), [["zero-based", "Zero-based reply"]]);
+  assert.equal(f.channels.store.pendingCount(), 0);
+});
+
 test("ambiguous singleton output stays visible as failed after one correction and is never replayed", async t => {
   let turns = 0;
   const f = await fixture(t, async () => {
