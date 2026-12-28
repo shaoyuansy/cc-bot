@@ -148,7 +148,8 @@ test("native outward review returns directly to the original Lead turn: " + kind
   const dingTalk=kind==="native-verification" || shortList ? new DingTalkChannel({selfSenderId:"cc",transport:{
     async run(args){
       assert.ok(args.includes("+messages-reply"));
-      assert.equal(args[args.indexOf(shortList?"--open-dingtalk-id":"--group")+1],shortList?"owner":"room","the SDK result must return to the original DingTalk destination");
+      const targetFlag = shortList ? "--chat-id" : "--group";
+      assert.equal(args[args.indexOf(targetFlag)+1],"room","the SDK result must return to the original DingTalk destination");
       assert.ok(args.includes("--idempotency-key"));
       sent.push({text:args[args.indexOf("--content")+1]!,replyTo:args[args.indexOf("--message-id")+1]});
       return {outcome:"success",data:{openMessageId:sent.length===1?"ding-receipt":"ding-receipt-"+sent.length,openConversationId:"room"}};
