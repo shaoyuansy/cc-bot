@@ -2400,7 +2400,7 @@ for (const route of ["client-dm", "team-room", "unknown", ""]) test("Lead addres
   f.ledger.record("report",{kind:"link-session",role:"work",sessionId:"lead"});
   f.ledger.record("report",{kind:"add-source",source:await add("support","note","helper")});
   await add("support","Finish","helper");await f.app.waitForWork();
-  const expected=route==="client-dm"?[["--open-dingtalk-id","client"]]:route==="team-room"?[["--group","team-room"]]:[];
+  const expected=route==="client-dm"?[["--chat-id","client-dm"]]:route==="team-room"?[["--group","team-room"]]:[];
   assert.deepEqual(calls.map(args=>args.slice(4,6)),expected);
   if(expected.length){assert.ok(calls[0]?.includes("--file"));assert.equal(f.ledger.task("report")?.phase,"delivered");}
   else assert.equal(f.ledger.task("report")?.interruption?.reason,"delivery-failed");
