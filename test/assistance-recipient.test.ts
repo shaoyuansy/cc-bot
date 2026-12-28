@@ -183,6 +183,18 @@ test("DingTalk exact contact discovery enables only a provider-verified outbound
   assert.equal(await channel.resolveDirectAssistanceRecipient("Named Contact"),undefined);
 });
 
+test("DingTalk uses a saved subscription name for an authorized private route without directory lookup", async () => {
+  const transport: DingTalkTransport = {
+    async run() { assert.fail("saved subscription alias should avoid directory lookup"); },
+    async *events() {}
+  };
+  const channel = new DingTalkChannel({selfSenderId:"bot",directPeers:{"sunpeng-dm":"sunpeng-id"},transport});
+  channel.registerDirectRecipientName("sunpeng-dm", "孙鹏");
+  assert.deepEqual(await channel.resolveDirectAssistanceRecipient("孙鹏"), {
+    channel: "dingtalk", conversationId: "sunpeng-dm", recipientId: "sunpeng-id"
+  });
+});
+
 test("Lead asks the named person for specific missing evidence, not a general investigation method", async t=>{
   const ask = "The build log confirms the calculated total is missing. For the same record, please check the calculation output and the frozen publish payload and tell me whether each contains the total. That distinguishes a missing calculation from a value lost during publishing.";
   let executions=0;

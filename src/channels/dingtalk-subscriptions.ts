@@ -51,7 +51,7 @@ function readRow(value: unknown): Saved {
 
 export type DingTalkSubscriptionConfig = Awaited<ReturnType<typeof openDingTalkSubscriptions>>;
 
-export async function openDingTalkSubscriptions(directory: string, account: string, adapter: Pick<DingTalkChannel,"resolveSubscription"|"registerReceiveOnly"|"setOutboundAuthorization">,
+export async function openDingTalkSubscriptions(directory: string, account: string, adapter: Pick<DingTalkChannel,"resolveSubscription"|"registerReceiveOnly"|"setOutboundAuthorization"|"registerDirectRecipientName">,
   existing: readonly DingTalkSubscription[]) {
   await mkdir(directory, {recursive: true});
   const path = join(directory, "dingtalk-web-subscriptions.json");
@@ -87,7 +87,10 @@ export async function openDingTalkSubscriptions(directory: string, account: stri
   let listener: ((row: Saved) => void) | undefined;
   let queue: Promise<unknown> = Promise.resolve();
   // Enforce receive-only before the app or the Web console can process messages.
-  for (const row of stored.filter(current)) adapter.registerReceiveOnly(row.subscription);
+  for (const row of stored.filter(current)) {
+    adapter.registerReceiveOnly(row.subscription);
+    adapter.registerDirectRecipientName?.(row.subscription.conversationId, row.resolvedName ?? row.name ?? row.target);
+  }
   for (const row of overrides) if (row.account === account && isKnown(row.conversationId))
     adapter.setOutboundAuthorization(row.conversationId, row.authorized);
   const start = (row: Saved) => {
@@ -149,6 +152,7 @@ export async function openDingTalkSubscriptions(directory: string, account: stri
           throw new DingTalkConfigError(503, "DINGTALK_CHANNEL_STORE_UNAVAILABLE");
         } finally { await unlink(temp).catch(() => {}); }
         adapter.registerReceiveOnly(subscription);
+        adapter.registerDirectRecipientName?.(subscription.conversationId, row.resolvedName ?? row.name ?? row.target);
         stored = next;
         adapter.setOutboundAuthorization(subscription.conversationId, writesAuthorized(subscription.conversationId));
         start(row);
