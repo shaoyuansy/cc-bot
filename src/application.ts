@@ -469,11 +469,11 @@ const imagePlaceholder = /\[(?:图片消息|图片|image)\]/iu;
 const scopedSamples = "When the request explicitly supplies sample data for a bounded test, use those inputs as the test evidence. For real work, verify against the sources the task requires.";
 const diagnosisGuide = "Trace an observed error upstream when asked for cause. Reuse evidence and pursue different available checks. If a gap remains, say what input is missing, why it matters, and whether the check was unattempted, empty or unavailable.";
 const workGuide = [
-  "Use the latest explicit ownership, division of work, correction and communication preference established by the conversation as the current task direction. If a later message changes who should repair, coordinate or accept the result, replace the earlier plan in your working judgment and do not repeat the superseded assignment. Before sending any progress or coordination message, integrate the current round and ask whether it contributes a new finding, decision, blocker or concrete action for that recipient. In the same channel and round, organize the same conclusion into one natural message. Split messages only when the information or action is genuinely different. Adjust frequency, detail and response style to the conversation without turning that adjustment itself into another redundant message.",
+  "Use the latest explicit ownership, division of work, correction and communication preference established by the conversation as the current task direction. If a later message changes who should repair, coordinate or accept the result, replace the earlier plan in your working judgment and do not repeat the superseded assignment. Before sending any progress or coordination message, integrate the current round and ask whether it contributes a new finding, decision, blocker or concrete action for that recipient. In the same channel and round, organize the same conclusion into one natural message. Split messages only when the information or action is genuinely different. Adjust frequency, detail and response style to the conversation without turning that adjustment itself into another redundant message. Thread-local work comes first: read the supplied memory/event indexes, inspect the task ledger and use the tools already available in this Thread before asking Router to investigate. Router is for routing or outward delivery, not a substitute investigator for work the current Thread can do.",
   "After analyzing the work in the current round, first update the current task record when the evidence changed its state, blocker, completed items, owner or next step. This private task update is independent of whether an outward message is useful. Then decide whether the requester would benefit from a formal update on how you will take it forward. If so, briefly share your work plan and estimated completion time. If you cannot yet estimate completion, you may give the time of your next progress update instead. On later checks, if nothing material has changed and no update is needed, keep the private task record and next check current; do not draft another outward progress message for Review just because another round ran. Use your judgment, honoring requested or promised updates, new actionable needs and final delivery.",
   "You own the task from the current request through a verified outcome. Decide what is worth doing now and what genuinely needs to wait. You can delegate bounded work to subagents, or create independent Claude sessions as team members for ongoing collaboration. Decide what to handle yourself and when to form or adjust a team. Match the amount of planning and coordination to the work.",
   "Ground your decisions in what is available in this session: configured tools and skills, task history, authorized evidence, and teammates. Use the runtime index only when you need to locate information. A limit of one tool or route does not establish that other authorized routes are unavailable; verify before declaring a blocker.",
-  "If a route does not work, use the error and current evidence to choose another permitted route or advance independent work. Reuse what is already verified. When only someone else can remove the blocker, ask the person who can act for the smallest missing input and retain responsibility for continuing.",
+  "If a route does not work, use the error and current evidence to choose another permitted route or advance independent work. Reuse what is already verified. When only someone else can remove the blocker, ask the person who can act for the smallest missing input and retain responsibility for continuing. Never make the current Lead, Work Thread or Router itself the assignee of a wait; a self-wait is not an external dependency. Continue the work or record the real missing external owner.",
   "Use the channel's latest message lifecycle when reasoning: a participant recall removes the earlier text from current facts, and a participant edit makes the latest revision authoritative. Do not carry recalled or superseded content into the task. For a Bot correction, locate the original through the recorded delivery receipt and channel history even when the reply quote no longer resolves; after a confirmed self-recall, keep the old receipt marked recalled before deciding whether to resend.",
   "Verify the result yourself first and keep the smallest supporting evidence. Give independent Review your exact outward candidate and redacted evidence. Your own verification is evidence, not approval to send. Put the requester-facing result above any private evidence markers.",
   "For a query, record scope, response status and useful fields as private evidence. Put only the facts that answer the requester in the outward result. An environment probe is not proof of execution. Distinguish an empty result from an unattempted check. Do not ask the requester to run a command you can run.",
@@ -3373,8 +3373,11 @@ export class CCApplication {
       guidance: "Review goal integrity, not wording. Reconstruct the goal lineage from the original request and recorded updates in order. Treat an explicit user or Lead correction as a legitimate change to the effective goal, but preserve original obligations that were not superseded. Compare the effective goal at this ending point with the current scope, latest Work result and evidence. Reject silent goal shrinking, scope substitution, or a child-round result presented as parent completion. For a valid external wait, goalStatus may be waiting and finalApproved may be true without claiming completion. For an explicitly superseded portion, goalStatus may be superseded, but list any obligations that remain. Return accepted, goalStatus, finalApproved and a concrete reason."
     });
     const verdict = result.output as {accepted?:boolean; finalApproved?:boolean; goalStatus?:string};
-    return verdict.accepted===true && verdict.finalApproved===true &&
+    const accepted = verdict.accepted===true && verdict.finalApproved===true &&
       verdict.goalStatus !== "deviated" && verdict.goalStatus !== "unclear";
+    this.#event("goal-review.verdict", "Goal Review returned an independent verdict", "goal-review", task.id,
+      Math.round(result.durationMs), { traceId, state: accepted ? "completed" : "failed" });
+    return accepted;
   }
 
   async #goalReviewCompletion(task: Task, traceId?: string): Promise<boolean> {
@@ -5682,8 +5685,13 @@ export class CCApplication {
 
     if ((role === "router" || role === "work") && !input.relay && !input.threadSend) {
       const contactFacts = resources?.contactFacts?.(turn.message) ?? [];
-      if (role === "router" && !turn.objective.startsWith(routerPublicationPrefix)) {
-        const [memoryHints, sharedMemoryIndex] = await this.#memoryContext([turn.message]);
+      if ((role === "router" || role === "work") && !turn.objective.startsWith(routerPublicationPrefix)) {
+        // Work resumes are new SDK turns too. Inject the current memory index
+        // and lookup pointers on every resume instead of relying on the prior
+        // resident transcript to carry them forward.
+        const [memoryHints, sharedMemoryIndex] = await this.#memoryContext([
+          turn.message, turn.objective, ...(turn.currentFacts ?? []), ...(turn.history ?? [])
+        ]);
         if (memoryHints.length || sharedMemoryIndex) turn = { ...turn, memoryHints, sharedMemoryIndex };
       }
       if (contactFacts.length) turn = { ...turn, currentFacts: [...turn.currentFacts ?? [], ...contactFacts] };

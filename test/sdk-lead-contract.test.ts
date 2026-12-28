@@ -60,7 +60,7 @@ for (const scenario of ["local-only-report","artifact","native-artifact","mismat
   let nativeLeadAddress = "", clarificationReference = "", routerSupplements = 0, leadSawSupplement = false, publicationAttempts = 0;
   let missed = 0;
   const learned = "Earlier measured value: signed fixture uses the green status.";
-  let memoryPath = "", routerSawHint = false, leadReadMemory = false, missedFirstSend = false;
+  let memoryPath = "", routerSawHint = false, leadReadMemory = false, workSawMemoryIndex = false, missedFirstSend = false;
   const supplement="Continue the signed status task: record the updated signed observation.";
   const resumedCandidate="Updated signed result is amber.";
   let resumedTask:string|undefined, resumedFlow:{review:{to:string;firstLine:string;waitFor:string};deliver:{to:string;firstLine:string}}|undefined;
@@ -151,6 +151,7 @@ for (const scenario of ["local-only-report","artifact","native-artifact","mismat
       return {...publication,input:{...publication.input,message:publication.input.message.slice(0,split+1)+JSON.stringify(original)}};
     }
     const sys=JSON.stringify(request.system),last=JSON.stringify(request.messages.at(-1)),all=JSON.stringify(request.messages);
+    if (recall && sys.includes("You are Work" ) && all.includes("shared_memory_index")) workSawMemoryIndex = true;
     if(last.includes("<cross-session-message") && last.includes("lead-question:") && last.includes("Which exact fixture approval date?")) {
       assert.ok(needsClarification && nativeLeadAddress && clarificationReference);
       routerSupplements++;
@@ -555,7 +556,7 @@ for (const scenario of ["local-only-report","artifact","native-artifact","mismat
     })}));
     if (hasImage) { assert.ok(leadSawImage); assert.ok(imageDownloads>=1 && imageDownloads<=2,"materialize at most the Router preview and the task image"); }
     if (needsClarification) { assert.equal(routerSupplements,1); assert.ok(leadSawSupplement); }
-    if (recall) assert.ok(routerSawHint && leadReadMemory, "the missed native dispatch retains its memory context without an automatic reminder");
+    if (recall) assert.ok(routerSawHint && leadReadMemory && workSawMemoryIndex, "the missed native dispatch retains its memory context without an automatic reminder");
     const task=ledger.tasks()[0]!;
     if(scenario==="blocked-new-requirement"){
       assert.equal(task.requirementEventId,"new-requirement-during-work");
