@@ -845,9 +845,10 @@ export class CCApplication {
     }
   }
 
-  #recordSourceFailure(entries: readonly InboxEntry[], error: unknown, role: Role = "router") {
+  #recordSourceFailure(entries: readonly InboxEntry[], error: unknown, role: Role = "router", taskId?: string) {
     const refused = wasRefused(error);
-    this.channels.store.recordFailure(entries.map(entry => entry.sequence), refused ? "refused" : "failed");
+    this.channels.store.recordFailure(entries.map(entry => entry.sequence), refused ? "refused" : "failed",
+      !refused && taskId ? { draft: "", finding: "task-resume-pending", taskId } : undefined);
     for (const entry of entries) this.#event(refused ? "inbox.refused" : "inbox.failed",
       refused ? "Provider refused this turn; original source retained"
         : replyReviewRejected(error) ? "Reply review rejected the draft; nothing was sent and the source was retained"
@@ -1154,6 +1155,19 @@ export class CCApplication {
   }
 
   auditUntrackedTasks(at?: string): number {
+    // Reconcile failed inbound handoffs with the task ledger before auditing
+    // task-only breakpoints. A Lead can have processed a message in its SDK
+    // transcript while the Router never committed the handoff; that must be
+    // visible to the same recovery loop, not left as a red inbox row forever.
+    for (const taskId of this.channels.store.failedTaskIds()) {
+      const task = this.ledger.task(taskId);
+      if (!task) continue;
+      if (task.phase === "closed" || task.phase === "delivered")
+        this.ledger.record(taskId, { id: "inbox-recovery:" + taskId, kind: "resume" });
+      const count = this.channels.store.requeueFailedForTask(taskId);
+      if (count) this.#event("inbox.recovery", "Requeued failed inbound messages for the original task", "router", taskId,
+        undefined, { state: "completed", traceId: "inbox-recovery:" + taskId });
+    }
     // A durably accepted new operation has no possible prior effect until a Lead
     // has started it. Recover that exact original request, not the outgoing ETA.
     if (this.#options.run && !this.#busy && this.#available()) for (const task of this.ledger.tasks()) {
@@ -2241,7 +2255,13 @@ export class CCApplication {
         ...(decision.action==="work"&&{bindWorkReply:(workflow:WorkReplyWorkflow)=>{workReply=workflow;},committed:()=>this.channels.acknowledge([entry.sequence]),
           unsentAssignment:()=>senderFinished&&!submitted&&!received&&(!sent||sendFailed) ? {source,revision:entry.message.revision,instruction:decision.instruction??entry.message.text} : undefined})};
       if (decision.action==="work") running=this.#applyDecision(entry,[...targets],decision,undefined,incoming);
-      else if (task && decision.action==="task_message") running=this.#finishLeadMessage(task.id,entry,undefined,incoming);
+      else if (task && decision.action==="task_message") {
+        // A message can arrive while the linked task is still closed. If its
+        // first attachment attempt failed, keep that source for the same Lead
+        // and requeue it when this continuation establishes a valid resume.
+        this.channels.store.requeueFailedForTask(task.id);
+        running=this.#finishLeadMessage(task.id,entry,undefined,incoming);
+      }
       else if (task) running=this.#trackWork(task.id,async()=>{
         try {
           const reply=await this.#reviewLeadProgressInTurn(task,entry,source,traceId,requestReference(entry),decision.action==="task_verify",incoming);
@@ -2482,7 +2502,7 @@ export class CCApplication {
     if (associated && associated.closure?.waiting && !candidates.some(task=>task.id===associated.id)) candidates.unshift(associated);
     if (!this.#options.run && nativeLeadActions.some(action=>action===decision.action)) {
       if (!await this.#dispatchLead(entry,candidates,decision,traceId) && this.channels.store.currentControlSource(entry.sequence) && this.#available())
-        this.#recordSourceFailure([entry],new RoleRunError("peer-not-received"),"router");
+        this.#recordSourceFailure([entry],new RoleRunError("peer-not-received"),"router",decision.taskId);
       return false;
     }
     if (decision.action === "task_progress" || decision.action === "task_verify") {
@@ -2530,7 +2550,8 @@ export class CCApplication {
     const closedWaiting=task?.closure?.waiting;
     const continuationFacts=closedWaiting ? ["Original unresolved waiting condition: "+JSON.stringify(closedWaiting)] : [];
     const operation = operationOf(entry), traceId = traceOf(entry);
-    if (task && decision.action==="work" && decision.resume === true &&
+    if (task && ((decision.action==="task_message" && this.channels.usesPlatformReplies(source.channel)) ||
+        decision.action==="work" && decision.resume === true) &&
         (task.phase==="closed" || task.phase==="delivered")) {
       task = this.ledger.record(task.id,{id:operation+":resume",kind:"resume"});
     }
@@ -3445,7 +3466,7 @@ export class CCApplication {
         updatedTitle:decision.kind === "change" || decision.kind === "clarification" ? decision.updatedTitle : undefined,
         operationGoal:decision.operationGoal};
       if (!this.#options.run) {
-        if (!await this.#dispatchLead(entry,[task],next,traceId) && current()) this.#recordSourceFailure([entry],new RoleRunError("peer-not-received"),"work");
+        if (!await this.#dispatchLead(entry,[task],next,traceId) && current()) this.#recordSourceFailure([entry],new RoleRunError("peer-not-received"),"work",task.id);
         return;
       }
       await this.#applyDecision(entry,[task],next);
