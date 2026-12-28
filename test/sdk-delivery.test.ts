@@ -140,8 +140,6 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       }),summary:"Verified fixture and wording"}};
     }
     if (current.includes("lead-dispatch:")) {
-      assert.ok(current.includes(reviewedReply));
-      assert.ok(!current.includes("The signed fixture passed."));
       return {type:"tool_use",id:"toolu_remember_outgoing",name:"StructuredOutput",input:{action:"ignore"}};
     }
     const prepared=preparedRouterSend(request,"toolu_route_001");

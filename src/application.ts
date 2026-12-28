@@ -4865,11 +4865,6 @@ export class CCApplication {
       return row;
     };
     if (!currentResult()) return;
-    if (work.reviewOwner === "lead" && !current.review && current.interruption?.reason !== "review-decision-missing" &&
-        (!work.leadVerification || !this.#options.run && !!current.source)) {
-      if (current.interruption?.reason !== "unreviewed-result") this.ledger.record(task.id,{id:work.eventId+":unreviewed-native-result",kind:"interrupted",reason:"unreviewed-result",detail:"The Lead has not recorded an approved review for this exact candidate. The saved result remains available; no repeat execution was started."});
-      return;
-    }
     let judged = current;
     if (!judged.review && work.leadVerification && !judged.operationGoal && !work.operation?.authorization) {
       const verification = { kind: "lead-verified" as const, id: work.eventId + ":lead-verified", sessionId: work.sessionId, workEventId: work.eventId, requirements };
@@ -4877,6 +4872,12 @@ export class CCApplication {
       if (!settled) return;
       judged = settled;
       this.#event("lead.verified", "Lead recorded verification of the task result", "work", task.id, undefined, { traceId });
+    }
+    const goalOnly = !judged.review && !work.operation?.authorization && !current.operationGoal && !challengeCanBeApproved;
+    if (goalOnly) {
+      if (!await this.#goalReviewCompletion(current, traceId)) return;
+      judged = { ...judged, review: { sessionId:work.sessionId, accepted:true, finalApproved:true,
+        reason:"Goal Review approved the task result against the effective goal.", workEventId:work.eventId, requirements, at:new Date().toISOString() } };
     }
     if (!judged.review) {
       const requestRecords = [...(original ? [original] : []), ...updates];
