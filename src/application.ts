@@ -3176,13 +3176,6 @@ export class CCApplication {
   }
 
   async #reviewLeadProgressInTurn(task: Task, entry: InboxEntry, source: SourceRef, traceId: string, reference: string, liveVerification=false, incoming?:NativeInquiry) {
-    if (!liveVerification && !incoming) {
-      const result = await this.#role("work", {
-        task: task.id, objective: "Answer this progress inquiry from the supplied recorded facts. If the record already answers what happened, answer directly; distinguish historical outcomes from present state.",
-        message: entry.message.text, history: this.#sourceHistory(entry), currentFacts: this.#progressFacts(task, source), citations: [reference]
-      }, { taskId: task.id, traceId, resume: task.sessions.work, workSource: source, readOnlyProgress: true });
-      return { text: workCompletion(result.text, false).result, destination: source, replyTo: source.messageId, mentions: undefined, commitments: undefined };
-    }
     const result=await this.#leadWithOutwardReview(task,source,traceId,{
       task:task.id,objective:(liveVerification ? liveVerificationGuide : "Answer this progress inquiry from the supplied recorded facts. If the record already answers what happened, draft the answer with that evidence; look up another record only to resolve a concrete gap. Distinguish historical outcomes from present state.") + " " + progressReplyGuide,
       message:entry.message.text,history:this.#sourceHistory(entry),currentFacts:this.#progressFacts(task,source),citations:[reference]
@@ -5520,7 +5513,6 @@ export class CCApplication {
   async #reviewOutgoing(task: Task | undefined, source: SourceRef, body: ReplyBody,
     purpose: "reply" | "delivery" | "assistance" | "acceptance" | "round-status", traceId?: string, deadline?: string, challengePresentation?: AuthorizationHandoff["presentation"], statusEvidence: readonly string[] = [], leadAuthored = false): Promise<string> {
     const {text:draft,outline} = typeof body === "string" ? {text:body} : body;
-    if (purpose === "reply") return draft;
     const readSource = () => this.channels.store.message(source.channel, source.conversationId, source.messageId, true);
     const basis = () => {
       const current = task && this.ledger.task(task.id);
