@@ -4876,6 +4876,7 @@ export class CCApplication {
     const goalOnly = !judged.review && !work.operation?.authorization && !current.operationGoal && !challengeCanBeApproved;
     if (goalOnly) {
       if (!await this.#goalReviewCompletion(current, traceId)) return;
+      if (current.settlement?.state === "open") this.ledger.passGoalReviewedSettlement(task.id, current.settlement.roundId);
       judged = { ...judged, review: { sessionId:work.sessionId, accepted:true, finalApproved:true,
         reason:"Goal Review approved the task result against the effective goal.", workEventId:work.eventId, requirements, at:new Date().toISOString() } };
     }
