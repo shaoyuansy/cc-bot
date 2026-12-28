@@ -21,6 +21,15 @@ test("all four roles use native SDK bypass and Router can query its runtime data
   }
 });
 
+test("temporary Contact role is read-only and returns a route without peer tools", () => {
+  const options = buildSessionOptions({ role: "contact", workspace: tmpdir(), dataDir: tmpdir(), env: {} });
+  assert.ok(options.tools?.includes("Bash"));
+  assert.ok(!options.tools?.includes("SendMessage"));
+  assert.ok(!options.allowedTools?.includes("SendMessage"));
+  assert.ok(!options.allowedTools?.includes("Agent"));
+  assert.match(JSON.stringify(options.systemPrompt), /temporary Contact session/);
+});
+
 test("compaction guidance follows the active role, including read-only Lead turns", () => {
   const common = { workspace: tmpdir(), dataDir: tmpdir(), env: {} };
   const prompt = (options: Parameters<typeof buildSessionOptions>[0]) =>

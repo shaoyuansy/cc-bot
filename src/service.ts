@@ -93,13 +93,13 @@ export async function startService(options: ServiceOptions) {
       }]}];
       const [principles, contactIndex, bot] = await Promise.all([
         knowledge.readPrinciples(),
-        role === "router" || role === "work" ? knowledge.readContactsIndex() : "",
+        role === "router" || role === "work" || role === "contact" ? knowledge.readContactsIndex() : "",
         knowledge.operatorPrinciples.read("bot")
       ]);
       return {
         sdk, indexes: [guidance, ...indexPaths.filter(path => role === "review" || path !== knowledge.contactsIndexPath).map(path => "Use SDK Read when needed for this index: " + path),
           ...(contactIndex ? ["Current private contacts index, one lookup entry per person. Use it directly; do not reread the index or quote it in a reply. Resolve profile links under " + knowledge.contactsDir + " and open only the relevant profile if needed.\n" + contactIndex] : [])],
-        ...(contactIndex && (role === "router" || role === "work") && { contactFacts: (message: string) => contactFactsForTurn(contactIndex, message) }),
+          ...(contactIndex && (role === "router" || role === "work" || role === "contact") && { contactFacts: (message: string) => contactFactsForTurn(contactIndex, message) }),
         hooks, memoryDirectory: knowledge.memoryDir, botProfile: bot.text, principles
       };
     }
