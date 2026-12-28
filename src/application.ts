@@ -4880,7 +4880,7 @@ export class CCApplication {
       judged = settled;
       this.#event("lead.verified", "Lead recorded verification of the task result", "work", task.id, undefined, { traceId });
     }
-    const goalOnly = !judged.review && !work.operation?.authorization && !current.operationGoal && !challengeCanBeApproved;
+    const goalOnly = !judged.review && !work.operation?.authorization && !challengeCanBeApproved;
     if (goalOnly) {
       if (!await this.#goalReviewCompletion(current, traceId)) return;
       if (current.settlement?.state === "open") this.ledger.passGoalReviewedSettlement(task.id, current.settlement.roundId);
