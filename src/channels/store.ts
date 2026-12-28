@@ -567,6 +567,20 @@ export class ChannelStore {
     });
   }
 
+  /** Requeue failed inbound messages when their original task is resumed. */
+  requeueFailedForTask(taskId: string): number {
+    return Number(this.#db.prepare(`UPDATE channel_inbox
+      SET acknowledged = 0, reply_recovery = NULL
+      WHERE acknowledged = ? AND json_extract(reply_recovery, '$.taskId') = ?`).run(failed, taskId).changes);
+  }
+
+  failedTaskIds(): string[] {
+    const rows = this.#db.prepare(`SELECT DISTINCT json_extract(reply_recovery, '$.taskId') AS task_id
+      FROM channel_inbox
+      WHERE acknowledged = ? AND json_extract(reply_recovery, '$.taskId') IS NOT NULL`).all(failed) as {task_id:string}[];
+    return rows.map(row => row.task_id).filter(Boolean);
+  }
+
   queueRejectedRouterReplies(): void {
     this.#db.prepare("UPDATE channel_inbox AS inbox SET acknowledged = 0 WHERE acknowledged = ? AND reply_recovery IS NOT NULL AND NOT (" +
       superseded("inbox") + ")").run(failed);
