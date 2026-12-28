@@ -4157,6 +4157,7 @@ export class CCApplication {
         return;
       }
       if (!claim?.claimed) return;
+      const assistanceReceipts = this.ledger.assistanceReceipts(taskId).map(receipt => this.#receiptEvidence(receipt));
       const result=await this.#role("work",{
         task:taskId,objective:"Lead settlement",message:"Ledger notice",
         currentFacts:["The stop check did not pass. Apply the settlement requirements and supply what is missing; do not repeat any send.",
@@ -4166,6 +4167,8 @@ export class CCApplication {
             "The ledger has no confirmed, independently approved final delivery for this round. An ordinary reply receipt or a receipt from an earlier round does not satisfy this check."
           ] : []),
           ...(s.checkedFollowUp ? ["Checked follow-up: "+JSON.stringify(s.checkedFollowUp)] : []),
+          "Recorded assistance receipts for this task (only these IDs may be used as person receiptId): " + JSON.stringify(assistanceReceipts),
+          "A native SendMessage or peer receipt is not an assistance receiptId.",
           "No active follow-up. Current time: "+new Date().toISOString()]
       },{taskId,traceId:claim.claimed,ledgerReminder:true,resume:s.sessionId,readOnlyProgress:true,
         schema:settlementSchema,guidance:settlementGuide}).catch(error=>{
@@ -4181,7 +4184,9 @@ export class CCApplication {
         const latest = this.ledger.task(taskId);
         const latestSettlement = latest?.settlement;
         const invalidDecision = latestSettlement?.rejection === "Invalid decision or missing follow_up plan. Check kind, required fields and checkAt with timezone.";
-        if (invalidDecision && latest?.phase === "running" && latestSettlement?.state === "open" && latestSettlement.sessionId) {
+        const invalidAssistanceReceipt = latestSettlement?.rejection === "receiptId is not a recorded assistance receipt for this task." ||
+          latestSettlement?.rejection === "receiptId is not an assistance receipt for this task.";
+        if ((invalidDecision || invalidAssistanceReceipt) && latest?.phase === "running" && latestSettlement?.state === "open" && latestSettlement.sessionId) {
           // A blocked/awaiting result without its required follow-up plan is a
           // recoverable protocol error. Ask the same Lead session to correct
           // the settlement immediately, rather than leaving an open round with
@@ -4193,7 +4198,9 @@ export class CCApplication {
             currentFacts: [
               "Rejected settlement: " + (latestSettlement.rejection ?? "Invalid decision"),
               "Previous output: " + JSON.stringify(result.output),
-              "Current task remains running; no assistance disposition or external receipt has been recorded.",
+              "Current task remains running; no valid assistance disposition has been recorded.",
+              "Only use a receiptId from the recorded assistance receipts below; never use an internal SendMessage or peer receipt ID.",
+              "Recorded assistance receipts: " + JSON.stringify(this.ledger.assistanceReceipts(taskId).map(receipt => this.#receiptEvidence(receipt))),
               "Use the existing assistance path and a real future checkAt."
             ]
           }, {
@@ -4203,7 +4210,7 @@ export class CCApplication {
             resume: latestSettlement.sessionId,
             readOnlyProgress: true,
             schema: settlementSchema,
-            guidance: settlementGuide + " This is a correction of a rejected settlement. Do not omit update for a blocked decision."
+            guidance: settlementGuide + " This is a correction of a rejected settlement. Do not omit update for a blocked decision. Only use a receiptId from the recorded assistance receipts; never use an internal SendMessage ID."
           });
           if (correction && correction.sessionId !== latestSettlement.sessionId) throw new RoleRunError("settlement-session-mismatch");
           const corrected = correction

@@ -541,6 +541,8 @@ test("Lead 自选本任务的求助回执，跨轮次、有新求助或原期限
     sent("other","foreign");
     sent("t","original","2020-01-01T00:00:00Z");
     sent("t","t:assistance");
+    assert.equal(db.leadResult("t","t",0,"missing",blocked("internal-peer-id")),false);
+    assert.match(db.task("t")!.settlement!.rejection!,/recorded assistance receipt/);
     db.leadResult("t","t",0,"initial",blocked("t:assistance"));
     assert.equal(db.checkLead("t","t",0)?.state,"passed");
     db.record("t",{kind:"start",roundId:"next"});

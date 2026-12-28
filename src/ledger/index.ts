@@ -495,6 +495,8 @@ export class TaskLedger {
       if (plan?.kind==="time" && !validTimedCondition(plan)) return reject("Missing time trigger or condition.");
       // Lead 选择续等哪一笔求助，账本只按提交的 ID 查证投递事实。
       const receipt=plan?.kind==="person" ? this.receipt(plan.receiptId) : undefined;
+      if (plan?.kind === "person" && !receipt)
+        return reject("receiptId is not a recorded assistance receipt for this task.");
       if (receipt && (receipt.taskId!==taskId || receipt.purpose!=="assistance"))
         return reject("receiptId is not an assistance receipt for this task.");
       if (receipt?.outcome==="failed") return reject("Assistance delivery failed.");
@@ -669,6 +671,15 @@ export class TaskLedger {
 
   receipt(id: string): RecordedReceipt | undefined {
     return bodyOf<RecordedReceipt>(this.#db.prepare("SELECT body FROM receipts WHERE id=?").get(id) as BodyRow | undefined);
+  }
+
+  assistanceReceipts(taskId: string): RecordedReceipt[] {
+    const rows = this.#db.prepare(`
+      SELECT body FROM receipts
+      WHERE json_extract(body, '$.taskId')=? AND json_extract(body, '$.purpose')='assistance'
+      ORDER BY json_extract(body, '$.at') DESC, rowid DESC
+    `).all(taskId) as BodyRow[];
+    return rows.map(row => bodyOf<RecordedReceipt>(row)!);
   }
 
   recentReceiptsInScope(taskId: string, scope: Pick<SourceRef, "channel" | "conversationId">): RecordedReceipt[] {
