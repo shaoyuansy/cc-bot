@@ -90,6 +90,31 @@ test("private assistance resolves a referenced peer by stable sender ID", async 
 
 });
 
+test("private assistance resolves a historical reference outside the current task by its named peer", async t=>{
+  const oldRef = {channel:"fixture",conversationId:"old-room",messageId:"old-contact"};
+  const oldMessage = incoming(oldRef.messageId,"A message from the contact", {
+    conversationId:oldRef.conversationId, senderId:"known-contact", senderName:"Specific Contact"
+  });
+  const f = await fixture(t,async (_options,turn)=>{
+    if(turn.message === "Ask Specific Contact privately") return result({action:"assist",assistance:{
+      recipientRef:oldRef, recipientName:"Specific Contact", privateOnly:true, text:"Please confirm the release.",
+      nextStep:"Use the contact reply", checkAt:date(60_000)
+    }});
+    return result({action:"ignore"});
+  },{
+    async readMessage(ref){ assert.deepEqual(ref,oldRef); return oldMessage; },
+    async resolveDirectAssistanceRecipient(name,_signal,observedPeerId){
+      assert.equal(name,"Specific Contact");
+      assert.equal(observedPeerId,"known-contact");
+      return {channel:"fixture",conversationId:"known-direct-room",recipientId:"known-contact"};
+    }
+  });
+  f.channels.receive(incoming("asking","Ask Specific Contact privately"));
+  await f.app.poll();
+  assert.equal(f.sends.length,1);
+  assert.equal(f.sends[0]?.conversationId,"known-direct-room");
+});
+
 test("named request uses existing direct route only after linked evidence found no exact person", async t=>{
   let searches=0;
   let followedTask:string | undefined;
