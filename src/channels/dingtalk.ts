@@ -288,6 +288,10 @@ export class DingTalkChannel implements ChannelAdapter {
   readonly #receiveOnly = new Set<string>();
   readonly #outboundDirectPeers: Set<string>;
   readonly #resolvedDirectPeers = new Map<string,string>();
+  // Saved channel subscriptions already contain provider-verified names. Keep
+  // those aliases so a named private request does not depend on a fresh
+  // directory search being available at delivery time.
+  readonly #directNames = new Map<string,string>();
 
   constructor(options: DingTalkOptions) {
     this.id = options.id ?? "dingtalk";
@@ -314,6 +318,11 @@ export class DingTalkChannel implements ChannelAdapter {
     else this.#groups.add(subscription.conversationId);
   }
 
+  registerDirectRecipientName(conversationId: string, name: string): void {
+    const normalized = name.normalize("NFKC").trim();
+    if (normalized) this.#directNames.set(conversationId, normalized);
+  }
+
   privateRecipient(recipientId: string, preferredConversationId: string) {
     const rooms = [...new Set([...this.#outboundDirectPeers, ...this.#resolvedDirectPeers.keys()])]
       .filter(room => (this.#peers.get(room) ?? this.#resolvedDirectPeers.get(room)) === recipientId && !this.#receiveOnly.has(room));
@@ -322,6 +331,12 @@ export class DingTalkChannel implements ChannelAdapter {
   }
 
   async resolveDirectAssistanceRecipient(name: string, signal?: AbortSignal, observedPeerId?: string) {
+    const normalized = name.normalize("NFKC").trim();
+    for (const [conversationId, alias] of this.#directNames) if (alias === normalized) {
+      const peer = this.#peers.get(conversationId) ?? this.#resolvedDirectPeers.get(conversationId);
+      const route = peer && this.privateRecipient(peer, conversationId);
+      if (route && (!observedPeerId || observedPeerId === route.recipientId)) return route;
+    }
     const { subscription } = await this.resolveSubscription("chat",
       observedPeerId ? "id" : "name", observedPeerId ?? name, signal);
     if (subscription.kind !== "direct") return;
