@@ -4,13 +4,21 @@ const text = {type:"string", minLength:1};
 const object = (properties: Record<string, unknown>, required = Object.keys(properties)) =>
   ({type:"object", properties, required, additionalProperties:false});
 const kinds = ["wait","blocked","complete","quiet_close"];
-export const settlementSchema = object({
+export const settlementSchema = {
+  ...object({
   decision:object({kind:{type:"string",enum:kinds},reason:text,waiting:{type:"boolean",description:"True only to close without completion after the final unchanged external follow-up."},scope:{type:"string",enum:["task","round"],description:"Whether this ending applies to the original task or only the current execution round."}},["kind","reason"]),
   update:object({action:{type:"string",enum:["follow_up"]},plan:object({
     kind:{type:"string",enum:["time","person"]},assignee:text,nextStep:text,checkAt:text,
     trigger:{type:"string",enum:["automatic","agreed"]},condition:text,receiptId:text,lastCheck:{type:"boolean",description:"True when this is the one additional check after an unchanged due external follow-up."}
   },["kind","assignee","nextStep","checkAt"])})
-},["decision"]);
+  },["decision"]),
+  // Keep the model contract aligned with parseSettlement: wait/blocked must
+  // carry a follow-up plan; complete/quiet_close must not carry one.
+  oneOf: [
+    { required:["update"], properties:{ decision:{ properties:{ kind:{ enum:["wait","blocked"] } } } } },
+    { not:{ required:["update"] }, properties:{ decision:{ properties:{ kind:{ enum:["complete","quiet_close"] } } } } }
+  ]
+};
 
 export const settlementGuide = "Return one StructuredOutput for the current input: decision {kind, reason}. Before choosing wait or blocked, finish the independently achievable task work. Wait only for a real dependency that prevents further progress; resolve pending receipt checks and internal cooperation independently unless the remaining work actually depends on them. When waiting, include update {action: 'follow_up', plan} in that same result, even while dependencies are running. " +
   "An unreachable Review, Router, Lead peer or other Bot session is an internal Bot fault, not a business or requester wait. Do not manufacture a time follow_up such as 'wait for the Review session to recover'. Send one concrete assistance request through the configured fallback/operations route to restore the internal session, and wait only on that confirmed assistance receipt; if no such route is available, report the infrastructure blocker through the fallback path instead of scheduling a requester-facing check. A genuine missing input or confirmation from the requester may still be awaited when the current task actually depends on it and the request was delivered to the correct private route. " +
