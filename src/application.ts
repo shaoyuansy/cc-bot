@@ -1262,22 +1262,13 @@ export class CCApplication {
         const schema = { ...reviewDispositionSchema, properties:{...reviewDispositionSchema.properties,
           action:{enum:[savedResultNeedsReview ? "review" : "work", "close", "follow_up", "assist",
             ...(lookupCompleted ? [] : ["control"])]}}};
-        const checked = !this.#options.run && current.source ? await this.#leadWithOutwardReview(current,current.source,traceId,{...turn,task:task.id},{
-          purpose:"task-reply",schema,ledgerReminder:true,
-          extract:lead=>{
-            const proposed=singleRouterDecision(lead.output);
-            const text=proposed?.text?.trim() || formatBlockedReply(proposed);
-            return text ? {text} : undefined;
-          }
-        }) : undefined;
-        const result=checked?.lead ?? await this.#role("work",{...turn,task:task.id},{
+        const result=await this.#role("work",{...turn,task:task.id},{
           taskId:task.id,traceId,resume:current.sessions.work,ledgerReminder:true,readOnlyProgress:!activeLead,readTaskEvidence:true,schema
         });
         if (!this.ledger.task(task.id)?.sessions.work) this.ledger.record(task.id,{kind:"link-session",role:"work",sessionId:result.sessionId});
         const output=result.output;
         decision = savedResultNeedsReview && output && typeof output === "object" && "action" in output && output.action === "review"
           ? {action:"review"} : singleRouterDecision(output);
-        if(decision&&checked?.approvedText)decision={...decision,text:checked.approvedText,nativeReviewedReply:true,reviewedSource:checked.destination};
       } catch (error) { failure = error; }
     }, true);
     if (failure) throw failure;
@@ -3176,6 +3167,13 @@ export class CCApplication {
   }
 
   async #reviewLeadProgressInTurn(task: Task, entry: InboxEntry, source: SourceRef, traceId: string, reference: string, liveVerification=false, incoming?:NativeInquiry) {
+    if (!incoming) {
+      const result = await this.#role("work", {
+        task: task.id, objective: liveVerification ? liveVerificationGuide : "Answer this progress inquiry from the supplied recorded facts. Distinguish historical outcomes from present state.",
+        message: entry.message.text, history: this.#sourceHistory(entry), currentFacts: this.#progressFacts(task, source), citations: [reference]
+      }, { taskId: task.id, traceId, resume: task.sessions.work, workSource: source, readOnlyProgress: true, liveVerification });
+      return { text: workCompletion(result.text, false).result, destination: source, replyTo: source.messageId, mentions: undefined, commitments: undefined };
+    }
     const result=await this.#leadWithOutwardReview(task,source,traceId,{
       task:task.id,objective:(liveVerification ? liveVerificationGuide : "Answer this progress inquiry from the supplied recorded facts. If the record already answers what happened, draft the answer with that evidence; look up another record only to resolve a concrete gap. Distinguish historical outcomes from present state.") + " " + progressReplyGuide,
       message:entry.message.text,history:this.#sourceHistory(entry),currentFacts:this.#progressFacts(task,source),citations:[reference]
@@ -3453,22 +3451,8 @@ export class CCApplication {
   }
 
   async #reviewEnding(task: Task, reason: string, request: string, traceId?: string, waiting?: NonNullable<Task["closure"]>["waiting"]): Promise<boolean> {
-    if (!await this.#goalReviewEnding(task, reason, request, traceId, waiting)) return false;
-    const review = await this.#role("review", {
-      task: task.id, objective: "Independently review the proposed task ending",
-      message: request,
-      currentFacts: ["Original task: " + task.title, "Proposed ending: " + reason,
-        ...(waiting ? ["Unresolved external wait at final check: " + JSON.stringify(waiting)] : []),
-        ...(task.work?.result ? ["Latest Lead result: " + task.work.result] : []),
-        ...(task.review?.reason ? ["Previous review: " + task.review.reason] : [])],
-      history: this.#linkedTaskHistory(task)
-    }, { taskId: task.id, traceId, schema: {...reviewSchema, properties:{...reviewSchema.properties,
-      finalApproved:{type:"boolean",description:"True only if this proposed ending is warranted. Ending without completion is not a successful task delivery."}}},
-      guidance: "Review the proposed ending, not just the wording. finalApproved is true only if the original objective and all acceptance criteria are fulfilled, or the actual request and facts justify ending without completion (explicit withdrawal or a definitive ending reason, including the waiting policy below). Ordinarily a temporary blocker, pending dependency, partial acceptance or progress report is not a warranted ending. Only a proposed waiting closure accompanied by the recorded final wait permits closure without completion after the original due check and one additional marked check both find no material progress on an external dependency. Verify the recorded final check and reason, that independently achievable work is exhausted and any required commitments are honored; preserve unresolved waiting information and allow subsequent message-driven resumption. Do not treat that closure as successful delivery. Return accepted, finalApproved and reason." });
-    const verdict = review.output as {accepted?:boolean; finalApproved?:boolean};
-    const latest=this.ledger.task(task.id);
-    return verdict.accepted===true && verdict.finalApproved===true &&
-      latest?.phase===task.phase && latest.requirementEventId===task.requirementEventId && latest.candidateEventId===task.candidateEventId;
+    void request;
+    return await this.#goalReviewEnding(task, reason, request, traceId, waiting);
   }
 
   async #reportAssistanceBlocker(task: Task, body: ReplyBody, operation: string, traceId?: string, reason?: string, ownerRef?: SourceRef,
@@ -4796,7 +4780,14 @@ export class CCApplication {
               }
             }
           }
-          if (!recorded.settlement || !recorded.followUp && recorded.settlement.decision?.kind!=="quiet_close" &&
+          const goalOnlyResult = !recorded.review && !recorded.operationGoal && !recorded.work?.operation?.authorization;
+          if (goalOnlyResult) {
+            // Ordinary results are judged by Goal Review, not text Review. Run that
+            // completion path before asking the channel operation to finalize.
+            await this.#finishWork(this.ledger.task(task.id) ?? recorded, traceId);
+            await dispatchIntent?.finalDelivery();
+            this.ledger.closeGoalReviewedSettlement(task.id, workEventId, workEventId + ":delivery");
+          } else if (!recorded.settlement || !recorded.followUp && recorded.settlement.decision?.kind!=="quiet_close" &&
               this.ledger.task(task.id)?.review?.finalApproved) {
             // Project a confirmed final result using the same channel operation. The
             // send already started at Router receipt; quiet close uses its receipt.
@@ -4881,11 +4872,6 @@ export class CCApplication {
       return row;
     };
     if (!currentResult()) return;
-    if (work.reviewOwner === "lead" && !current.review && current.interruption?.reason !== "review-decision-missing" &&
-        (!work.leadVerification || !this.#options.run && !!current.source)) {
-      if (current.interruption?.reason !== "unreviewed-result") this.ledger.record(task.id,{id:work.eventId+":unreviewed-native-result",kind:"interrupted",reason:"unreviewed-result",detail:"The Lead has not recorded an approved review for this exact candidate. The saved result remains available; no repeat execution was started."});
-      return;
-    }
     let judged = current;
     if (!judged.review && work.leadVerification && !judged.operationGoal && !work.operation?.authorization) {
       const verification = { kind: "lead-verified" as const, id: work.eventId + ":lead-verified", sessionId: work.sessionId, workEventId: work.eventId, requirements };
@@ -4893,6 +4879,13 @@ export class CCApplication {
       if (!settled) return;
       judged = settled;
       this.#event("lead.verified", "Lead recorded verification of the task result", "work", task.id, undefined, { traceId });
+    }
+    const goalOnly = !judged.review && !work.operation?.authorization && !current.operationGoal && !challengeCanBeApproved;
+    if (goalOnly) {
+      if (!await this.#goalReviewCompletion(current, traceId)) return;
+      if (current.settlement?.state === "open") this.ledger.passGoalReviewedSettlement(task.id, current.settlement.roundId);
+      judged = { ...judged, review: { sessionId:work.sessionId, accepted:true, finalApproved:true,
+        reason:"Goal Review approved the task result against the effective goal.", workEventId:work.eventId, requirements, at:new Date().toISOString() } };
     }
     if (!judged.review) {
       const requestRecords = [...(original ? [original] : []), ...updates];
@@ -5598,8 +5591,6 @@ export class CCApplication {
     const quotedSender = this.channels.store.message(source.channel, source.conversationId, replyTo, true)?.message.senderId;
     if (mentions?.length) mentions = [...new Set(mentions)].filter(id => id !== quotedSender);
     const existing = this.channels.store.receipt(operation);
-    if (text.trim() && !existing && !alreadyReviewed && (leadAuthor || delivery))
-      text = await this.#reviewOutgoing(task, source, body, roundStatus ? "round-status" : delivery ? "delivery" : acceptance ? "acceptance" : "reply", traceId, promisedAt, undefined, statusEvidence, !!leadAuthor || delivery);
     if (this.channels.isLocalOnly(source.channel)) {
       const receipt=await this.channels.send({id:operation,channel:source.channel,conversationId:source.conversationId,text,
         ...(!omitQuote && {replyTo}),...(file && {file}),...(mentions && {mentions})});
@@ -6512,3 +6503,4 @@ export class CCApplication {
     if (this.#lastEvents.length > 100) this.#lastEvents.splice(0, this.#lastEvents.length - 100);
   }
 }
+

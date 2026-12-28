@@ -559,6 +559,26 @@ export class TaskLedger {
     });
   }
 
+  passGoalReviewedSettlement(taskId:string, roundId:string) {
+    return this.#transaction(()=>{
+      const task=this.#requireTask(taskId), s=task.settlement;
+      if (!s || s.state!=="open" || s.roundId!==roundId || s.requirement!==task.requirementEventId || isTerminal(task)) return;
+      const value={...s,state:"passed" as const};
+      delete value.claimed;
+      this.#record(task,{kind:"settlement",value});
+      return value;
+    });
+  }
+
+  closeGoalReviewedSettlement(taskId:string, roundId:string, receiptId:string) {
+    return this.#transaction(()=>{
+      const task=this.#requireTask(taskId), s=task.settlement, receipt=this.receipt(receiptId);
+      if (!s || s.state!=="passed" || s.roundId!==roundId || receipt?.outcome!=="sent" || isTerminal(task)) return;
+      this.#record(task,{kind:"close",reason:"Goal Review approved the task result and its final delivery was confirmed.",reportReceiptId:receiptId});
+      return this.#requireTask(taskId);
+    });
+  }
+
   allowsTimer(task:Task,plan:Extract<FollowUp,{kind:"time"}>) {
     if (plan.condition===plan.assignee) return false;
     if (!task.source || task.work?.reviewOwner!=="lead") return true;
@@ -1239,3 +1259,4 @@ export class TaskLedger {
     }
   }
 }
+
