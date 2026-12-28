@@ -138,6 +138,9 @@ export class ChannelStore {
         sequence INTEGER PRIMARY KEY,
         body TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS channel_task_failure (
+        sequence INTEGER PRIMARY KEY, task_id TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS channel_intake_pause (
         channel TEXT PRIMARY KEY, after_sequence INTEGER NOT NULL, paused_at INTEGER NOT NULL
       );
@@ -526,9 +529,11 @@ export class ChannelStore {
       const accept = this.#db.prepare(`UPDATE channel_inbox SET acknowledged = 1, reply_recovery = NULL WHERE sequence = ? AND handed_off_at IS NOT NULL AND acknowledged = 0`);
       const remove = this.#db.prepare("DELETE FROM channel_control_lookup WHERE sequence = ?");
       const removeCorrection = this.#db.prepare("DELETE FROM channel_correction WHERE sequence = ?");
+      const removeTaskFailure = this.#db.prepare("DELETE FROM channel_task_failure WHERE sequence = ?");
       for (const sequence of sequences) {
         if (accept.run(sequence).changes) {
           remove.run(sequence);
+          removeTaskFailure.run(sequence);
           if (!keepCorrection) removeCorrection.run(sequence);
         }
       }
@@ -559,25 +564,29 @@ export class ChannelStore {
     this.#db.prepare("DELETE FROM channel_correction WHERE sequence = ?").run(sequence);
   }
 
-  recordFailure(sequences: readonly number[], disposition: NonNullable<InboxEntry["disposition"]>, replyRecovery?: RouterReplyRecovery): void {
+  recordFailure(sequences: readonly number[], disposition: NonNullable<InboxEntry["disposition"]>, replyRecovery?: RouterReplyRecovery, taskId?: string): void {
     this.#transaction(() => {
       const mark = this.#db.prepare("UPDATE channel_inbox SET acknowledged = ?, reply_recovery = ? WHERE sequence = ? AND handed_off_at IS NOT NULL AND acknowledged = 0");
-      for (const sequence of sequences)
+      const removeTaskFailure = this.#db.prepare("DELETE FROM channel_task_failure WHERE sequence = ?");
+      const saveTaskFailure = this.#db.prepare("INSERT INTO channel_task_failure(sequence, task_id) VALUES (?, ?) ON CONFLICT(sequence) DO UPDATE SET task_id=excluded.task_id");
+      for (const sequence of sequences) {
         mark.run(disposition === "refused" ? refused : failed, replyRecovery ? JSON.stringify(replyRecovery) : null, sequence);
+        removeTaskFailure.run(sequence);
+        if (disposition === "failed" && taskId) saveTaskFailure.run(sequence, taskId);
+      }
     });
   }
 
   /** Requeue failed inbound messages when their original task is resumed. */
   requeueFailedForTask(taskId: string): number {
-    return Number(this.#db.prepare(`UPDATE channel_inbox
-      SET acknowledged = 0, reply_recovery = NULL
-      WHERE acknowledged = ? AND json_extract(reply_recovery, '$.taskId') = ?`).run(failed, taskId).changes);
+    return Number(this.#db.prepare(`UPDATE channel_inbox AS inbox SET acknowledged = 0, reply_recovery = NULL
+      WHERE inbox.acknowledged = ? AND EXISTS (SELECT 1 FROM channel_task_failure f
+        WHERE f.sequence = inbox.sequence AND f.task_id = ?)` ).run(failed, taskId).changes);
   }
 
   failedTaskIds(): string[] {
-    const rows = this.#db.prepare(`SELECT DISTINCT json_extract(reply_recovery, '$.taskId') AS task_id
-      FROM channel_inbox
-      WHERE acknowledged = ? AND json_extract(reply_recovery, '$.taskId') IS NOT NULL`).all(failed) as {task_id:string}[];
+    const rows = this.#db.prepare(`SELECT DISTINCT f.task_id FROM channel_task_failure f
+      JOIN channel_inbox inbox ON inbox.sequence=f.sequence WHERE inbox.acknowledged=?`).all(failed) as {task_id:string}[];
     return rows.map(row => row.task_id).filter(Boolean);
   }
 

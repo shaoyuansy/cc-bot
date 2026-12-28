@@ -890,8 +890,7 @@ export class CCApplication {
 
   #recordSourceFailure(entries: readonly InboxEntry[], error: unknown, role: Role = "router", taskId?: string) {
     const refused = wasRefused(error);
-    this.channels.store.recordFailure(entries.map(entry => entry.sequence), refused ? "refused" : "failed",
-      !refused && taskId ? { draft: "", finding: "task-resume-pending", taskId } : undefined);
+    this.channels.store.recordFailure(entries.map(entry => entry.sequence), refused ? "refused" : "failed", undefined, taskId);
     for (const entry of entries) this.#event(refused ? "inbox.refused" : "inbox.failed",
       refused ? "Provider refused this turn; original source retained"
         : replyReviewRejected(error) ? "Reply review rejected the draft; nothing was sent and the source was retained"
