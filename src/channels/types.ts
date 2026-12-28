@@ -32,6 +32,8 @@ export interface InboundMessage extends Destination {
   forwardedChat?: true;
   forwardedChatCount?: number;
   mentions?: string[];
+  /** Per-message placeholders in the original text. Multiple keys may refer to one person. */
+  mentionRefs?: Record<string, { id: string; name?: string }>;
   attachments?: Attachment[];
   reaction?: { name: string; operation: string };
   own?: true;

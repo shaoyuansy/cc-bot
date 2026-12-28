@@ -3499,3 +3499,26 @@ test("two unchanged external due checks close without delivery, then a cross-con
   assert.ok(f.ledger.events(taskId).some(e=>e.kind==="resume"));
   assert.deepEqual(f.ledger.events(taskId).find(e=>e.kind==="close" && e.waiting)?.waiting,last);
 });
+
+test("Router and Lead receive the original text and message-scoped mention identities", async t => {
+  const raw = "@_user_1 请和 @_user_2 核对，再告诉 @_user_3";
+  const mentionRefs = {
+    "@_user_1": {id:"ou_a", name:"同名"},
+    "@_user_2": {id:"ou_b", name:"同名"},
+    "@_user_3": {id:"ou_a", name:"同名"}
+  };
+  const seen = new Map<string,unknown>();
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "router" || options.role === "work") {
+      const source = [...turn.evidence ?? [], ...turn.citations ?? []].find(line=>line.startsWith("Original channel request: "));
+      if (source) seen.set(options.role, [turn.message, JSON.parse(source.slice("Original channel request: ".length)).mentionRefs]);
+    }
+    if (options.role === "router") return result("router","",{action:"work",title:"核对信息"});
+    if (options.role === "review") return result("review","",{accepted:true,finalApproved:true,reason:"Verified."});
+    return result("lead","Done.");
+  });
+  f.channels.receive({...message("mentions",raw), mentions:["ou_a","ou_b"],mentionRefs});
+  await f.app.poll();
+  await f.app.waitForWork();
+  for (const role of ["router","work"]) assert.deepEqual(seen.get(role),[raw,mentionRefs],role);
+});

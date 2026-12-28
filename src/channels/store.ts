@@ -77,6 +77,12 @@ function uncheckedEcho(row: string): string {
   return `${row}.acknowledged = 0 AND ${unverified(row)} AND NOT (${superseded(row)})`;
 }
 
+// History may reorder the mention list or refresh a display name. A changed target is an edit.
+function sameMentionTargets(a: InboundMessage, b: InboundMessage) {
+  return isDeepStrictEqual(new Set(a.mentions), new Set(b.mentions)) &&
+    Object.entries(a.mentionRefs ?? {}).every(([key, ref]) => !b.mentionRefs?.[key] || b.mentionRefs[key].id === ref.id);
+}
+
 function entry(row: Row): InboxEntry {
   return {
     sequence: row.sequence,
@@ -179,7 +185,7 @@ export class ChannelStore {
       const prior = this.message(channel,conversationId,messageId)?.message;
       if (prior && prior.revision !== message.revision && prior.senderId === message.senderId &&
           prior.text === message.text && prior.replyTo === message.replyTo &&
-          isDeepStrictEqual(prior.mentions,message.mentions) && isDeepStrictEqual(prior.attachments,message.attachments))
+          sameMentionTargets(prior, message) && isDeepStrictEqual(prior.attachments,message.attachments))
         message = {...message,revision:prior.revision};
     }
     const {revision} = message;
@@ -197,6 +203,15 @@ export class ChannelStore {
       WHERE json_extract(excluded.body, '$.own') = 1 AND channel_inbox.acknowledged = 0`)
       .run(channel, conversationId, messageId, kind, revision, JSON.stringify(stored), receivedAt, Date.now(), Number(own || archiveOnly));
     if ((channel === "feishu" || this.feishu?.binding(channel)) && !inserted.changes && message.forwardedChat) this.enrichForwardedChat(message);
+    // An older copy may have retained only the IDs. Enrich that exact message without requeueing it.
+    if (!inserted.changes && message.mentionRefs) {
+      this.#db.prepare(`UPDATE channel_inbox SET body = json_set(body, '$.mentionRefs', json(?))
+        WHERE channel=? AND conversation_id=? AND message_id=? AND kind='message' AND revision=?
+          AND json_extract(body,'$.mentionRefs') IS NULL AND json_extract(body,'$.text')=?
+          AND json_extract(body,'$.senderId')=? AND json_extract(body,'$.mentions')=?`)
+        .run(JSON.stringify(message.mentionRefs), channel, conversationId, messageId, revision, message.text,
+          message.senderId, JSON.stringify(message.mentions));
+    }
     // History can arrive without a type before the live event. Enrich without redelivering.
     if (message.conversationType && (inserted.changes === 0 || own)) {
       this.#db.prepare(`UPDATE channel_inbox SET body = json_set(body, '$.conversationType', ?)
