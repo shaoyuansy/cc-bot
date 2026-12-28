@@ -3588,10 +3588,23 @@ export class CCApplication {
     };
     if (request.recipientRef && typeof request.recipientRef !== "string") {
       const ref = request.recipientRef;
-      if (!task.sources.some(scope => inConversation(scope, ref)) || !this.channels.hasAdapter(ref.channel)) return;
+      if (!this.channels.hasAdapter(ref.channel)) return;
       const stored = store.message(ref.channel, ref.conversationId, ref.messageId, true);
       const row = stored?.message ?? await this.channels.readMessage(ref).catch(() => undefined);
       if (stored?.disposition || row?.kind !== "message" || row.own || !row.senderId?.trim()) return;
+      // A recipient reference may be historical and therefore not belong to the
+      // current task's source list. If the request names that same person, use
+      // the verified direct route instead of failing before recipient matching.
+      // The name must agree with the referenced message when both are present.
+      if (!task.sources.some(scope => inConversation(scope, ref))) {
+        const observedName = row.senderName?.normalize("NFKC").trim();
+        if (name && observedName && name !== observedName) return;
+        const candidate = name || observedName;
+        if (!candidate || this.channels.isLocalOnly(ref.channel)) return;
+        const direct = this.channels.privateRecipient(ref.channel, row.senderId, ref.conversationId) ??
+          await this.channels.resolveDirectAssistanceRecipient(ref.channel, candidate, row.senderId).catch(() => undefined);
+        return direct?.recipientId === row.senderId ? direct : undefined;
+      }
       if (selected && selected !== ref.channel) {
         const observedName = row.senderName?.normalize("NFKC").trim();
         if (!name || name !== observedName) return;
