@@ -114,17 +114,18 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
         assert.ok(to&&reference);
         sentDuringExecution=true;
         return {type:"tool_use",id:"toolu_work_intent_001",name:"SendMessage",
-          input:{to,message:reference+"\n"+JSON.stringify({text:reviewedReply,route:"fixture-room"}),summary:"Reviewed fixture reply"}};
+          input:{to,message:reference+"\n"+JSON.stringify({text:reviewedReply,route:"fixture-room",disposition:{action:"reply"}}),summary:"Fixture task result"}};
       }
       if (all.includes("toolu_work_review")) {
-        continuedBeforeVerdict=true;leadAdvanced.resolve();
-        if(current.includes("toolu_wait_review"))return {type:"text",text:"Draft sent; waiting for the independent verdict."};
-        return pendingReviewOutput("toolu_wait_review");
+        const to=system.match(/cc-[a-f0-9]{12}/)?.[0] ?? all.match(/cc-[a-f0-9]{12}/)?.[0],
+          reference=(system+all).match(/lead-dispatch:[a-f0-9-]+/)?.[0];
+        assert.ok(to&&reference);
+        sentDuringExecution=true;
+        return {type:"tool_use",id:"toolu_work_intent_001",name:"SendMessage",input:{to,message:reference+"\n"+JSON.stringify({text:reviewedReply,route:"fixture-room",disposition:{action:"reply"}}),summary:"Fixture task result"}};
       }
-      const to=(system+all).match(/Your Thread Review is available at (cc-review-[a-f0-9]+)/)?.[1],
-        ref=(system+all).match(/(review-request:[a-f0-9-]+) on the first line/)?.[1];
-      assert.ok(to&&ref);
-      return {type:"tool_use",id:"toolu_work_review",name:"SendMessage",input:{to,message:ref+"\n"+JSON.stringify({outline:{conclusion:candidate},candidate,route:"fixture-room",evidence:"The signed fixture passed."}),summary:"Review fixture"}};
+    }
+    if (system.includes("goal-review") || current.includes("Independently review whether the task ending matches")) {
+      return {type:"tool_use",id:"toolu_goal_review",name:"StructuredOutput",input:{accepted:true,goalStatus:"complete",finalApproved:true,reason:"The fixture result covers the task goal."}};
     }
     if (system.includes("You are the independent Thread reviewer")) {
       if(all.includes("toolu_fixture_result_return")) return {type:"text",text:"Verdict sent."};
