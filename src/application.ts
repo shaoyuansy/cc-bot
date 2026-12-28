@@ -4780,7 +4780,14 @@ export class CCApplication {
               }
             }
           }
-          if (!recorded.settlement || !recorded.followUp && recorded.settlement.decision?.kind!=="quiet_close" &&
+          const goalOnlyResult = !recorded.review && !recorded.operationGoal && !recorded.work?.operation?.authorization;
+          if (goalOnlyResult) {
+            // Ordinary results are judged by Goal Review, not text Review. Run that
+            // completion path before asking the channel operation to finalize.
+            await this.#finishWork(this.ledger.task(task.id) ?? recorded, traceId);
+            await dispatchIntent?.finalDelivery();
+            this.ledger.closeGoalReviewedSettlement(task.id, workEventId, workEventId + ":delivery");
+          } else if (!recorded.settlement || !recorded.followUp && recorded.settlement.decision?.kind!=="quiet_close" &&
               this.ledger.task(task.id)?.review?.finalApproved) {
             // Project a confirmed final result using the same channel operation. The
             // send already started at Router receipt; quiet close uses its receipt.
@@ -6496,3 +6503,4 @@ export class CCApplication {
     if (this.#lastEvents.length > 100) this.#lastEvents.splice(0, this.#lastEvents.length - 100);
   }
 }
+

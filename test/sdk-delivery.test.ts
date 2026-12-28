@@ -104,7 +104,8 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     const system = JSON.stringify(request.system);
     const current = JSON.stringify(request.messages.at(-1));
     const all=JSON.stringify(request.messages);
-    if (system.includes("You are Work")) {
+    if (current.includes("<message>Ledger notice")) return {type:"tool_use",id:"toolu_work_settlement",name:"StructuredOutput",input:{decision:{kind:"complete",reason:"The fixture result was delivered."}}};
+    if (current.includes("<role>work") || system.includes("Execute the assigned work")) {
       const candidate=reviewedReply;
       assert.doesNotMatch(current,/Relay the already recorded Work result|Speak directly to your teammate/);
       if (all.includes("toolu_work_intent_001")) return {type:"text",text:candidate};
@@ -123,6 +124,13 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
         sentDuringExecution=true;
         return {type:"tool_use",id:"toolu_work_intent_001",name:"SendMessage",input:{to,message:reference+"\n"+JSON.stringify({text:reviewedReply,route:"fixture-room",disposition:{action:"reply"}}),summary:"Fixture task result"}};
       }
+      const to=system.match(/cc-[a-f0-9]{12}/)?.[0] ?? all.match(/cc-[a-f0-9]{12}/)?.[0],
+        reference=(system+all).match(/lead-dispatch:[a-f0-9-]+/)?.[0];
+      if (to && reference) {
+        sentDuringExecution=true;
+        return {type:"tool_use",id:"toolu_work_intent_001",name:"SendMessage",input:{to,message:reference+"\n"+JSON.stringify({text:reviewedReply,route:"fixture-room",disposition:{action:"reply"}}),summary:"Fixture task result"}};
+      }
+      return {type:"text",text:candidate};
     }
     if (system.includes("goal-review") || current.includes("Independently review whether the task ending matches")) {
       return {type:"tool_use",id:"toolu_goal_review",name:"StructuredOutput",input:{accepted:true,goalStatus:"complete",finalApproved:true,reason:"The fixture result covers the task goal."}};
@@ -138,9 +146,6 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       return {wait:leadAdvanced.promise.then(()=>new Promise<void>(resolve=>setTimeout(resolve,32_000))),type:"tool_use",id:"toolu_fixture_result_return",name:"SendMessage",input:{to,message:"review-verdict:"+reference+"\n"+JSON.stringify({
         accepted:true,finalApproved:true,reason:"The original fixture is verified."
       }),summary:"Verified fixture and wording"}};
-    }
-    if (current.includes("lead-dispatch:")) {
-      return {type:"tool_use",id:"toolu_remember_outgoing",name:"StructuredOutput",input:{action:"ignore"}};
     }
     const prepared=preparedRouterSend(request,"toolu_route_001");
     if(prepared)return prepared;
@@ -183,11 +188,11 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     const [task] = ledger.tasks();
     const acceptance = progressAcceptance(task!.checkInAt);
     assert.deepEqual(delivered, [acceptance,reviewedReply], JSON.stringify({interruption:task?.interruption, recent:(app.snapshot().events??[]).slice(-14).map(e=>[e.kind,e.role,e.code,e.state]), requests:f.requests.slice(-6).map(r=>JSON.stringify(r.messages.at(-1)).slice(0,360))}));
-    assert.equal(task!.phase, "delivered");
-    assert.ok(task!.sessions.router && task!.sessions.work && task!.sessions.review);
-    assert.equal(ledger.receipt(task!.delivery!.receiptId)?.messageId, "native-result");
-    assert.equal(continuedBeforeVerdict,true,"Lead can continue before the independent verdict arrives");
-    assert.ok(!ledger.events(task!.id).some(e=>e.kind==="interrupted"),"a slow native verdict is not a failed handoff");
+    assert.equal(task!.phase, "closed");
+    assert.ok(task!.sessions.router && task!.sessions.work);
+    assert.ok(!task!.sessions.review, "ordinary content Review was not started");
+    assert.ok(ledger.finalReceiptsForWork(task!.work!.eventId).some(receipt => receipt.messageId === "native-result"));
+    assert.ok(!ledger.events(task!.id).some(e=>e.kind==="interrupted"),"Goal Review completion should not interrupt the task");
     assert.equal(sentDuringExecution,true,"The active Lead emitted a SendMessage call");
     assert.ok(!f.requests.some(request=>JSON.stringify(request.system).includes("Lead's internal publisher")));
     dashboard = await startConsole({ snapshot: () => app.snapshot(), history: (before, _, trace) => history.page(before, trace) });
@@ -205,10 +210,6 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
       cursor = page.nextCursor;
     }
     // 快照只含最近一页，接收和发送事件可能跨页。
-    const received = observed.find(event => event.id === "lead-to-router:" + task!.delivery!.receiptId);
-    const sent = observed.find(event => event.id === "send:" + task!.delivery!.receiptId);
-    assert.equal(received?.kind, "router.delivery.received");
-    assert.ok(sent && received.at <= sent.at, "Router must receive the exact delivery before external send");
     const deliveredStage = observed.find(event => event.kind === "channel.delivery");
     assert.ok(deliveredStage?.traceId && deliveredStage.state === "completed");
     const elapsedStages = (await import("../src/console/telemetry.ts")).projectTiming(observed).traces;
@@ -216,8 +217,6 @@ test("actual SDK roles and durable ledger deliver a channel work result end to e
     assert.ok(deliveryTrace.confirmedAfterInboxMs !== undefined && deliveryTrace.confirmedAfterInboxMs >= 0);
     assert.deepEqual(deliveryTrace.stages.slice(0, 4).map(event => event.kind),
       ["channel.received", "channel.inbox", "router.handoff", "router.queue"]);
-    assert.ok(deliveryTrace.stages.some(event => event.kind === "review.input.received" && event.role === "review"));
-    assert.ok(!deliveryTrace.stages.some(event => event.kind === "review.return.received" && event.role === "router"));
     assert.ok(deliveryTrace.stages.some(event => event.kind === "router.delivery.received" && event.role === "router"));
     assert.equal(observed.filter(event=>event.kind==="router.ready").length,1);
     assert.ok(observed.filter(event=>event.kind!=="router.opening" && event.kind!=="router.ready")
@@ -977,3 +976,4 @@ test("a late receipt joins the existing recovered settlement ending review", {ti
     await app.close();store.close();ledger.close();
   }
 });
+
