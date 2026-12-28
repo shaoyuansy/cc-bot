@@ -3543,7 +3543,8 @@ export class CCApplication {
     const hasExplicitContact = Boolean(request.recipientName?.trim() || request.recipientRef);
     // Deterministic in-process fixtures intentionally emulate only the existing
     // roles. Production uses the transient Contact session for explicit people.
-    if (hasExplicitContact && !this.#options.run) return this.#contactResolve(task, source, request, destinationRoute);
+    if (hasExplicitContact && !this.#options.run && this.#options.modelForRole)
+      return this.#contactResolve(task, source, request, destinationRoute);
     // Explicit conversation routes are the same selection for replies and assistance.
     // The "assist" address leaves recipient/fallback resolution to the existing assistance request.
     if (destinationRoute && destinationRoute !== "assist") {
