@@ -219,6 +219,18 @@ const controlTargetSchema = {
   additionalProperties: false
 };
 
+const contactResolutionSchema = {
+  type: "object", required: ["status"], additionalProperties: false,
+  properties: {
+    status: { enum: ["resolved", "unavailable", "ambiguous"] },
+    recipientName: { type: "string" },
+    channel: { type: "string" },
+    conversationId: { type: "string" },
+    recipientId: { type: "string" },
+    reason: { type: "string" }
+  }
+};
+
 type RouteContext = { candidates: Task[]; exact: Task[]; quote: Task[]; named?: Task; assistanceTask?: Task; operatorOperation?: Task; accountContinuation?: Task; turn: Turn; candidateEvidence: string[]; recipientSources: SourceRef[] };
 
 type QueuedBatchWork = { task: Task; requests: { entry: InboxEntry; instruction: string }[] };
@@ -3507,8 +3519,32 @@ export class CCApplication {
     return channelId ? { channelId, conversationId, privateConversation, ...(coordinator && { coordinator }) } : undefined;
   }
 
+  async #contactResolve(task: Task, source: SourceRef, request: Assistance, destinationRoute?: string, traceId?: string): Promise<AssistanceRecipient | undefined> {
+    const ref = typeof request.recipientRef === "string" ? undefined : request.recipientRef;
+    const requestedName = request.recipientName?.normalize("NFKC").trim() || undefined;
+    const requestedChannel = request.channelId?.trim() || destinationRoute || ref?.channel || source.channel;
+    const result = await this.#role("contact", {
+      objective: "Resolve the exact contact selected by Router or Lead",
+      message: JSON.stringify({ selectedPerson: requestedName ?? ref?.messageId ?? "the referenced contact", selectedChannel: requestedChannel, selectedReference: ref, privateOnly: request.privateOnly === true }),
+      currentFacts: ["Router or Lead already selected the person. Do not choose another person.", "Resolve one exact outbound address or return unavailable/ambiguous.", ...this.#recipientEvidence([source, ...(ref ? [ref] : []), ...task.sources], true)],
+      history: []
+    }, { taskId: undefined, traceId, schema: contactResolutionSchema,
+      sessionName: "cc-contact-" + randomUUID().replaceAll("-", "").slice(0, 16),
+      guidance: "Use the configured contact directory and provider evidence to resolve only the selected person. If the selected person cannot be uniquely matched, return unavailable or ambiguous. Never substitute a different person, infer a recipient from task relevance, send a message, or choose a fallback. Return channel and exact conversationId when resolved." });
+    const value = result.output as {status?:string;channel?:string;conversationId?:string;recipientId?:string};
+    if (value.status !== "resolved" || !value.channel?.trim() || !value.conversationId?.trim()) return;
+    if (requestedChannel && value.channel !== requestedChannel) return;
+    if (!value.recipientId?.trim()) return;
+    return { channel:value.channel, conversationId:value.conversationId, recipientId:value.recipientId.trim() };
+  }
+
   async #resolveAssistanceRecipient(task: Task, source: SourceRef, request: Assistance, destinationRoute?: string): Promise<(Omit<AssistanceRecipient, "recipientId"> & {recipientId?: string}) | undefined> {
     if (request.accountHolderAuthorization) return this.#accountHolderRoute(task);
+    const hasExplicitContact = Boolean(request.recipientName?.trim() || request.recipientRef);
+    // Deterministic in-process fixtures intentionally emulate only the existing
+    // roles. Production uses the transient Contact session for explicit people.
+    if (hasExplicitContact && !this.#options.run && this.#options.modelForRole)
+      return this.#contactResolve(task, source, request, destinationRoute);
     // Explicit conversation routes are the same selection for replies and assistance.
     // The "assist" address leaves recipient/fallback resolution to the existing assistance request.
     if (destinationRoute && destinationRoute !== "assist") {
@@ -5683,7 +5719,7 @@ export class CCApplication {
     const resources = await this.#options.resources?.(role);
     if (!turn.eventIndex) turn = { ...turn, eventIndex: buildEventIndex(this.#options.dataDir, { taskId: input.taskId, traceId: input.traceId, role, event: turn.event }, (turn.citations ?? []).map(value => ({ kind: "source" as const, value }))) };
 
-    if ((role === "router" || role === "work") && !input.relay && !input.threadSend) {
+    if ((role === "router" || role === "work" || role === "contact") && !input.relay && !input.threadSend) {
       const contactFacts = resources?.contactFacts?.(turn.message) ?? [];
       if ((role === "router" || role === "work") && !turn.objective.startsWith(routerPublicationPrefix)) {
         // Work resumes are new SDK turns too. Inject the current memory index
