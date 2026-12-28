@@ -273,7 +273,11 @@ function singleRouterDecision(output: unknown): Decision | undefined {
   if ("decisions" in output && Array.isArray(output.decisions) &&
     (!isRouterDecision(output) || (output.action === "reply" && !output.text?.trim()))) {
     const [item] = output.decisions;
-    return output.decisions.length === 1 && item?.position === 1 && isRouterDecision(item.decision)
+    // A resident Router can return the batch-shaped envelope even for a
+    // singleton turn. Older prompts use one-based positions, while some
+    // resident turns emit the only item as position 0. Both are unambiguous
+    // when there is exactly one decision, so normalize either form here.
+    return output.decisions.length === 1 && (item?.position === 0 || item?.position === 1) && isRouterDecision(item.decision)
       ? item.decision : undefined;
   }
   return isRouterDecision(output) ? output : undefined;
