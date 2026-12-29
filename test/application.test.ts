@@ -1238,6 +1238,31 @@ test("review-decision-missing resumes the existing Goal Review session instead o
   assert.equal(f.ledger.task(taskId)?.sessions["goal-review"], "review-session");
 });
 
+test("terminal Work settlement waits for the current Goal Review verdict", async t => {
+  let settlementCalls = 0, reviewCalls = 0;
+  const f = await fixture(t, async (options, turn) => {
+    if (options.role === "goal-review") {
+      reviewCalls++;
+      throw new RoleRunError("rate_limit", "quota");
+    }
+    if (options.role === "work" && turn.objective === "Lead settlement") {
+      settlementCalls++;
+      return result("work", "", {decision:{kind:"quiet_close", reason:"Should not settle before Goal Review."}});
+    }
+    return result("work", "Saved result", {decision:{kind:"quiet_close", reason:"Await Goal Review."}});
+  });
+  const task = f.ledger.createTask({id:"review-gate", title:"Review gate", source:message("review-gate", "Verify the saved result.")});
+  f.ledger.record(task.id, {kind:"start", roundId:"work-round"});
+  f.ledger.record(task.id, {kind:"work-complete", id:"work-round", sessionId:"work-session", result:"Saved result"});
+  f.ledger.record(task.id, {kind:"settlement", value:{roundId:"work-round", inputSeq:0, attempts:0, state:"open", sessionId:"work-session", decision:{kind:"quiet_close", reason:"Await Goal Review."}}});
+  await f.app.patrol();
+  await f.app.waitForWork();
+  const current = f.ledger.task(task.id)!;
+  assert.equal(reviewCalls, 0);
+  assert.equal(settlementCalls, 0);
+  assert.equal(current.settlement?.attempts, 0);
+});
+
 test("the Bot reconciles a historical final quote without sending or reopening Work", async t => {
   const { mkdir, writeFile } = await import("node:fs/promises");
   const { ConsoleHistory } = await import("../src/console/history.ts");
