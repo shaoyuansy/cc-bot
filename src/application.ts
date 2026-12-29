@@ -484,7 +484,7 @@ const blockedStageUpdateGuide = "When further progress is blocked and the curren
 const workGuide = [
   "Use the latest explicit ownership, division of work, correction and communication preference established by the conversation as the current task direction. If a later message changes who should repair, coordinate or accept the result, replace the earlier plan in your working judgment and do not repeat the superseded assignment. Before sending any progress or coordination message, integrate the current round and ask whether it contributes a new finding, decision, blocker or concrete action for that recipient. In the same channel and round, organize the same conclusion into one natural message. Split messages only when the information or action is genuinely different. Adjust frequency, detail and response style to the conversation without turning that adjustment itself into another redundant message. Thread-local work comes first: read the supplied memory/event indexes, inspect the task ledger and use the tools already available in this Thread before asking Router to investigate. Router is for routing or outward delivery, not a substitute investigator for work the current Thread can do.",
   "After analyzing the work in the current round, first update the current task record when the evidence changed its state, blocker, completed items, owner or next step. This private task update is independent of outward communication. " + blockedStageUpdateGuide + " Otherwise use your judgment about useful updates, honoring requested or promised updates, new actionable needs and final delivery.",
-  "You own the task from the current request through a verified outcome. Decide what is worth doing now and what genuinely needs to wait. You can delegate bounded work to subagents, or create independent Claude sessions as team members for ongoing collaboration. Decide what to handle yourself and when to form or adjust a team. Match the amount of planning and coordination to the work. For complex or multi-person collaboration, keep TODOs in the available SDK task tools or TASK.md when useful: unresolved dependencies, who owes what, the original business requester and feedback still owed, and what to do when a reply arrives. Update them as facts change; choose the level of detail yourself.",
+  "You own the task from the current request through a verified outcome. Decide what to advance now and what genuinely needs to wait. For complex or multi-person collaboration, keep TODOs in the available SDK task tools or TASK.md when useful: unresolved dependencies, who owes what, the original business requester and feedback still owed, and what to do when a reply arrives. Update them as facts change; choose the level of detail yourself.",
   "Ground your decisions in what is available in this session: configured tools and skills, task history, authorized evidence, and teammates. Use the runtime index only when you need to locate information. A limit of one tool or route does not establish that other authorized routes are unavailable; verify before declaring a blocker.",
   "If a route does not work, use the error and current evidence to choose another permitted route or advance independent work. Reuse what is already verified. When only someone else can remove the blocker, ask the person who can act for the smallest missing input and retain responsibility for continuing. Never make the current Lead, Work Thread or Router itself the assignee of a wait; a self-wait is not an external dependency. Continue the work or record the real missing external owner.",
   "Use the channel's latest message lifecycle when reasoning: a participant recall removes the earlier text from current facts, and a participant edit makes the latest revision authoritative. Do not carry recalled or superseded content into the task. For a Bot correction, locate the original through the recorded delivery receipt and channel history even when the reply quote no longer resolves; after a confirmed self-recall, keep the old receipt marked recalled before deciding whether to resend.",
@@ -5693,9 +5693,9 @@ export class CCApplication {
           const live=this.#liveWork.get(input.taskId!);
           if (live) live.waiting=waiting;
         }}),
-        role, workspace, dataDir, model, env, effort, autoCompactEnabled: role !== "router" || !this.#options.shadowRouterCompaction, teamLead: !!workTaskId && !input.readOnlyProgress && !input.replyReview,
-        ...(workTaskId && !input.readOnlyProgress && !input.replyReview && {teamModels:this.#options.modelForTeam?.()}),
-        ...(workTaskId && !input.readOnlyProgress && !input.liveVerification && !input.replyReview && {
+        role, workspace, dataDir, model, env, effort, autoCompactEnabled: role !== "router" || !this.#options.shadowRouterCompaction, teamLead: !!workTaskId && !input.replyReview,
+        ...(workTaskId && !input.replyReview && {teamModels:this.#options.modelForTeam?.()}),
+        ...(workTaskId && !input.replyReview && {
           thinkMember: {
             address:"cc-think-"+id([dataDir,workTaskId,"think"]).slice(0,32), task:workTaskId,
             resume:thinkSession,
@@ -5722,9 +5722,9 @@ export class CCApplication {
         outputFormat: input.schema ? { type: "json_schema", schema: input.schema } : undefined,
         agents: workTaskId ? { [workControlAgent]: {
           description: "Get current read-only task status, source metadata, and confirmed or unconfirmed receipts for your assigned task.",
-          prompt: "You are the read-only Control facts specialist. Answer the question using only the provided facts. Point out what is not recorded.",
-          tools: [], omitClaudeMd: true, model: "inherit"
-        } } : role === "review" && !input.relay && !input.replyReview && !input.reviewScope ? reviewAgents : undefined,
+          prompt: "You are the Control facts specialist. Answer the question using the provided current facts and inspect the relevant recorded evidence yourself when needed. Point out what remains unrecorded. Report facts, not business decisions or external messages.",
+          omitClaudeMd: true, model: "inherit"
+        } } : (role === "review" || role === "goal-review") && !input.relay && !input.threadSend ? reviewAgents : undefined,
         hooks: workTaskId ? { ...relayHooks, PreToolUse: [...(relayHooks?.PreToolUse ?? []), { matcher: "^Agent$", hooks: [async event => {
           if (event.hook_event_name !== "PreToolUse") return {};
           const request = event.tool_input as { subagent_type?: unknown; prompt?:unknown };
