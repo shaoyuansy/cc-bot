@@ -3517,10 +3517,10 @@ export class CCApplication {
     return channelId ? { channelId, conversationId, privateConversation, ...(coordinator && { coordinator }) } : undefined;
   }
 
-  async #contactResolve(task: Task, source: SourceRef, request: Assistance, destinationRoute?: string, traceId?: string): Promise<AssistanceRecipient | undefined> {
+  async #contactResolve(task: Task, source: SourceRef, request: Assistance, traceId?: string): Promise<AssistanceRecipient | undefined> {
     const ref = typeof request.recipientRef === "string" ? undefined : request.recipientRef;
     const requestedName = request.recipientName?.normalize("NFKC").trim() || undefined;
-    const requestedChannel = request.channelId?.trim() || destinationRoute || ref?.channel || source.channel;
+    const requestedChannel = request.channelId?.trim() || ref?.channel;
     const result = await this.#role("contact", {
       objective: "Resolve the exact contact selected by Router or Lead",
       message: JSON.stringify({ selectedPerson: requestedName ?? ref?.messageId ?? "the referenced contact", selectedChannel: requestedChannel, selectedReference: ref, privateOnly: request.privateOnly === true }),
@@ -3537,16 +3537,6 @@ export class CCApplication {
   }
 
   async #resolveAssistanceRecipient(task: Task, source: SourceRef, request: Assistance, destinationRoute?: string): Promise<(Omit<AssistanceRecipient, "recipientId"> & {recipientId?: string}) | undefined> {
-    const hasExplicitContact = Boolean(request.recipientName?.trim() || request.recipientRef);
-    // Deterministic in-process fixtures intentionally emulate only the existing
-    // roles. Production uses the transient Contact session for explicit people.
-    if (hasExplicitContact && !this.#options.run && this.#options.modelForRole) {
-      // An explicitly selected recipient wins over the task's original account
-      // holder. This is required for operator-directed login challenges: Contact
-      // resolves the selected person, while it still cannot substitute anyone or
-      // choose a fallback.
-      return this.#contactResolve(task, source, request, destinationRoute);
-    }
     // Explicit conversation routes are the same selection for replies and assistance.
     // The "assist" address leaves recipient/fallback resolution to the existing assistance request.
     if (destinationRoute && destinationRoute !== "assist") {
@@ -3579,6 +3569,11 @@ export class CCApplication {
       const recipient = (recipientId ? this.channels.privateRecipient(channel,recipientId,conversationId) : undefined) ??
         (lookupName ? await this.channels.resolveDirectAssistanceRecipient(channel,lookupName,recipientId ?? peerId).catch(() => undefined) : undefined);
       return recipient?.conversationId === conversationId ? recipient : undefined;
+    }
+    // Only resolve a person when the Lead has not already selected the conversation.
+    // A conversation route (or the assist sentinel) is not a channel ID.
+    if ((request.recipientName?.trim() || request.recipientRef) && !this.#options.run && this.#options.modelForRole) {
+      return this.#contactResolve(task, source, request);
     }
     const store = this.channels.store;
     const selected = request.channelId?.trim();

@@ -9,7 +9,7 @@ import { startSession } from "../src/runtime.ts";
 
 import { fixture, preparedRouterSend, pendingReviewOutput } from "./sdk-fixture.ts";
 
-for (const scenario of ["local-only-report","artifact","native-artifact","mismatch","deadline","deadline-close","assist","help","help-explicit-disposition","help-after-work-preparation","help-explicit-origin",
+for (const scenario of ["local-only-report","artifact","native-artifact","mismatch","deadline","deadline-close","assist","help","help-contact-resolution","help-explicit-disposition","help-after-work-preparation","help-explicit-origin",
   "feishu-private-p2p", "feishu-private-group", "feishu-ref-group", "feishu-ref-p2p", "feishu-private-unknown", "feishu-public-group",
   "feishu-fallback-p2p", "feishu-fallback-group", "feishu-fallback-unknown", "help-explicit-private-address","help-report","help-final","help-platform-final","report-help","help-report-same","help-report-rejected","help-report-repeat","help-report-pending","help-report-failed","help-pending","help-fallback","help-cross-channel","help-explicit-private","help-explicit-channel","help-provider-failed","help-unresolved","closing","quiet-close-final","quiet-close-lead-draft","quiet-close-operation","quiet-close-artifact","quiet-close-unknown","quiet-close-failed","quiet-close-pending","self-check","structured","stop","durable","revision","plan","changed","blocked","blocked-new-requirement","blocked-cross-route","blocked-denied-route","edited","recovery"] as const) {
   const feishu = scenario.startsWith("feishu-");
@@ -26,7 +26,8 @@ for (const scenario of ["local-only-report","artifact","native-artifact","mismat
   const explicitPrivateAddress=scenario==="help-explicit-private-address";
   const delayedReview=scenario==="help-after-work-preparation";
   const explicitDisposition=scenario==="help-explicit-disposition" || delayedReview || explicitOrigin || explicitPrivateAddress;
-  const help=explicitDisposition||paired||scenario==="help" || scenario==="help-pending" || groupFallback || crossChannel || unresolved;
+  const contactLookup=scenario==="help-contact-resolution";
+  const help=explicitDisposition||paired||scenario==="help" || contactLookup || scenario==="help-pending" || groupFallback || crossChannel || unresolved;
   const deniedReport=scenario==="blocked-denied-route", crossReport=scenario==="blocked-cross-route" || deniedReport;
   const blockedReport=scenario==="blocked" || scenario==="blocked-new-requirement" || crossReport, reportRoute=crossReport?"selected-room":"room";
   const changedAfterReview=scenario==="changed", blocked=help||scenario==="plan"||blockedReport||scenario==="edited", recovery=scenario==="recovery";
@@ -69,6 +70,11 @@ for (const scenario of ["local-only-report","artifact","native-artifact","mismat
   let requested=false,reviewed=false,verdictReceived=false,normalHandoff=false;
   const f=await fixture(t,request=>{
     const latest=JSON.stringify(request.messages.at(-1));
+    if (contactLookup && latest.includes("selectedPerson") && latest.includes("Alice")) {
+      assert.doesNotMatch(latest,/selectedChannel[^,}]*assist/);
+      return {type:"tool_use",name:"StructuredOutput",id:"toolu_contact_resolution",input:{status:"resolved",channel:"helper",conversationId:"helper-room",recipientId:"alice"}};
+    }
+    if (contactLookup && latest.includes("toolu_contact_resolution")) return {type:"text",text:"Resolved."};
     if(JSON.stringify(request.system).includes("Review the proposed ending, not just the wording"))
       return {type:"tool_use",name:"StructuredOutput",id:"toolu_ending_review",input:{accepted:true,finalApproved:true,reason:"The recorded fixture warrants ending; no further action remains."}};
     if(deadlineClose){
@@ -469,7 +475,8 @@ for (const scenario of ["local-only-report","artifact","native-artifact","mismat
     await writeFile(join(knowledge.memoryEntriesDir,"lotus.md"),"# Unrelated Lotus category\n\n- [LOTUS_SECONDARY_ONLY](<../categories/lotus/entries/rule.md>)\n");
     await knowledge.refreshIndexes();
   }
-  const app=new CCApplication({...f,channels,ledger,findMemoryHints:knowledge.findMemoryHints,readMemoryIndex:knowledge.readMemoryIndex});
+  const app=new CCApplication({...f,channels,ledger,findMemoryHints:knowledge.findMemoryHints,readMemoryIndex:knowledge.readMemoryIndex,
+    ...((explicitPrivateAddress || contactLookup) && {modelForRole:()=>({model:f.model,env:f.env})})});
   try{
     if(crossReport){
       store.receive({channel:"selected",conversationId:"selected-room",messageId:"unrelated",senderId:"other",
