@@ -1556,7 +1556,7 @@ export class CCApplication {
       const pending = task;
       await this.#trackWork(pending.id, async () => {
         if (this.#available() && this.ledger.currentDueTask(notice)) {
-          try { await this.#finishWork(pending, notice.id); }
+          try { await this.#finishWork(pending, undefined, notice); }
           catch (error) { if (!replyReviewRejected(error) || !this.#stopUnchangedPatrol(notice, pending)) throw error; }
           this.#stopUnchangedPatrol(notice, pending);
         }

@@ -418,6 +418,25 @@ test("a parked malformed interim plan gets one repair notice and cannot bind a m
   assert.equal(db.nextDue(at(11))?.kind,"follow-up");
 });
 
+test("Goal Review can be recorded while recovering a review-decision-missing breakpoint", t=>{
+  const db = new TaskLedger(":memory:");
+  t.after(() => db.close());
+  db.createTask({id:"missing-verdict", title:"Missing Goal Review verdict", source, at:at(0)});
+  db.record("missing-verdict", {kind:"start", at:at(1)});
+  db.record("missing-verdict", {kind:"link-session", role:"work", sessionId:"work-session", at:at(2)});
+  db.record("missing-verdict", {kind:"link-session", role:"goal-review", sessionId:"review-session", at:at(2)});
+  db.record("missing-verdict", {kind:"work-complete", id:"work-result", sessionId:"work-session", result:"Saved result", at:at(3)});
+  db.record("missing-verdict", {kind:"interrupted", reason:"review-decision-missing", detail:"Goal Review returned no verdict", at:at(4)});
+  const notice = db.nextDue(at(5));
+  assert.ok(notice?.kind === "interruption");
+  const judged = db.recordDueReview(notice as any, {
+    kind:"review", role:"goal-review", sessionId:"review-session", workEventId:"work-result",
+    completionOnly:true, accepted:true, finalApproved:true, reason:"Saved result is aligned with the goal.", at:at(6)
+  } as any);
+  assert.equal(judged?.goalReview?.accepted, true);
+  assert.equal(judged?.interruption, undefined);
+});
+
 test("收尾在重启、迟到决定和多条回件间只消费当前等待",async t=>{
   const root=await mkdtemp(join(tmpdir(),"lead-wait-"));
   const file=join(root,"tasks.sqlite");

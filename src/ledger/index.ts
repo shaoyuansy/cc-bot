@@ -624,7 +624,7 @@ export class TaskLedger {
   recordDueReview(notice: Extract<TaskDue, {kind:"interruption"}>, review: Extract<TaskEvent, {kind:"review" | "lead-verified"}>): Task | undefined {
     return this.#transaction(() => {
       const current = this.currentDueTask(notice);
-      if (current?.interruption?.reason !== "unreviewed-result" || current.phase !== "running" || current.candidateEventId !== review.workEventId ||
+      if (!current || (current.interruption?.reason !== "unreviewed-result" && current.interruption?.reason !== "review-decision-missing") || current.phase !== "running" || current.candidateEventId !== review.workEventId ||
           !current.work || current.work.eventId !== review.workEventId || current.review || current.followUp) return;
       const judged = this.#record(current, review);
       this.#acknowledgeDue(notice.id, timestamp());
@@ -1125,6 +1125,7 @@ export class TaskLedger {
           task.goalReview = { eventId:event.id, workEventId:task.work.eventId, requirementEventId:task.requirementEventId,
             requirements:event.requirements, sessionId:event.sessionId, accepted:event.accepted, reason:event.reason,
             ...(event.accepted && event.finalApproved !== undefined && {finalApproved:event.finalApproved}), at };
+          if (task.interruption?.reason === "unreviewed-result" || task.interruption?.reason === "review-decision-missing") task.interruption = undefined;
           return;
         }
         task.reviewDisposition = undefined;
@@ -1136,7 +1137,7 @@ export class TaskLedger {
           ...(event.accepted && finalApproved !== undefined && { finalApproved }),
           ...(event.accepted && event.authorizationHandoffApproved !== undefined && { authorizationHandoffApproved: event.authorizationHandoffApproved }),
           ...(event.accepted && finalApproved && event.requesterReply && { requesterReply: event.requesterReply }), at };
-        if (task.interruption?.reason === "unreviewed-result") task.interruption = undefined;
+        if (task.interruption?.reason === "unreviewed-result" || task.interruption?.reason === "review-decision-missing") task.interruption = undefined;
         return;
       }
       case "review-disposition": {
