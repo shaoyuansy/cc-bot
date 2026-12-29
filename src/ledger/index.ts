@@ -621,21 +621,15 @@ export class TaskLedger {
     });
   }
 
-  recordReviewOutcome(taskId: string, review: Extract<TaskEvent, {kind:"review" | "lead-verified"}>, notice?: Extract<TaskDue, {kind:"interruption"}>): Task | undefined {
+  recordDueReview(notice: Extract<TaskDue, {kind:"interruption"}>, review: Extract<TaskEvent, {kind:"review" | "lead-verified"}>): Task | undefined {
     return this.#transaction(() => {
-      const current = notice ? this.currentDueTask(notice) : this.#requireTask(taskId);
-      if (!current || current.id !== taskId || current.phase !== "running" ||
-          !current.work || current.candidateEventId !== review.workEventId || current.work.eventId !== review.workEventId ||
-          current.followUp || current.review && !("completionOnly" in review && review.completionOnly) ||
-          current.interruption && !["unreviewed-result", "review-decision-missing"].includes(current.interruption.reason)) return;
+      const current = this.currentDueTask(notice);
+      if (!current || (current.interruption?.reason !== "unreviewed-result" && current.interruption?.reason !== "review-decision-missing") || current.phase !== "running" || current.candidateEventId !== review.workEventId ||
+          !current.work || current.work.eventId !== review.workEventId || current.review || current.followUp) return;
       const judged = this.#record(current, review);
-      if (notice) this.#acknowledgeDue(notice.id, timestamp());
+      this.#acknowledgeDue(notice.id, timestamp());
       return judged;
     });
-  }
-
-  recordDueReview(notice: Extract<TaskDue, {kind:"interruption"}>, review: Extract<TaskEvent, {kind:"review" | "lead-verified"}>): Task | undefined {
-    return this.recordReviewOutcome(notice.taskId, review, notice);
   }
 
   #pendingScheduleNotice(notice: Extract<DueNotice, { kind: "schedule" }>): boolean {
