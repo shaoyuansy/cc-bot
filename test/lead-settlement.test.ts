@@ -16,6 +16,8 @@ test("Lead settlement waits only for a dependency that prevents remaining work",
   assert.match(settlementGuide,/scope:'round'/);
   assert.match(settlementGuide,/Do not use quiet_close while the current goal still depends on an external person/);
   assert.match(settlementGuide,/internal SendMessage or peer receipt is not an external assistance receipt/i);
+  assert.match(settlementGuide,/internal session handoff.*not external result delivery/i);
+  assert.match(settlementGuide,/no outward result destination.*quiet_close/i);
 });
 
 test("Lead may block while choosing a timed follow-up", () => {
