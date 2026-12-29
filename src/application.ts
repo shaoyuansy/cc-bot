@@ -3317,7 +3317,7 @@ export class CCApplication {
     // meaning distinct from whether the candidate is still current.
     if (!verdict.current || stillCurrent && !stillCurrent()) return false;
     this.ledger.record(task.id,{kind:"link-session",role:"goal-review",sessionId:verdict.sessionId});
-    this.ledger.record(task.id, {kind:"review",role:"goal-review",completionOnly:true,
+    this.ledger.recordReviewOutcome(task.id, {kind:"review",role:"goal-review",completionOnly:true,
       sessionId:verdict.sessionId,workEventId:work.eventId,requirements,accepted:verdict.accepted,
       finalApproved:verdict.accepted,reason:verdict.reason});
     if (!verdict.accepted) {
@@ -4710,7 +4710,7 @@ export class CCApplication {
     let judged = current;
     if (!judged.review && work.leadVerification && !judged.operationGoal && !work.operation?.authorization) {
       const verification = { kind: "lead-verified" as const, id: work.eventId + ":lead-verified", sessionId: work.sessionId, workEventId: work.eventId, requirements };
-      const settled = dueReview ? this.ledger.recordDueReview(dueReview, verification) : this.ledger.record(task.id, verification);
+      const settled = this.ledger.recordReviewOutcome(task.id, verification, dueReview);
       if (!settled) return;
       judged = settled;
       this.#event("lead.verified", "Lead recorded verification of the task result", "work", task.id, undefined, { traceId });
@@ -4807,7 +4807,7 @@ export class CCApplication {
           finalApproved: verdict.accepted ? verdict.finalApproved : undefined,
           requesterReply: reviewRole === "review" && verdict.finalApproved && verdict.requesterReply !== undefined
             ? approvedDraft(work.result, verdict) || undefined : undefined };
-        const settled = dueReview ? this.ledger.recordDueReview(dueReview, reviewed) : this.ledger.record(task.id, reviewed);
+        const settled = this.ledger.recordReviewOutcome(task.id, reviewed, dueReview);
         if (!settled) return;
         judged = settled;
       } catch (error) {
