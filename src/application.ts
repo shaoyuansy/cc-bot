@@ -4368,7 +4368,7 @@ export class CCApplication {
         const handedOff=verified && result.dispatchIntentSubmitted && directAssistance;
         // After a matching native handoff the reviewed Lead draft, not the closing
         // assistant note, is the task result. Keep the exact route the Lead selected.
-        if (active.settlement?.decision && result.output) {
+        if (active.settlement?.decision && active.settlement.roundId === workEventId && result.output) {
           // 结构化决定留在账本，不能作为正文交给审核或渠道。
           candidate.result=directFinal?.text ?? active.settlement.decision.reason;
         }

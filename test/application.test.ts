@@ -2835,6 +2835,7 @@ test("stale review recovery cannot reopen the Lead after a newer operation resul
   await f.app.waitForWork();
   assert.deepEqual(calls,[first,fresh]);
   assert.equal(f.sent.filter(m=>m.text.includes(code)).length,1);
+  assert.equal(f.ledger.task(id)?.work?.result, "Awaiting the account holder.");
   assert.equal(f.ledger.task(id)?.followUp?.plan.kind,"person");
   assert.equal(f.ledger.task(id)?.work?.operation?.stage,"started");
 });
