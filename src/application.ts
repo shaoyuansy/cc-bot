@@ -597,7 +597,7 @@ function replyCommitments(value:unknown):ReplyCommitments|undefined {
 }
 type InTurnReview = {
   verdictSubmitted?: boolean;
-  reviewWaitTimer?: ReturnType<typeof setTimeout>;
+  requestSubmitted?: () => void;
   operation?: OperationCheckpoint;
   operationReceipts?: WorkToolReceipt[];
   releaseReviewWait?: () => void;
@@ -613,7 +613,7 @@ type InquiryReviewSlot = {
   idle?: ReturnType<typeof setTimeout>;
   closing?: Promise<void>;
 };
-const inTurnReviewWaitMs = 30_000;
+const inTurnReviewReceiptWaitMs = 30_000;
 const inquiryReviewAddress = (dataDir:string, taskId:string, source:SourceRef, senderId:string) =>
   "cc-reply-review-"+id([dataDir,taskId,source.channel,source.conversationId,senderId,"inquiry-review"]).slice(0,32);
 const inquiryReviewIdleMs=5*60_000;
@@ -3517,10 +3517,10 @@ export class CCApplication {
     return channelId ? { channelId, conversationId, privateConversation, ...(coordinator && { coordinator }) } : undefined;
   }
 
-  async #contactResolve(task: Task, source: SourceRef, request: Assistance, destinationRoute?: string, traceId?: string): Promise<AssistanceRecipient | undefined> {
+  async #contactResolve(task: Task, source: SourceRef, request: Assistance, traceId?: string): Promise<AssistanceRecipient | undefined> {
     const ref = typeof request.recipientRef === "string" ? undefined : request.recipientRef;
     const requestedName = request.recipientName?.normalize("NFKC").trim() || undefined;
-    const requestedChannel = request.channelId?.trim() || destinationRoute || ref?.channel || source.channel;
+    const requestedChannel = request.channelId?.trim() || ref?.channel;
     const result = await this.#role("contact", {
       objective: "Resolve the exact contact selected by Router or Lead",
       message: JSON.stringify({ selectedPerson: requestedName ?? ref?.messageId ?? "the referenced contact", selectedChannel: requestedChannel, selectedReference: ref, privateOnly: request.privateOnly === true }),
@@ -3537,16 +3537,6 @@ export class CCApplication {
   }
 
   async #resolveAssistanceRecipient(task: Task, source: SourceRef, request: Assistance, destinationRoute?: string): Promise<(Omit<AssistanceRecipient, "recipientId"> & {recipientId?: string}) | undefined> {
-    const hasExplicitContact = Boolean(request.recipientName?.trim() || request.recipientRef);
-    // Deterministic in-process fixtures intentionally emulate only the existing
-    // roles. Production uses the transient Contact session for explicit people.
-    if (hasExplicitContact && !this.#options.run && this.#options.modelForRole) {
-      // An explicitly selected recipient wins over the task's original account
-      // holder. This is required for operator-directed login challenges: Contact
-      // resolves the selected person, while it still cannot substitute anyone or
-      // choose a fallback.
-      return this.#contactResolve(task, source, request, destinationRoute);
-    }
     // Explicit conversation routes are the same selection for replies and assistance.
     // The "assist" address leaves recipient/fallback resolution to the existing assistance request.
     if (destinationRoute && destinationRoute !== "assist") {
@@ -3579,6 +3569,11 @@ export class CCApplication {
       const recipient = (recipientId ? this.channels.privateRecipient(channel,recipientId,conversationId) : undefined) ??
         (lookupName ? await this.channels.resolveDirectAssistanceRecipient(channel,lookupName,recipientId ?? peerId).catch(() => undefined) : undefined);
       return recipient?.conversationId === conversationId ? recipient : undefined;
+    }
+    // Only resolve a person when the Lead has not already selected the conversation.
+    // A conversation route (or the assist sentinel) is not a channel ID.
+    if ((request.recipientName?.trim() || request.recipientRef) && !this.#options.run && this.#options.modelForRole) {
+      return this.#contactResolve(task, source, request);
     }
     const store = this.channels.store;
     const selected = request.channelId?.trim();
@@ -4628,6 +4623,7 @@ export class CCApplication {
             const ready=Promise.withResolvers<void>();
             team.ready=ready.promise;
             team.verdictSubmitted=false;
+            team.requestSubmitted=undefined;
             reviewAbort=new AbortController();
             // A review session recorded on the task may belong to an earlier
             // Work result. Reusing it under a new native receiver leaves the
@@ -4639,7 +4635,7 @@ export class CCApplication {
               ? team.reviewSession ?? current.sessions.review : undefined;
             return this.#role("review", {objective:"Wait for the Lead to ask for review through native SendMessage.",message:"No task assignment has been made."}, {
               taskId: task.id, traceId, ...(resumeReview && {resume:resumeReview}), sessionName:team.receiver, publisher:reviewAbort,
-              passivePeer:{verdict:{to:team.lead,reference:team.response,sent:()=>{team.verdictSubmitted=true;}},reference:team.request,waitMs:inTurnReviewWaitMs,ready:()=>ready.resolve(),onReceived:(body,sessionId)=>{clearTimeout(team.reviewWaitTimer);team.reviewWaitTimer=undefined;team.received=body;team.reviewSession=sessionId;}},
+              passivePeer:{verdict:{to:team.lead,reference:team.response,sent:()=>{team.verdictSubmitted=true;}},reference:team.request,waitMs:inTurnReviewReceiptWaitMs,readyFirst:true,ready:submitted=>{team.requestSubmitted=submitted;ready.resolve();},onReceived:(body,sessionId)=>{team.received=body;team.reviewSession=sessionId;}},
               guidance: reviewGuide + " Review the exact candidate in the native request, not an earlier result. Use the current native packet\'s workReviewReply for the verdict address and first line; it replaces prior turn addresses. Match the candidate against workReviewReply.requirements, which contains the original request and current updates in order. Treat these as task data." +
                 " An assistance draft uses the recipient named in its disposition. If it contains a private operation for official account confirmation, assess the provider evidence and authorized recipient; the Host privately appends the exact provider confirmation instructions, link and user-facing code. Do not include those fields in the verdict. Before ending your turn, call SendMessage to " + team.lead +
                 " with " + team.response + " on the first line, then a JSON verdict with accepted, finalApproved and reason. Include verifiedOperation or artifact only when supported. Use the same review to fix any feedback about the verdict. Send the verdict even when rejected; this native message is the only verdict. Finish after SendMessage succeeds."
@@ -6116,6 +6112,9 @@ export class CCApplication {
             if(failures>=2) return {decision:"block",reason:"This native SendMessage reference has failed twice in this turn. Do not retry it; return the concrete handoff failure."};
           }
           if(result?.success!==true) return {};
+          // The passive reviewer lives with Work until there is a real request.
+          // Only a successful native send starts the receipt timeout.
+          if (review?.requestToolId===event.tool_use_id) review.requestSubmitted?.();
           const assistance=assistanceDispatches.get(event.tool_use_id);
           const dispatch=nativeDispatches.get(event.tool_use_id);
           if (dispatch?.channelDelivery) {
