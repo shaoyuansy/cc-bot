@@ -4041,6 +4041,12 @@ export class CCApplication {
     while (this.#available()) {
       const task=this.ledger.task(taskId), s=task?.settlement;
       if (!task || !s || s.roundId!==round || s.state!=="open" || s.requirement!==task.requirementEventId) return;
+      // A terminal Lead proposal is not a settlement until the corresponding
+      // Goal Review/operation Review fact exists for this exact Work round.
+      // Keep the round recoverable instead of asking Lead to settle a missing
+      // verdict repeatedly.
+      if ((s.decision?.kind === "quiet_close" || s.decision?.kind === "complete") &&
+          !goalReviewFor(task, round) && task.review?.workEventId !== round) return;
       const endingFinding=await this.#closeQuietly(task);
       const checked=this.ledger.checkLead(taskId,round,s.inputSeq);
       if (!checked || checked.state!=="open" || task.followUp || task.phase!=="running" || !s.sessionId) return;
@@ -4633,7 +4639,17 @@ export class CCApplication {
         }
       } finally {
         dispatchIntent?.close();
-        if (!this.#options.run && !hasLaterWork()) await this.#settleLead(task.id,workEventId);
+        if (!this.#options.run && !hasLaterWork()) {
+          const latest = this.ledger.task(task.id);
+          const terminalSettlement = latest?.settlement?.roundId === workEventId &&
+            (latest.settlement.decision?.kind === "quiet_close" || latest.settlement.decision?.kind === "complete");
+          const reviewed = !!latest && (!!goalReviewFor(latest, workEventId) || latest.review?.workEventId === workEventId);
+          if (terminalSettlement && !reviewed && latest?.phase === "running" && !latest.interruption && !latest.followUp) {
+            this.ledger.record(task.id, {kind:"interrupted", reason:"review-decision-missing",
+              detail:"The Work round has a terminal settlement proposal but no matching Goal Review verdict."});
+          }
+          if (reviewed) await this.#settleLead(task.id,workEventId);
+        }
         if (finishStandalone) {
           const latest = this.ledger.task(task.id);
           finishStandalone(retainedOperationDeadline(latest, workEventId,
