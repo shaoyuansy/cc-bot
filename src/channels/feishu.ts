@@ -66,15 +66,30 @@ function parseMentions(tags: unknown) {
   }
   return {
     ...(ids.size && { mentions: [...ids] }),
-    ...(Object.keys(refs).length && { mentionRefs: refs })
+    ...(Object.keys(refs).length && { mentionRefs: refs }),
+    ...(ambiguous.size && { mentionConflicts: [...ambiguous] })
   };
 }
 
-export function displayMentions({ text, mentionRefs }: Pick<InboundMessage, "text" | "mentionRefs">): string {
-  return mentionRefs ? text.replace(/@_user_\d+/g, key => {
-    const name = mentionRefs[key]?.name;
+const forwardPrefix = "[合并转发 · 引用消息 ";
+
+function renderNames(text: string, refs: InboundMessage["mentionRefs"]) {
+  return refs ? text.replace(/@_user_\d+/g, key => {
+    const name = refs[key]?.name;
     return name ? "@" + name : key;
   }) : text;
+}
+
+export function displayMentions(message: InboundMessage): string {
+  if (!message.forwardedChat || !message.text.startsWith(forwardPrefix))
+    return renderNames(message.text, message.mentionRefs);
+  // expandForward writes one JSON object per child. Never use another child's keys.
+  return message.text.split("\n").map(line => {
+    const row = record(contentValue(line));
+    if (!row || typeof row.text !== "string" || (!row.mentionRefs && !row.mentionConflicts)) return line;
+    const text = renderNames(row.text, row.mentionRefs as InboundMessage["mentionRefs"]);
+    return line.slice(0, line.indexOf("{")) + JSON.stringify({sender:row.sender, time:row.time, text});
+  }).join("\n");
 }
 
 function parseContent(body: unknown): { text: string; attachments: Attachment[] } {
@@ -119,14 +134,17 @@ function expandForward(root: InboundMessage, items: unknown[], chatId: string): 
       visited.add(child);
       const body = parseContent(fields(row.body).content);
       const value = row.deleted ? "[已撤回]" : row.msg_type === "merge_forward" ? "[合并转发]" :
-        displayMentions({...body, ...parseMentions(row.mentions)}) || "[" + (text(row.msg_type) ?? "消息") + "]";
-      lines.push("  ".repeat(depth) + JSON.stringify({sender: text(fields(row.sender).id), time: text(row.create_time), text:value}));
+        body.text || "[" + (text(row.msg_type) ?? "消息") + "]";
+      const {mentionRefs, mentionConflicts} = parseMentions(row.deleted ? undefined : row.mentions);
+      lines.push("  ".repeat(depth) + JSON.stringify({
+        sender: text(fields(row.sender).id), time: text(row.create_time), text:value, mentionRefs, mentionConflicts
+      }));
       if (!row.deleted && row.msg_type === "merge_forward") append(child, depth + 1);
     }
   }
   append(root.messageId, 0);
   if (!lines.length) return root;
-  return {...root, forwardedChatCount: lines.length, text: "[合并转发 · 引用消息 " + lines.length + " 条]\n" + lines.join("\n")};
+  return {...root, forwardedChatCount: lines.length, text: forwardPrefix + lines.length + " 条]\n" + lines.join("\n")};
 }
 
 export class FeishuChannel implements ChannelAdapter {

@@ -378,11 +378,11 @@ test("Feishu merged messages stay quoted; history fills a missing card and enric
   const child = (message_id:string, upper_message_id:string, text:string) => ({message_id,upper_message_id,
     msg_type:"text",body:{content:JSON.stringify({text})},sender:{id:"ou_child"},mentions:[{id:"ou_at"}]});
   const nested = {...child("nest","om_root",""),msg_type:"merge_forward"};
-  const rows = [root,{...child("a","nest","nested @_user_1"),mentions:[{key:"@_user_1",id:"ou_a",name:"甲"}]},
-    nested,{...child("b","om_root","hello @_user_1"),mentions:[{key:"@_user_1",id:"ou_b",name:"乙"}]},child("b","om_root","duplicate"),
+  const rows = [root,{...child("a","nest","ask @_user_1"),mentions:[{key:"@_user_1",id:"ou_a",name:"Same"}]},
+    nested,{...child("b","om_root","ask @_user_1"),mentions:[{key:"@_user_1",id:"ou_b",name:"Same"}]},child("b","om_root","duplicate"),
     child("leak","unrelated","unrelated"),{...child("gone","om_root","hidden"),deleted:true}];
   let ready = false;
-  const {adapter,channels,provider} = await fixture(t,["oc_group"],url=>url.pathname.endsWith("/messages/om_root")
+  const {adapter,channels,provider,request} = await fixture(t,["oc_group"],url=>url.pathname.endsWith("/messages/om_root")
     ? ready ? success({items:rows}) : Response.json({code:999}) : undefined);
   await adapter.handleEvent({event_type:"im.message.receive_v1"},{message:{...root,chat_type:"group"},sender:{sender_id:{open_id:"ou_parent"}}},
     message=>{channels.receive(message);});
@@ -398,8 +398,13 @@ test("Feishu merged messages stay quoted; history fills a missing card and enric
   assert.equal(message.mentions,undefined);
   assert.equal(message.forwardedChatCount,4);
   assert.equal(message.mentionRefs,undefined);
-  assert.match(message.text,/nested @甲/);
-  assert.match(message.text,/hello @乙/);
+  const children = message.text.split("\n").slice(1).map(line=>JSON.parse(line));
+  assert.deepEqual(children.slice(1,3).map(c=>[c.text,c.mentionRefs?.["@_user_1"]?.id]),
+    [["ask @_user_1","ou_a"],["ask @_user_1","ou_b"]]);
+  const {items:[room]} = await request("GET","/conversations") as {items:{id:string}[]};
+  const page = await request("GET","/conversations/"+encodeURIComponent(room!.id)+"/messages") as {items:{text:string}[]};
+  assert.equal(page.items[0]?.text.match(/ask @Same/g)?.length,2);
+  assert.doesNotMatch(page.items[0]!.text,/mentionRefs|ou_a|ou_b|@_user_/);
   assert.doesNotMatch(message.text,/duplicate|unrelated|hidden/);
   assert.equal((await adapter.readMessage(message))?.text,message.text);
   channels.acknowledge([batch[0]!.sequence]);
@@ -757,4 +762,36 @@ test("Feishu does not infer ambiguous mentions or replay a message when history 
   assert.deepEqual(enriched.message.mentionRefs,full!.mentionRefs);
   assert.equal(channels.receive(edit!),true);
   assert.deepEqual(conflict!.mentionRefs,{"@_user_2":{id:"ou_b",name:"乙"}});
+});
+
+for (const conflict of [true, false]) test(conflict
+  ? "Feishu history invalidates a conflicting key without reviving it on replay"
+  : "Feishu history fills a partial mapping without reassigning the message", async t => {
+  const {adapter, channels, provider, request} = await fixture(t, ["oc_group"]);
+  const at = Date.now(), raw = "@_user_1 and @_user_2";
+  const a = {key:"@_user_1", id:"ou_a", name:"甲"}, b = {key:"@_user_2", id:"ou_b", name:"乙"};
+  const row = {chat_id:"oc_group", message_id:"om_refs", create_time:String(at), sender:{id:"ou_sender"},
+    body:{content:JSON.stringify({text:raw})}};
+  provider.pages.push({items:[
+    {...row, mentions:[a, conflict ? b : {id:b.id}]},
+    {...row, updated:true, update_time:String(at + 1), mentions:conflict ? [a, b, {...b,key:a.key}] : [b, a]}
+  ]});
+  const [first, update] = await adapter.history("oc_group", at - 1, at + 5);
+  assert.equal(channels.receive(first!), true);
+  const [entry] = channels.nextBatch(1);
+  channels.acknowledge([entry!.sequence]);
+  assert.equal(channels.receive(update!), false);
+  assert.equal(channels.receive(first!), false);
+  const stored = channels.store.message("feishu-oc_group", "oc_group", row.message_id)!;
+  assert.equal(stored.sequence, entry!.sequence);
+  assert.equal(stored.handedOffAt, entry!.handedOffAt);
+  assert.equal(stored.message.revision, "original");
+  assert.equal(stored.message.text, raw);
+  assert.deepEqual(channels.nextBatch(10), []);
+  assert.equal(stored.message.mentionRefs?.[a.key]?.id, conflict ? undefined : a.id);
+  assert.equal(stored.message.mentionRefs?.[b.key]?.id, b.id);
+  assert.deepEqual(stored.message.mentionConflicts ?? [], conflict ? [a.key] : []);
+  const {items:[room]} = await request("GET","/conversations") as {items:{id:string}[]};
+  const page = await request("GET","/conversations/"+encodeURIComponent(room!.id)+"/messages") as {items:{text:string}[]};
+  assert.equal(page.items[0]?.text, conflict ? "@_user_1 and @乙" : "@甲 and @乙");
 });

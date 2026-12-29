@@ -34,6 +34,8 @@ export interface InboundMessage extends Destination {
   mentions?: string[];
   /** Per-message placeholders in the original text. Multiple keys may refer to one person. */
   mentionRefs?: Record<string, { id: string; name?: string }>;
+  /** Conflicting keys must stay unresolved even if an older copy is replayed. */
+  mentionConflicts?: string[];
   attachments?: Attachment[];
   reaction?: { name: string; operation: string };
   own?: true;

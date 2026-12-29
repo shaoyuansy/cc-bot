@@ -77,10 +77,21 @@ function uncheckedEcho(row: string): string {
   return `${row}.acknowledged = 0 AND ${unverified(row)} AND NOT (${superseded(row)})`;
 }
 
-// History may reorder the mention list or refresh a display name. A changed target is an edit.
-function sameMentionTargets(a: InboundMessage, b: InboundMessage) {
-  return isDeepStrictEqual(new Set(a.mentions), new Set(b.mentions)) &&
-    Object.entries(a.mentionRefs ?? {}).every(([key, ref]) => !b.mentionRefs?.[key] || b.mentionRefs[key].id === ref.id);
+// Merge evidence only within the same message. A new revision with a changed target is an edit.
+function mergeMentionTargets(prior: InboundMessage, next: InboundMessage) {
+  const sameRevision = prior.revision === next.revision;
+  if (!sameRevision && (next.revision === "original" || !isDeepStrictEqual(new Set(prior.mentions), new Set(next.mentions)))) return;
+  const refs = {...prior.mentionRefs};
+  const conflicts = new Set([...(prior.mentionConflicts ?? []), ...(next.mentionConflicts ?? [])]);
+  for (const [key, ref] of Object.entries(next.mentionRefs ?? {})) {
+    const known = refs[key];
+    if (known && known.id !== ref.id) {
+      if (!sameRevision) return;
+      conflicts.add(key);
+    } else if (!known || (!known.name && ref.name)) refs[key] = ref;
+  }
+  for (const key of conflicts) delete refs[key];
+  return {mentionRefs: refs, mentionConflicts: [...conflicts]};
 }
 
 function entry(row: Row): InboxEntry {
@@ -181,17 +192,21 @@ export class ChannelStore {
     const { channel, conversationId, messageId, kind } = message;
     // Feishu can mark an unchanged mention as updated in history. Reuse the current
     // revision so normal deduplication keeps the original queue position and handoff.
-    if (kind === "message" && (message.revision !== "original" || message.mentionRefs) && this.feishu?.matches(channel, conversationId)) {
+    if (kind === "message" && (message.revision !== "original" || message.mentionRefs || message.mentionConflicts)
+        && this.feishu?.matches(channel, conversationId)) {
       const previous = this.message(channel, conversationId, messageId);
       const prior = previous?.message;
       if (prior && prior.senderId === message.senderId && prior.text === message.text && prior.replyTo === message.replyTo &&
-          sameMentionTargets(prior, message) && isDeepStrictEqual(prior.attachments, message.attachments)) {
-        if (message.revision !== "original" && prior.revision !== message.revision) message = {...message, revision: prior.revision};
-        // Older copies may have retained only the IDs. Never requeue a message to fill in names.
-        if (message.mentionRefs && !prior.mentionRefs && prior.revision === message.revision) {
-          this.#db.prepare(`UPDATE channel_inbox SET body = json_set(body, '$.mentionRefs', json(?))
-            WHERE sequence = ? AND json_extract(body, '$.mentionRefs') IS NULL`)
-            .run(JSON.stringify(message.mentionRefs), previous.sequence);
+          isDeepStrictEqual(prior.attachments, message.attachments)) {
+        const merged = mergeMentionTargets(prior, message);
+        if (merged) {
+          message = {...message, revision: prior.revision};
+          if (!isDeepStrictEqual(merged.mentionRefs, prior.mentionRefs ?? {}) ||
+              !isDeepStrictEqual(merged.mentionConflicts, prior.mentionConflicts ?? [])) {
+            this.#db.prepare(`UPDATE channel_inbox SET body = json_set(body,
+              '$.mentionRefs', json(?), '$.mentionConflicts', json(?)) WHERE sequence = ?`)
+              .run(JSON.stringify(merged.mentionRefs), JSON.stringify(merged.mentionConflicts), previous.sequence);
+          }
         }
       }
     }
