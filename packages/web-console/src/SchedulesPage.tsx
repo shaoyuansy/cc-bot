@@ -28,14 +28,17 @@ export default function SchedulesPage({ route, railTarget }: { route: URL; railT
   const forbidden = query.error instanceof ApiError && [401, 403, 404].includes(query.error.status);
   const [denied, setDenied] = useState(false);
   const [selectedSchedule, setSelectedSchedule] = useState<ScheduledTask | null>(null);
+  const [visibleOccurrenceCount, setVisibleOccurrenceCount] = useState(DEFAULT_VISIBLE_OCCURRENCES);
   const occurrences = useResource<{ items: ScheduleOccurrence[] }>(selectedSchedule ? `/schedules/${encodeURIComponent(selectedSchedule.id)}/occurrences?limit=50` : null, 10000, { quiet: true });
   useEffect(() => { if (forbidden) setDenied(true); }, [forbidden]);
   useEffect(() => { if (query.data && !query.error) setDenied(false); }, [query.updatedAt]);
+  useEffect(() => { setVisibleOccurrenceCount(DEFAULT_VISIBLE_OCCURRENCES); }, [selectedSchedule?.id]);
   const data = forbidden || denied ? null : query.data;
   const changePage = (next: number) => navigate(`/schedules?state=${selected.value}&offset=${next}`);
   useEffect(() => { if (data && data.offset !== offset) changePage(data.offset); }, [data?.offset, offset, selected.value]);
   const occurrenceItems = occurrences.data?.items ?? [];
-  const visibleOccurrenceItems = [...occurrenceItems].sort((a, b) => new Date(b.triggeredAt).getTime() - new Date(a.triggeredAt).getTime()).slice(0, DEFAULT_VISIBLE_OCCURRENCES);
+  const sortedOccurrenceItems = [...occurrenceItems].sort((a, b) => new Date(b.triggeredAt).getTime() - new Date(a.triggeredAt).getTime());
+  const visibleOccurrenceItems = sortedOccurrenceItems.slice(0, visibleOccurrenceCount);
   const completedCount = occurrenceItems.filter(item => item.status === 'completed').length;
   const failedCount = occurrenceItems.filter(item => item.status === 'failed').length;
 
@@ -64,11 +67,11 @@ export default function SchedulesPage({ route, railTarget }: { route: URL; railT
       </div>
       {selectedSchedule && railTarget && createPortal(<aside className="schedule-history-card has-selection" aria-label="schedule execution history">
         <>
-          <header className="schedule-history-card-header"><div><p className="schedule-drawer-kicker">定时任务执行记录</p><h2 tabIndex={0} title={selectedSchedule.title} aria-label={selectedSchedule.title}>{selectedSchedule.title}</h2><p className="schedule-drawer-next">{selectedSchedule.state === 'active' ? `下次触发 ${scheduleDateTime(selectedSchedule.scheduledAt)}` : '任务已停用'}</p></div></header>
+          <header className="schedule-history-card-header"><div><h2 tabIndex={0} title={selectedSchedule.title} aria-label={selectedSchedule.title}>{selectedSchedule.title}</h2></div></header>
           <div className="schedule-history-card-body" aria-busy={occurrences.loading}>
             {occurrences.loading && !occurrences.data ? <Loading>正在加载执行记录</Loading> : occurrences.error && !occurrences.data ? <Notice error={occurrences.error} onRetry={occurrences.refresh} /> : !occurrences.data?.items.length ? <EmptyState title="暂无执行记录" /> : <>
               <div className="schedule-drawer-stats" aria-label="执行统计"><span><strong>{occurrenceItems.length}</strong><small>次触发</small></span><span><strong className="success">{completedCount}</strong><small>已完成</small></span><span><strong className={failedCount ? 'danger' : ''}>{failedCount}</strong><small>失败</small></span></div>
-              <ol className="schedule-occurrence-list">{visibleOccurrenceItems.map(item => <li key={item.id} className="schedule-occurrence"><span className={`schedule-occurrence-dot ${item.status}`} aria-hidden="true" /><div className="schedule-occurrence-content"><div className="schedule-occurrence-head"><time dateTime={item.triggeredAt}>{scheduleDateTime(item.triggeredAt)}</time><span className={`schedule-occurrence-status ${item.status}`}>{occurrenceStatusLabel[item.status]}</span></div><div className="schedule-occurrence-facts"><div><span>计划</span><b>{scheduleDateTime(item.dueAt)}</b></div><div><span>类型</span><b>定时</b></div><div><span>任务</span><b>{item.taskId ? item.taskId.slice(0, 8) : '未创建'}</b></div></div>{item.detail && <p className="schedule-occurrence-detail" title={item.detail}>{item.detail}</p>}</div></li>)}</ol>
+              <ol className="schedule-occurrence-list">{visibleOccurrenceItems.map(item => <li key={item.id} className="schedule-occurrence"><span className={`schedule-occurrence-dot ${item.status}`} aria-hidden="true" /><div className="schedule-occurrence-content"><div className="schedule-occurrence-head"><time dateTime={item.triggeredAt}>{scheduleDateTime(item.triggeredAt)}</time><span className={`schedule-occurrence-status ${item.status}`}>{occurrenceStatusLabel[item.status]}</span></div><div className="schedule-occurrence-facts"><div><span>计划</span><b>{scheduleDateTime(item.dueAt)}</b></div><div><span>任务</span><b>{item.taskTitle || (item.taskId ? item.taskId.slice(0, 8) : '未创建')}</b></div></div>{item.detail && <p className="schedule-occurrence-detail" title={item.detail}>{item.detail}</p>}</div></li>)}</ol>{visibleOccurrenceItems.length < sortedOccurrenceItems.length && <button type="button" className="schedule-history-load-more" onClick={() => setVisibleOccurrenceCount(count => Math.min(count + DEFAULT_VISIBLE_OCCURRENCES, sortedOccurrenceItems.length))}>加载更早记录（还有 {sortedOccurrenceItems.length - visibleOccurrenceItems.length} 条）</button>}
             </>}
           </div>
         </>
@@ -76,6 +79,10 @@ export default function SchedulesPage({ route, railTarget }: { route: URL; railT
     </div>
   </div>;
 }
+
+
+
+
 
 
 

@@ -99,6 +99,8 @@
 .schedule-occurrence-facts > div:first-child { grid-column: 1 / -1; }
 .schedule-occurrence-facts span { flex: 0 0 auto; color: var(--board-muted); font-size: 10px; }
 .schedule-occurrence-facts b { min-width: 0; overflow: hidden; color: var(--board-text); font-size: 11px; font-weight: 550; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+.schedule-history-load-more { display: block; width: 100%; margin-top: 12px; padding: 8px 10px; border: 1px solid var(--workspace-rule); border-radius: 8px; background: var(--workspace-chrome); color: var(--board-text); font-size: 11px; cursor: pointer; }
+.schedule-history-load-more:hover { background: var(--workspace-fill); }
 @media (min-width: 900px) {
   .schedule-rail-slot { flex: 0 0 auto; width: 0; margin-inline-start: 0; overflow: clip; transition: width 220ms cubic-bezier(.22,.72,.25,1), margin-inline-start 220ms cubic-bezier(.22,.72,.25,1); }
   .schedule-rail-slot:has(> .schedule-history-card) { width: clamp(300px, 23vw, 380px); margin-inline-start: 12px; }

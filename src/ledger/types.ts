@@ -200,6 +200,7 @@ export interface ScheduleOccurrence {
   dueAt: string;
   triggeredAt: string;
   taskId?: string;
+  taskTitle?: string;
   status: ScheduleOccurrenceStatus;
   detail?: string;
 }

@@ -900,9 +900,10 @@ export class TaskLedger {
     return rows.map(row => bodyOf<ScheduleOccurrence>(row)!).map(item => {
       const task = item.taskId ? this.task(item.taskId) : undefined;
       if (!task) return item;
+      const taskTitle = task.title || undefined;
       const status = task.phase === "delivered" || task.phase === "closed" ? "completed"
         : task.interruption ? "failed" : task.phase === "running" ? "running" : item.status;
-      return status === item.status ? item : { ...item, status };
+      return status === item.status && taskTitle === item.taskTitle ? item : { ...item, status, ...(taskTitle ? { taskTitle } : {}) };
     });
   }
 
@@ -1365,4 +1366,5 @@ export class TaskLedger {
     }
   }
 }
+
 
