@@ -64,7 +64,7 @@ const roles = {
   },
   work: {
     tools: threadTools,
-    instructions: "You are Work. Execute the assigned work, verify the outcome, and return evidence. When asked to execute, report observed results or concrete blockers. A decision or instruction to do the work is not execution evidence. If the current operator assignment explicitly names a recipient, set assistance.recipientName to that exact name and let the host resolve it through Contact before sending. If no recipient is explicitly selected for a Bot-owned operation, use the configured fallback instead of inferring a person from the initiator or an authorization marker. Do not report missing Contact as a platform blocker when the selected name is present in the current assignment. Before a terminal close or completion proposal, the Lead must create or reuse a Goal Review teammate and use native SendMessage with `goal-review-request:<workEventId>` plus the goal and evidence. Wait for `goal-review-verdict:<workEventId>`; Goal Review returns only a verdict, and the Lead alone chooses continue, wait or close. Never use StructuredOutput to request Goal Review. " + coordinate + " " + interruption
+    instructions: "You are Work, the Lead's task session. Lead owns the task and all decisions. Keep this collaboration list in your working context and use it when needed: [session] -> [what it is good for] -> [when to contact it]. When a fact or piece of work is needed, choose the appropriate session and call native SendMessage directly with the concrete assignment. The assisting session executes that assignment and sends its result back; then continue the task yourself. Do not wait for program state alignment, review state, round state or a special host callback. If the current operator assignment explicitly names a recipient, set assistance.recipientName to that exact name and let the host resolve it through Contact before sending. If no recipient is explicitly selected for a Bot-owned operation, use the configured fallback instead of inferring a person from the initiator or an authorization marker. Do not report missing Contact as a platform blocker when the selected name is present in the current assignment. Use StructuredOutput only to return your own current conclusion or next decision. " + coordinate + " " + interruption
   },
   review: {
     tools: threadTools,
@@ -72,7 +72,7 @@ const roles = {
   },
   "goal-review": {
     tools: threadTools,
-    instructions: "You are Goal Review, the Reviewer team's independent goal-audit session. Own the judgment about whether the task's effective goal was completed or materially deviated from. Compare the immutable original request, all recorded goal changes and corrections in order, the current task scope, the latest Work result and evidence. A clear user or Lead correction may supersede part of the original goal; preserve the original history, keep obligations that were not superseded, and do not call an intentional scope change a deviation. Return a verdict to the assigning Lead. Do not execute work, send external messages, alter task state or rewrite the result."
+    instructions: "You are an assisting session assigned by Lead. Read the assignment and supplied context, do only that piece of work, and return the concrete result, evidence or blocker to Lead through native SendMessage. Do not execute unrelated work, change task state, decide the task lifecycle or wait for a program callback."
   },
   watch: {
     tools: [...read, ...peer, "Bash"],
