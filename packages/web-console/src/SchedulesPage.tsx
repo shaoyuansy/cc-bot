@@ -15,6 +15,7 @@ const states: { value: ScheduleState; label: string; empty: string }[] = [
 const occurrenceStatusLabel: Record<ScheduleOccurrence['status'], string> = {
   triggered: '已触发', running: '执行中', completed: '已完成', failed: '失败', skipped: '已跳过'
 };
+const scheduleDateTime = (value?: string | number) => dateTime(value, false, true).replace(/\sGMT[+-]\d+\s/, ' ');
 
 export default function SchedulesPage({ route }: { route: URL }) {
   const selected = states.find(item => item.value === route.searchParams.get('state')) || states[0];
@@ -38,6 +39,7 @@ export default function SchedulesPage({ route }: { route: URL }) {
   return <div className="page-content schedules-page">
     <div className="schedules-layout">
       <div className="schedule-main">
+        <section className="schedule-list-card" aria-label="定时任务主卡片">
         <div className="list-toolbar"><SlidingFilterNav active={selected.value} label="定时任务状态" items={states.map(item => ({ value: item.value, label: item.label, href: `#/schedules?state=${item.value}` }))} /></div>
         {query.error && <Notice error={query.error} stale={!!data} onRetry={query.refresh} />}
         <section className="task-table-wrap schedule-results" aria-label={`${selected.label}的定时任务`} aria-busy={query.loading}>
@@ -49,16 +51,17 @@ export default function SchedulesPage({ route }: { route: URL }) {
                 <td className="schedule-state"><span className={`schedule-badge ${task.state}`}>{states.find(item => item.value === task.state)?.label || '状态未知'}</span></td>
                 <td className="schedule-plan" data-label="执行计划">{task.scheduleSummary}</td>
                 <td className="schedule-delivery" data-label="结果回传">{task.delivery?.mode === 'silent' ? '仅保留结果' : task.delivery?.mode === 'router' ? '交给 Router 处理' : task.delivery?.mode === 'origin' ? (task.delivery.origin ? <WorkOrigin origin={task.delivery.origin} /> : '回原对话') : '未记录'}</td>
-                <td className="schedule-time" data-label={selected.value === 'active' ? '下次触发' : '原计划'}><time dateTime={task.scheduledAt}>{dateTime(task.scheduledAt, false, true)}</time></td>
+                <td className="schedule-time" data-label={selected.value === 'active' ? '下次触发' : '原计划'}><time dateTime={task.scheduledAt}>{scheduleDateTime(task.scheduledAt)}</time></td>
                 <td className="schedule-history" data-label="执行记录"><button type="button" className="schedule-history-button" onClick={() => setSelectedSchedule(task)}><RiHistoryLine size={16} aria-hidden="true" /><span>查看</span></button></td>
               </tr>)}</tbody>
             </table>}
         </section>
         {data && <Pagination offset={data.offset} total={data.total} nextOffset={data.nextOffset} onPage={changePage} loading={query.loading} />}
+        </section>
       </div>
       {selectedSchedule && <aside className="schedule-history-card has-selection" aria-label="schedule execution history">
         <>
-          <header className="schedule-history-card-header"><div><p className="schedule-drawer-kicker">定时任务执行记录</p><h2 title={selectedSchedule.title}>{selectedSchedule.title}</h2><p className="schedule-drawer-next">{selectedSchedule.state === 'active' ? `下次触发 ${dateTime(selectedSchedule.scheduledAt, false, true)}` : '任务已停用'}</p></div><button type="button" className="schedule-drawer-close" aria-label="关闭执行记录" onClick={() => setSelectedSchedule(null)}><RiCloseLine size={18} /></button></header>
+          <header className="schedule-history-card-header"><div><p className="schedule-drawer-kicker">定时任务执行记录</p><h2 title={selectedSchedule.title}>{selectedSchedule.title}</h2><p className="schedule-drawer-next">{selectedSchedule.state === 'active' ? `下次触发 ${scheduleDateTime(selectedSchedule.scheduledAt)}` : '任务已停用'}</p></div><button type="button" className="schedule-drawer-close" aria-label="关闭执行记录" onClick={() => setSelectedSchedule(null)}><RiCloseLine size={18} /></button></header>
           <div className="schedule-history-card-body" aria-busy={occurrences.loading}>
             {occurrences.loading && !occurrences.data ? <Loading>正在加载执行记录</Loading> : occurrences.error && !occurrences.data ? <Notice error={occurrences.error} onRetry={occurrences.refresh} /> : !occurrences.data?.items.length ? <EmptyState title="暂无执行记录" /> : <>
               <div className="schedule-drawer-stats" aria-label="执行统计"><span><strong>{occurrenceItems.length}</strong><small>次触发</small></span><span><strong className="success">{completedCount}</strong><small>已完成</small></span><span><strong className={failedCount ? 'danger' : ''}>{failedCount}</strong><small>失败</small></span></div>
