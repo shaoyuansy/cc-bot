@@ -38,8 +38,7 @@ export default function SchedulesPage({ route }: { route: URL }) {
 
   return <div className="page-content schedules-page">
     <div className="schedules-layout">
-      <div className="schedule-main">
-        <section className="schedule-list-card" aria-label="定时任务主卡片">
+      <section className="schedule-list-card" aria-label="定时任务主卡片">
         <div className="list-toolbar"><SlidingFilterNav active={selected.value} label="定时任务状态" items={states.map(item => ({ value: item.value, label: item.label, href: `#/schedules?state=${item.value}` }))} /></div>
         {query.error && <Notice error={query.error} stale={!!data} onRetry={query.refresh} />}
         <section className="task-table-wrap schedule-results" aria-label={`${selected.label}的定时任务`} aria-busy={query.loading}>
@@ -57,8 +56,7 @@ export default function SchedulesPage({ route }: { route: URL }) {
             </table>}
         </section>
         {data && <Pagination offset={data.offset} total={data.total} nextOffset={data.nextOffset} onPage={changePage} loading={query.loading} />}
-        </section>
-      </div>
+      </section>
       {selectedSchedule && <aside className="schedule-history-card has-selection" aria-label="schedule execution history">
         <>
           <header className="schedule-history-card-header"><div><p className="schedule-drawer-kicker">定时任务执行记录</p><h2 tabIndex={0} title={selectedSchedule.title} aria-label={selectedSchedule.title}>{selectedSchedule.title}</h2><p className="schedule-drawer-next">{selectedSchedule.state === 'active' ? `下次触发 ${scheduleDateTime(selectedSchedule.scheduledAt)}` : '任务已停用'}</p></div><button type="button" className="schedule-drawer-close" aria-label="关闭执行记录" onClick={() => setSelectedSchedule(null)}><RiCloseLine size={18} /></button></header>
