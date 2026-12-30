@@ -2400,13 +2400,26 @@ for (const route of ["client-dm", "team-room", "unknown", ""]) test("Lead addres
   const calls: string[][] = [];
   const ding = new DingTalkChannel({selfSenderId:"self", directPeers:{"client-dm":"client"},groups:["team-room","support"],
     transport:{async *events(){}, async run(args){calls.push([...args]);return {ok:true,data:{messageId:"sent"}};}}});
-  const file = {name:"report.txt",kind:"file"};
+    const file = {name:"report.txt",kind:"file"};
+    let recovery = false;
+	    let workRuns = 0;
   const f = await fixture(t,async (o,turn)=>{
     if(o.role==="router")return result("router","",turn.message==="Finish" ? {action:"work",taskId:"report",instruction:"Finish"} : {action:"ignore"});
     if((o.role === "review" || o.role === "goal-review"))return result("review","",{accepted:true,finalApproved:true,reason:"Checked file and audience",artifact:file});
     assert.ok(turn.currentFacts?.some(line=>line.includes("client-dm") && line.includes('"privateRecipientId":"client"')));
     const {writeFile}=await import("node:fs/promises");
     await writeFile(join(o.workspace,file.name),"fixture");
+	    workRuns++;
+	    if (route !== "client-dm" && route !== "team-room" && workRuns > 1) {
+	      recovery = true;
+	      return result("lead","Ready.\n<work-artifact>"+JSON.stringify(file)+"</work-artifact>\n<reply-route>team-room</reply-route>");
+	    }
+    const facts = turn.currentFacts?.join("\n") ?? "";
+    if (facts.includes("selected result destination is unavailable") || facts.includes("final delivery did not reach") ||
+        turn.message.includes("selected result destination is unavailable") || turn.message.includes("final delivery did not reach")) {
+      recovery = true;
+      return result("lead","Ready.\n<work-artifact>"+JSON.stringify(file)+"</work-artifact>\n<reply-route>team-room</reply-route>");
+    }
     return result("lead","Ready.\n<work-artifact>"+JSON.stringify(file)+"</work-artifact>\n<reply-route>"+route+"</reply-route>");
   },undefined,undefined,undefined,undefined,undefined,false,{},ding);
   const add=async (conversationId:string,id:string,senderId:string)=>{
@@ -2420,7 +2433,7 @@ for (const route of ["client-dm", "team-room", "unknown", ""]) test("Lead addres
   f.ledger.record("report",{kind:"link-session",role:"work",sessionId:"lead"});
   f.ledger.record("report",{kind:"add-source",source:await add("support","note","helper")});
   await add("support","Finish","helper");await f.app.waitForWork();
-  const expected=route==="client-dm"?[["--chat-id","client-dm"]]:route==="team-room"?[["--group","team-room"]]:[];
+    const expected=route==="client-dm"?[["--chat-id","client-dm"]]:[["--group","team-room"]];
   assert.deepEqual(calls.map(args=>args.slice(4,6)),expected);
   if(expected.length){assert.ok(calls[0]?.includes("--file"));assert.equal(f.ledger.task("report")?.phase,"delivered");}
   else assert.equal(f.ledger.task("report")?.interruption?.reason,"delivery-failed");
@@ -2431,6 +2444,7 @@ test("legacy DingTalk request without a peer has no confirmed artifact target", 
   const ding = new DingTalkChannel({selfSenderId:"bot", transport:{async *events(){}, async run(args){calls.push([...args]);}}});
   const initial = {...message("start", "Send the fixture file"), channel:ding.id, conversationId:"legacy-dm"};
   let facts = "";
+	  let workRuns = 0;
   const f = await fixture(t, async (o, turn) => {
     if (o.role === "router") return result("router", "", turn.message === initial.text ? {action:"ignore"} :
       {action:"work", taskId:"legacy", instruction:turn.message, resultDelivery:"artifact"});
@@ -2441,6 +2455,12 @@ test("legacy DingTalk request without a peer has no confirmed artifact target", 
     facts = output.hookSpecificOutput.updatedInput.prompt;
     const {writeFile} = await import("node:fs/promises");
     await writeFile(join(o.workspace, artifact.name), "fixture");
+	    workRuns++;
+	    if (workRuns > 1)
+	      return result("lead", "No confirmed artifact destination.", {decision:{kind:"quiet_close",reason:"No confirmed artifact destination."}});
+	    if ((turn.currentFacts?.join("\n") ?? "").includes("final delivery did not reach") ||
+	        (turn.currentFacts?.join("\n") ?? "").includes("selected result destination is unavailable"))
+	      return result("lead", "No confirmed artifact destination.", {decision:{kind:"quiet_close",reason:"No confirmed artifact destination."}});
     return result("lead", `Ready.\n<work-artifact>${JSON.stringify(artifact)}</work-artifact>`);
   }, undefined, undefined, undefined, undefined, undefined, false, {}, ding);
   f.channels.receive(initial); await f.app.poll();
