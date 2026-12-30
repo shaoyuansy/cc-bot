@@ -437,6 +437,22 @@ test("Goal Review can be recorded while recovering a review-decision-missing bre
   assert.equal(judged?.interruption, undefined);
 });
 
+test("terminal settlement proposal is held until the current review verdict", t => {
+  const db = new TaskLedger(":memory:");
+  t.after(() => db.close());
+  db.createTask({id:"proposal", title:"Proposal", source});
+  db.record("proposal", {kind:"start", roundId:"round"});
+  db.record("proposal", {kind:"link-session", role:"work", sessionId:"lead"});
+  db.record("proposal", {kind:"work-complete", id:"round", sessionId:"lead", result:"Saved result"});
+  const output={decision:{kind:"quiet_close", reason:"Await review."}};
+  assert.equal(db.recordSettlementProposal("proposal", "round", 0, "terminal", output), true);
+  assert.equal(db.task("proposal")?.settlement?.decision, undefined);
+  assert.deepEqual(db.task("proposal")?.settlement?.proposal, {resultId:"terminal", output});
+  db.record("proposal", {kind:"review", role:"goal-review", sessionId:"review", workEventId:"round", completionOnly:true, accepted:true, finalApproved:true, reason:"Approved"});
+  assert.equal(db.leadResult("proposal", "round", 0, "terminal", output), true);
+  assert.equal(db.task("proposal")?.settlement?.decision?.kind, "quiet_close");
+});
+
 test("收尾在重启、迟到决定和多条回件间只消费当前等待",async t=>{
   const root=await mkdtemp(join(tmpdir(),"lead-wait-"));
   const file=join(root,"tasks.sqlite");

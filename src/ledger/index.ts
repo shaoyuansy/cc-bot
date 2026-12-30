@@ -521,6 +521,18 @@ export class TaskLedger {
     });
   }
 
+  recordSettlementProposal(taskId:string, roundId:string, inputSeq:number, resultId:string, output:unknown) {
+    return this.#transaction(()=>{
+      const task=this.#requireTask(taskId), s=task.settlement;
+      if (!s || s.state!=="open" || s.roundId!==roundId || s.inputSeq!==inputSeq ||
+          task.requirementEventId!==s.requirement || isTerminal(task) || task.followUp) return false;
+      if (s.proposal?.resultId===resultId) return true;
+      if (s.proposal) return false;
+      this.#record(task,{kind:"settlement",value:{...s,proposal:{resultId,output}}});
+      return true;
+    });
+  }
+
   #confirmLeadWait(task:Task, receipt:RecordedReceipt) {
     const s=task.settlement, plan=s?.pending;
     if (!s || !plan || s.state!=="open" || s.requirement!==task.requirementEventId ||

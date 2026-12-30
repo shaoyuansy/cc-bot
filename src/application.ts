@@ -4039,8 +4039,13 @@ export class CCApplication {
 
   async #settleLead(taskId:string,round:string) {
     while (this.#available()) {
-      const task=this.ledger.task(taskId), s=task?.settlement;
+      let task=this.ledger.task(taskId), s=task?.settlement;
       if (!task || !s || s.roundId!==round || s.state!=="open" || s.requirement!==task.requirementEventId) return;
+      if (s.proposal && (goalReviewFor(task, round) || task.review?.workEventId === round)) {
+        if (!this.#recordTerminalSettlementProposal(taskId, round, s.proposal)) return;
+        task=this.ledger.task(taskId); s=task?.settlement;
+        if (!task || !s || s.roundId!==round || s.state!=="open") return;
+      }
       // A terminal Lead proposal is not a settlement until the corresponding
       // Goal Review/operation Review fact exists for this exact Work round.
       // Keep the round recoverable instead of asking Lead to settle a missing
@@ -4144,6 +4149,17 @@ export class CCApplication {
         }
       }
     }
+  }
+
+  #recordTerminalSettlementProposal(taskId:string, round:string, proposal:{resultId?:string; id?:string; output:unknown}, allowUnreviewed = false) {
+    const task=this.ledger.task(taskId);
+    if (!task || task.settlement?.roundId!==round) return false;
+    const resultId=proposal.resultId ?? proposal.id;
+    if (!resultId) return false;
+    const reviewed=allowUnreviewed || !!goalReviewFor(task, round) || task.review?.workEventId===round;
+    return reviewed
+      ? this.ledger.leadResult(taskId, round, task.settlement!.inputSeq, resultId, proposal.output)
+      : this.ledger.recordSettlementProposal(taskId, round, task.settlement!.inputSeq, resultId, proposal.output);
   }
 
   #recoverSettlements(at?:string) {
@@ -4615,6 +4631,19 @@ export class CCApplication {
           if (unavailableAssistance.has(sentAssistance.receiptId)) this.#recordUnroutableAssistance(task.id,workEventId,traceId,sentAssistance.receiptId);
           return;
         }
+        if (recorded.settlement?.proposal && !recorded.settlement.decision && !recorded.followUp) {
+          // A terminal Work output is only a proposal until the current-round
+          // Goal Review/operation Review fact is recorded. Start that review
+          // from the same Work result; the proposal remains in the ledger while
+          // an unavailable reviewer is being recovered.
+          await this.#finishWork(recorded, traceId, undefined, dispatchIntent?.finalDelivery);
+          const reviewed = this.ledger.task(task.id);
+          if (reviewed && (goalReviewFor(reviewed, workEventId) || reviewed.review?.workEventId === workEventId)) {
+            this.#recordTerminalSettlementProposal(task.id, workEventId, reviewed.settlement?.proposal ?? recorded.settlement.proposal);
+            await this.#settleLead(task.id, workEventId);
+          }
+          return;
+        }
         if (!hasLaterWork() && (!recorded.followUp || recorded.settlement)) {
           const settlementDecision = recorded.settlement?.decision;
           // Work's structured round decision is separate from a deliverable.
@@ -4642,7 +4671,8 @@ export class CCApplication {
         if (!this.#options.run && !hasLaterWork()) {
           const latest = this.ledger.task(task.id);
           const terminalSettlement = latest?.settlement?.roundId === workEventId &&
-            (latest.settlement.decision?.kind === "quiet_close" || latest.settlement.decision?.kind === "complete");
+            (latest.settlement.decision?.kind === "quiet_close" || latest.settlement.decision?.kind === "complete" ||
+              !!latest.settlement.proposal);
           const reviewed = !!latest && (!!goalReviewFor(latest, workEventId) || latest.review?.workEventId === workEventId);
           if (terminalSettlement && !reviewed && latest?.phase === "running" && !latest.interruption && !latest.followUp) {
             this.ledger.record(task.id, {kind:"interrupted", reason:"review-decision-missing",
@@ -6026,7 +6056,7 @@ export class CCApplication {
       } });
       const onResult = (input.onResult || input.learnFromReply) ? (result: RoleResult) => {
         if (round && input.taskId && terminal && terminal.output===result.output && !result.supplementInterruption)
-          this.ledger.leadResult(input.taskId,round,terminal.seq,terminal.id,terminal.output);
+          this.#recordTerminalSettlementProposal(input.taskId, round, terminal, input.readOnlyProgress);
         const completion = workCompletion(result.text);
         if(workTaskId&&(input.learnFromReply||completion.roundMemory))this.ledger.learning?.checkpoint(workTaskId,result.sessionId,"turn",result.transcriptEntryId??result.text);
         const toolReceipts = mergeOperationReceipts(input.dispatchIntent?.operationReceipts, operations?.snapshot(completion.rawOperation));

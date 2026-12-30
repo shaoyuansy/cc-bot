@@ -51,6 +51,7 @@ export interface LeadSettlement {
   checkedFollowUp?: RecordedFollowUp;
   rejection?: string;
   pending?: Extract<FollowUp,{kind:"person"}>;
+  proposal?: {resultId: string; output: unknown};
   waitEventId?: string;
   attempts: number;
   claimed?: string;
