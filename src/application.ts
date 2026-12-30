@@ -752,7 +752,7 @@ export class CCApplication {
     this.#busy = true;
     try {
       if (!this.#workResultsRecovered) this.#recoverSettlements();
-      this.#recoverWorkResults();
+      await this.#recoverWorkResults();
       this.#wakeControl();
       const decided = this.channels.store.pendingRouterDecisions();
       // Do not readmit a decided source while its original Lead is waiting for
@@ -4002,6 +4002,38 @@ export class CCApplication {
   #workResultsRecovered = false;
   #deferredReviews = new Map<string, string>();
 
+  async #recoverFinalDelivery(task: Task, traceId?: string): Promise<boolean> {
+    const work = task.work;
+    if (!work || !goalReviewed(task, work.eventId)) return false;
+    const route = work.deliveryTarget?.conversationId ?? work.replySelection ?? work.resultRequest?.source.conversationId ?? task.source?.conversationId;
+    if (!route) return false;
+    const target = work.resultRequest && this.channels.store.message(work.resultRequest.source.channel, work.resultRequest.source.conversationId, work.resultRequest.source.messageId, true)
+      ? { source: work.resultRequest.source, sequence: work.resultRequest.sequence }
+      : this.#leadDestination(task, route);
+    if (!target || target.source.conversationId !== route) return false;
+    const replyTo = work.deliveryTarget?.replyTo?.messageId ?? target.source.messageId;
+    if (!this.channels.store.message(target.source.channel, target.source.conversationId, replyTo, true)) return false;
+    const operation = work.eventId + ":delivery";
+    if (this.ledger.receipt(operation) || this.channels.store.receipt(operation)) return true;
+    let text = work.result.trim();
+    if (work.correction) {
+      const prior = this.channels.store.receipt(work.correction.receiptId);
+      if (!prior || prior.channel !== target.source.channel || prior.conversationId !== target.source.conversationId ||
+          !["sent", "recalled"].includes(prior.state)) return false;
+      if (prior.state === "sent") {
+        const recalled = await this.channels.recall(prior.id);
+        this.#event("channel.recall", recalled?.state === "recalled" ? "Channel confirmed recall before recovered correction" : "Channel did not confirm recall before recovered correction", "router", task.id, undefined,
+          { id: operation + ":recall", traceId, state: recalled?.state === "recalled" ? "completed" : "failed" });
+        if (recalled?.state !== "recalled") return false;
+      }
+      text = work.correction.replacement?.trim() || text;
+    }
+    const receipt = await this.#reply({ ...target.source, messageId: replyTo }, {
+      text, replyTo, mentions: work.deliveryTarget?.mentions
+    }, operation, task, false, undefined, traceId, undefined, undefined, false, true, undefined, false, undefined, false, work.eventId);
+    return receipt.state === "sent" || receipt.state === "pending" || receipt.state === "unknown";
+  }
+
   async #closeQuietly(task:Task) {
     const s=task.settlement;
     if (s?.decision?.kind!=="quiet_close" || task.phase!=="running" || task.requirementEventId!==s.requirement ||
@@ -4278,7 +4310,7 @@ export class CCApplication {
     }
   }
 
-  #recoverWorkResults() {
+  async #recoverWorkResults() {
     if (this.#workResultsRecovered && !this.#deferredReviews.size) return;
     const pending = this.#workResultsRecovered
       ? [...this.#deferredReviews.keys()].map(taskId => this.ledger.task(taskId))
@@ -4303,6 +4335,7 @@ export class CCApplication {
           this.ledger.recordReceipt(delivery, true);
           continue;
         }
+        if (await this.#recoverFinalDelivery(task, this.#recordedEvent("work:" + workEventId)?.traceId)) continue;
         const target = task.work?.resultRequest?.source ?? task.source;
         if (!target || !this.channels.hasAdapter(target.channel)) continue;
         const latest = this.ledger.task(task.id);
@@ -4416,6 +4449,7 @@ export class CCApplication {
         if(directFinal) candidate.result=directFinal.text;
         else if(handedOff) candidate.reviewEvidence??=handedOff.evidence;
         const effectiveDeliveryTarget = directFinal?.deliveryTarget ?? _deliveryTarget;
+        if (directFinal?.correction) candidate.correction = directFinal.correction;
         candidate.artifact??=directFinal?.artifact;
         const route = effectiveDeliveryTarget?.conversationId ?? directFinal?.route ?? replySelection;
         const destination = route ? (this.#destination(active,route) ?? this.#leadDestination(active,route)) : undefined;

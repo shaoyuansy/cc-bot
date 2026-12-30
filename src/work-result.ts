@@ -1,6 +1,6 @@
 import type { DeliveryTarget, WorkArtifact } from "./ledger/types.ts";
 
-export function workCompletion(text: string, allowLeadVerification = true): { result: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; rawOperation?: unknown; roundMemory?: unknown; leadDisposition?: unknown; replySelection?: string; deliveryTarget?: DeliveryTarget } {
+export function workCompletion(text: string, allowLeadVerification = true): { result: string; artifact?: WorkArtifact; correction?: { receiptId: string; replacement?: string }; leadVerification?: string; reviewEvidence?: string; rawOperation?: unknown; roundMemory?: unknown; leadDisposition?: unknown; replySelection?: string; deliveryTarget?: DeliveryTarget } {
   let result = text, artifact: WorkArtifact | undefined, leadVerification: string | undefined, reviewEvidence: string | undefined, rawOperation: unknown, roundMemory: unknown, leadDisposition: unknown;
   let replySelection: string | undefined;
   let deliveryTarget: DeliveryTarget | undefined;
