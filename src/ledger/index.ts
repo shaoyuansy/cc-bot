@@ -787,6 +787,7 @@ export class TaskLedger {
       if (channelRecorded && next.purpose === "reply" && next.final && next.outcome === "sent" &&
           next.workEventId && task.phase === "running" && task.candidateEventId === next.workEventId &&
           task.work?.eventId === next.workEventId && goalReviewed(task, next.workEventId) &&
+          task.settlement?.decision?.kind === "complete" &&
           deliveryFulfillsRequest(task, next)) {
         const delivered = this.#record(task, {kind:"delivered", receiptId:next.id});
         if (delivered.phase === "delivered" && delivered.delivery?.receiptId === next.id && delivered.settlement?.state === "open") {

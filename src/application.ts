@@ -4021,6 +4021,10 @@ export class CCApplication {
       this.ledger.record(task.id,{kind:"round-close",roundId:s.roundId,reason:s.decision.reason});
       return;
     }
+    if (receipt?.outcome === "sent" && goalReviewed(task, s.roundId) && deliveryFulfillsRequest(task, receipt)) {
+      this.ledger.finishGoalReviewedDelivery(task.id, s.roundId, receipt.id);
+      return;
+    }
     this.ledger.record(task.id,{kind:"close",reason:s.decision.reason,reportReceiptId:receipt?.id,...(waiting && {waiting})});
   }
 
@@ -4055,6 +4059,12 @@ export class CCApplication {
       if ((s.decision?.kind === "quiet_close" || s.decision?.kind === "complete") &&
           !goalReviewFor(task, round) && task.review?.workEventId !== round) return;
       const endingFinding=await this.#closeQuietly(task);
+      const afterClose = this.ledger.task(taskId);
+      if (afterClose?.settlement?.decision?.kind === "complete") {
+        const confirmed = this.ledger.finalReceiptsForWork(round)
+          .find(receipt => receipt.outcome === "sent" && deliveryFulfillsRequest(afterClose, receipt));
+        if (confirmed) this.ledger.finishGoalReviewedDelivery(taskId, round, confirmed.id);
+      }
       const checked=this.ledger.checkLead(taskId,round,s.inputSeq);
       if (!checked || checked.state!=="open" || task.followUp || task.phase!=="running" || !s.sessionId) return;
       if (task.interruption && task.interruption.reason!=="review-decision-missing" && task.interruption.reason!=="unreviewed-result" && task.interruption.reason!=="reply-review-rejected") return;
