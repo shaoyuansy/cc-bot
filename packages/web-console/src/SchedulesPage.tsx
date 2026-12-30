@@ -37,7 +37,7 @@ export default function SchedulesPage({ route }: { route: URL }) {
   const failedCount = occurrenceItems.filter(item => item.status === 'failed').length;
 
   return <div className="page-content schedules-page">
-    <div className="schedules-layout">
+    <div className={`schedules-layout${selectedSchedule ? ' has-history' : ''}`}>
       <div className="schedule-main">
         <section className="schedule-list-card" aria-label="定时任务主卡片">
         <div className="list-toolbar"><SlidingFilterNav active={selected.value} label="定时任务状态" items={states.map(item => ({ value: item.value, label: item.label, href: `#/schedules?state=${item.value}` }))} /></div>
