@@ -781,6 +781,20 @@ export class TaskLedger {
       if (current && isDeepStrictEqual({ ...next, at: current.at }, current)) return current;
       this.#db.prepare(`INSERT INTO receipts (id,body) VALUES (?,?)
         ON CONFLICT(id) DO UPDATE SET body=excluded.body`).run(next.id, JSON.stringify(next));
+      // A provider receipt may arrive after the original final send returned
+      // unknown. Project the already approved result immediately instead of
+      // waiting for a later reconciliation pass.
+      if (channelRecorded && next.purpose === "reply" && next.final && next.outcome === "sent" &&
+          next.workEventId && task.phase === "running" && task.candidateEventId === next.workEventId &&
+          task.work?.eventId === next.workEventId && goalReviewed(task, next.workEventId) &&
+          deliveryFulfillsRequest(task, next)) {
+        const delivered = this.#record(task, {kind:"delivered", receiptId:next.id});
+        if (delivered.phase === "delivered" && delivered.delivery?.receiptId === next.id && delivered.settlement?.state === "open") {
+          const value = {...delivered.settlement, state:"passed" as const};
+          delete value.claimed;
+          this.#record(task, {kind:"settlement", value});
+        }
+      }
       if (next.purpose === "reply" && next.commitments && next.outcome === "sent" && next.messageId &&
           (current?.outcome !== "sent" || !current.messageId) && !isTerminal(task)) {
         this.#record(task, { id: "commitments:" + next.id, at: next.at, kind: "commitments", commitments: next.commitments });
