@@ -1046,6 +1046,20 @@ export class TaskLedger {
     switch (event.kind) {
       case "settlement":
         task.settlement=event.value;
+        if (event.value.decision?.kind === "complete" && task.phase === "running" && task.work &&
+            task.candidateEventId === task.work.eventId && goalReviewed(task, task.work.eventId)) {
+          const receipt = this.finalReceiptsForWork(task.work.eventId)
+            .find(item => item.outcome === "sent" && deliveryFulfillsRequest(task, item));
+          if (receipt) {
+            delete task.candidateEventId;
+            task.phase = "delivered";
+            task.delivery = {eventId:event.id, receiptId:receipt.id, at};
+            task.followUp = undefined;
+            task.interruption = undefined;
+            task.settlement = {...event.value, state:"passed" as const};
+            delete task.settlement.claimed;
+          }
+        }
         return;
       case "created":
         return;

@@ -5224,7 +5224,12 @@ export class CCApplication {
           throw error;
         });
       if (!receipt) return;
-      if (receipt.state === "sent") this.ledger.finishGoalReviewedDelivery(task.id, work.eventId, receipt.id);
+      if (receipt.state === "sent") {
+        this.ledger.finishGoalReviewedDelivery(task.id, work.eventId, receipt.id);
+        const latest = this.ledger.task(task.id);
+        if (latest?.settlement?.state === "open" && latest.settlement.roundId === work.eventId)
+          await this.#settleLead(task.id, work.eventId);
+      }
       else if (receipt.state === "failed") {
         // A failed final send is a failed delivery fact, not a completed attempt.
         // Re-enter the original Lead with the verified result so it can choose a
