@@ -97,8 +97,11 @@
 .schedule-occurrence-facts { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .8fr); gap: 6px; margin-top: 8px; }
 .schedule-occurrence-facts > div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; padding: 6px 8px; border-radius: 7px; background: var(--workspace-chrome); }
 .schedule-occurrence-facts > div:first-child { grid-column: 1 / -1; }
+.schedule-occurrence-facts > div:last-child { grid-column: 1 / -1; }
 .schedule-occurrence-facts span { flex: 0 0 auto; color: var(--board-muted); font-size: 10px; }
 .schedule-occurrence-facts b { min-width: 0; overflow: hidden; color: var(--board-text); font-size: 11px; font-weight: 550; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+.schedule-occurrence-facts a { min-width: 0; overflow: hidden; color: inherit; text-decoration: none; text-overflow: ellipsis; white-space: nowrap; }
+.schedule-occurrence-facts a:hover { color: var(--board-info); text-decoration: underline; }
 .schedule-history-load-more { display: block; width: 100%; margin-top: 12px; padding: 8px 10px; border: 1px solid var(--workspace-rule); border-radius: 8px; background: var(--workspace-chrome); color: var(--board-text); font-size: 11px; cursor: pointer; }
 .schedule-history-load-more:hover { background: var(--workspace-fill); }
 @media (min-width: 900px) {

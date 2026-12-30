@@ -71,7 +71,7 @@ export default function SchedulesPage({ route, railTarget }: { route: URL; railT
           <div className="schedule-history-card-body" aria-busy={occurrences.loading}>
             {occurrences.loading && !occurrences.data ? <Loading>正在加载执行记录</Loading> : occurrences.error && !occurrences.data ? <Notice error={occurrences.error} onRetry={occurrences.refresh} /> : !occurrences.data?.items.length ? <EmptyState title="暂无执行记录" /> : <>
               <div className="schedule-drawer-stats" aria-label="执行统计"><span><strong>{occurrenceItems.length}</strong><small>次触发</small></span><span><strong className="success">{completedCount}</strong><small>已完成</small></span><span><strong className={failedCount ? 'danger' : ''}>{failedCount}</strong><small>失败</small></span></div>
-              <ol className="schedule-occurrence-list">{visibleOccurrenceItems.map(item => <li key={item.id} className="schedule-occurrence"><span className={`schedule-occurrence-dot ${item.status}`} aria-hidden="true" /><div className="schedule-occurrence-content"><div className="schedule-occurrence-head"><time dateTime={item.triggeredAt}>{scheduleDateTime(item.triggeredAt)}</time><span className={`schedule-occurrence-status ${item.status}`}>{occurrenceStatusLabel[item.status]}</span></div><div className="schedule-occurrence-facts"><div><span>计划</span><b>{scheduleDateTime(item.dueAt)}</b></div><div><span>任务</span><b>{item.taskTitle || (item.taskId ? item.taskId.slice(0, 8) : '未创建')}</b></div></div>{item.detail && <p className="schedule-occurrence-detail" title={item.detail}>{item.detail}</p>}</div></li>)}</ol>{visibleOccurrenceItems.length < sortedOccurrenceItems.length && <button type="button" className="schedule-history-load-more" onClick={() => setVisibleOccurrenceCount(count => Math.min(count + DEFAULT_VISIBLE_OCCURRENCES, sortedOccurrenceItems.length))}>加载更早记录（还有 {sortedOccurrenceItems.length - visibleOccurrenceItems.length} 条）</button>}
+              <ol className="schedule-occurrence-list">{visibleOccurrenceItems.map(item => <li key={item.id} className="schedule-occurrence"><span className={`schedule-occurrence-dot ${item.status}`} aria-hidden="true" /><div className="schedule-occurrence-content"><div className="schedule-occurrence-head"><time dateTime={item.triggeredAt}>{scheduleDateTime(item.triggeredAt)}</time><span className={`schedule-occurrence-status ${item.status}`}>{occurrenceStatusLabel[item.status]}</span></div><div className="schedule-occurrence-facts"><div><span>计划</span><b>{scheduleDateTime(item.dueAt)}</b></div><div><span>任务</span><b>{item.taskId ? <a href={`#/tasks/${encodeURIComponent(item.taskId)}`} title={item.taskTitle || item.taskId}>{item.taskTitle || item.taskId.slice(0, 8)}</a> : '未创建'}</b></div></div>{item.detail && <p className="schedule-occurrence-detail" title={item.detail}>{item.detail}</p>}</div></li>)}</ol>{visibleOccurrenceItems.length < sortedOccurrenceItems.length && <button type="button" className="schedule-history-load-more" onClick={() => setVisibleOccurrenceCount(count => Math.min(count + DEFAULT_VISIBLE_OCCURRENCES, sortedOccurrenceItems.length))}>加载更早记录（还有 {sortedOccurrenceItems.length - visibleOccurrenceItems.length} 条）</button>}
             </>}
           </div>
         </>
@@ -79,6 +79,7 @@ export default function SchedulesPage({ route, railTarget }: { route: URL; railT
     </div>
   </div>;
 }
+
 
 
 
