@@ -16,7 +16,8 @@ const states: { value: ScheduleState; label: string; empty: string }[] = [
 const occurrenceStatusLabel: Record<ScheduleOccurrence['status'], string> = {
   triggered: '已触发', running: '执行中', completed: '已完成', failed: '失败', skipped: '已跳过'
 };
-const scheduleDateTime = (value?: string | number) => dateTime(value, false, true).replace(/\sGMT[+-]\d+\s/, ' ');
+const DEFAULT_VISIBLE_OCCURRENCES = 5;
+const scheduleDateTime = (value?: string | number) => dateTime(value, false, false);
 
 export default function SchedulesPage({ route, railTarget }: { route: URL; railTarget: HTMLDivElement | null }) {
   const selected = states.find(item => item.value === route.searchParams.get('state')) || states[0];
@@ -34,6 +35,7 @@ export default function SchedulesPage({ route, railTarget }: { route: URL; railT
   const changePage = (next: number) => navigate(`/schedules?state=${selected.value}&offset=${next}`);
   useEffect(() => { if (data && data.offset !== offset) changePage(data.offset); }, [data?.offset, offset, selected.value]);
   const occurrenceItems = occurrences.data?.items ?? [];
+  const visibleOccurrenceItems = [...occurrenceItems].sort((a, b) => new Date(b.triggeredAt).getTime() - new Date(a.triggeredAt).getTime()).slice(0, DEFAULT_VISIBLE_OCCURRENCES);
   const completedCount = occurrenceItems.filter(item => item.status === 'completed').length;
   const failedCount = occurrenceItems.filter(item => item.status === 'failed').length;
 
@@ -66,7 +68,7 @@ export default function SchedulesPage({ route, railTarget }: { route: URL; railT
           <div className="schedule-history-card-body" aria-busy={occurrences.loading}>
             {occurrences.loading && !occurrences.data ? <Loading>正在加载执行记录</Loading> : occurrences.error && !occurrences.data ? <Notice error={occurrences.error} onRetry={occurrences.refresh} /> : !occurrences.data?.items.length ? <EmptyState title="暂无执行记录" /> : <>
               <div className="schedule-drawer-stats" aria-label="执行统计"><span><strong>{occurrenceItems.length}</strong><small>次触发</small></span><span><strong className="success">{completedCount}</strong><small>已完成</small></span><span><strong className={failedCount ? 'danger' : ''}>{failedCount}</strong><small>失败</small></span></div>
-              <ol className="schedule-occurrence-list">{occurrenceItems.map(item => <li key={item.id} className="schedule-occurrence"><span className={`schedule-occurrence-dot ${item.status}`} aria-hidden="true" /><div className="schedule-occurrence-content"><div className="schedule-occurrence-head"><time dateTime={item.triggeredAt}>{dateTime(item.triggeredAt, true, false)}</time><span className={`schedule-occurrence-status ${item.status}`}>{occurrenceStatusLabel[item.status]}</span></div><div className="schedule-occurrence-facts"><div><span>计划</span><b>{dateTime(item.dueAt, true, false)}</b></div><div><span>类型</span><b>定时</b></div><div><span>任务</span><b>{item.taskId ? item.taskId.slice(0, 8) : '未创建'}</b></div></div>{item.detail && <p className="schedule-occurrence-detail" title={item.detail}>{item.detail}</p>}</div></li>)}</ol>
+              <ol className="schedule-occurrence-list">{visibleOccurrenceItems.map(item => <li key={item.id} className="schedule-occurrence"><span className={`schedule-occurrence-dot ${item.status}`} aria-hidden="true" /><div className="schedule-occurrence-content"><div className="schedule-occurrence-head"><time dateTime={item.triggeredAt}>{scheduleDateTime(item.triggeredAt)}</time><span className={`schedule-occurrence-status ${item.status}`}>{occurrenceStatusLabel[item.status]}</span></div><div className="schedule-occurrence-facts"><div><span>计划</span><b>{scheduleDateTime(item.dueAt)}</b></div><div><span>类型</span><b>定时</b></div><div><span>任务</span><b>{item.taskId ? item.taskId.slice(0, 8) : '未创建'}</b></div></div>{item.detail && <p className="schedule-occurrence-detail" title={item.detail}>{item.detail}</p>}</div></li>)}</ol>
             </>}
           </div>
         </>
@@ -74,4 +76,8 @@ export default function SchedulesPage({ route, railTarget }: { route: URL; railT
     </div>
   </div>;
 }
+
+
+
+
 

@@ -84,7 +84,7 @@
 .schedule-history-placeholder svg { color: var(--board-info); }
 .schedule-history-placeholder strong { color: var(--board-text); font-size: 15px; }
 .schedule-history-placeholder span { max-width: 230px; font-size: 12px; line-height: 1.6; }
-.schedule-history-card-header { display: flex; justify-content: space-between; gap: 14px; padding: 18px 18px 15px; border-bottom: 1px solid var(--workspace-rule); background: var(--workspace-chrome); min-width: 0; }
+.schedule-history-card-header { display: flex; justify-content: space-between; gap: 14px; padding: 18px 18px 15px; border-bottom: 1px solid var(--workspace-rule); background: var(--workspace-paper); min-width: 0; }
 .schedule-history-card-header > div { min-width: 0; }
 .schedule-history-card-header h2 { margin: 0; color: var(--board-text); font-size: 15px; line-height: 1.45; font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .schedule-history-card-body { min-height: 0; flex: 1; overflow-y: auto; padding: 16px 18px 20px; }
