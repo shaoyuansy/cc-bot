@@ -8,7 +8,8 @@
 .schedule-table th:nth-child(5) { width: 10%; }
 .schedule-history-heading { width: 10%; }
 .schedule-table td:is(:nth-child(3), :nth-child(4)) { white-space: normal; }
-.schedule-title { color: var(--board-text); font-size: 13px; font-weight: 500; line-height: 1.7; overflow-wrap: anywhere; align-self: center; }
+.schedule-title { flex: 1 1 auto; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; text-overflow: ellipsis; color: var(--board-text); font-size: 13px; font-weight: 500; line-height: 1.7; overflow-wrap: anywhere; align-self: center; cursor: help; }
+.schedule-title:focus-visible, .schedule-history-card-header h2:focus-visible { outline: 2px solid var(--board-info); outline-offset: 3px; border-radius: 4px; }
 .schedule-plan, .schedule-delivery { color: var(--board-muted); line-height: 1.7; overflow-wrap: anywhere; }
 .schedule-time time { line-height: 1.7; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .schedule-badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: var(--board-radius-pill); font-size: 11px; color: var(--board-muted); background: var(--board-panel); }
