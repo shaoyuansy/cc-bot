@@ -940,6 +940,40 @@ test("progress reports observed Work permission denials without repeating the de
   assert.equal(f.ledger.task(task!.id)?.delivery, undefined);
 });
 
+test("a rejected recall preserves delivery evidence without replacing or replaying the message", async t => {
+  const failure = { code: 230009, reason: "已超过撤回时限" };
+  let attempts = 0, turns = 0, evidence: string[] = [];
+  const f = await fixture(t, async (_options, turn) => {
+    turns++;
+    if (turn.message === "Question") return result("router", "", { action: "reply", text: "Original" });
+    if (turn.message === "Correct") return result("router", "", { action: "correct",
+      correction: { receiptId: f.sent[0]!.id, replacement: "Replacement" } });
+    evidence = [...(turn.evidence ?? [])];
+    return result("router", "", { action: "ignore" });
+  }, undefined, undefined, async receipt => {
+    attempts++;
+    return { ...receipt, recallFailure: failure };
+  });
+  f.channels.receive(message("q", "Question"));
+  await f.app.poll();
+  f.channels.receive(message("correct", "Correct", "sent-1"));
+  await f.app.poll();
+  const id = f.sent[0]!.id;
+  assert.equal(f.channels.store.receipt(id)?.state, "sent");
+  assert.ok(f.app.snapshot().events.some(e => e.kind === "channel.recall" && e.code === "230009" && e.state === "failed"));
+  const sequence = f.channels.store.message("fixture", "test-room", "correct")!.sequence;
+  // Simulate a restart after recording the provider response but before clearing the correction.
+  f.channels.store.saveCorrection(sequence, { receiptId: id, replacement: "Replacement" });
+  await f.app.reconcileCorrections();
+  assert.equal(f.channels.store.correction(sequence), undefined);
+  f.channels.receive(message("follow-up", "What happened?", "sent-1"));
+  await f.app.poll();
+  assert.ok(evidence.some(line => line.startsWith("Bot send in this conversation: ") && line.includes(JSON.stringify(failure))));
+  assert.equal(attempts, 1);
+  assert.equal(turns, 3);
+  assert.deepEqual(f.sent.map(intent => intent.text), ["Original"]);
+});
+
 test("Router retracts its own quote and resends only after confirmed recall", async t => {
   const events: string[] = [];
   let target: string;

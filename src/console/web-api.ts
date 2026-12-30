@@ -442,15 +442,16 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       if (!feishu || typeof conversationId !== "string" || !feishu.subscribed(conversationId))
         return webError(404, "FEISHU_NOT_FOUND");
       if (id === undefined) return ok({items:channels.store.recentFeishuReceipts(conversationId)
-        .map(({id,state,messageId,providerId,sentText}) => ({id,state,messageId:messageId ?? providerId,preview:sentText?.slice(0,60)}))});
+        .map(({id,state,messageId,providerId,sentText,recallFailure}) => ({id,state,recallFailure,messageId:messageId ?? providerId,preview:sentText?.slice(0,60)}))});
       const prior = typeof id === "string" && channels.store.receipt(id);
       if (!prior || !feishu.matches(prior.channel,prior.conversationId) || feishu.address(prior.conversationId).conversationId !== conversationId)
         return webError(404, "FEISHU_NOT_FOUND");
       const observed = await feishu.status(prior).catch(() => undefined);
       const readers = observed && await feishu.readCount(observed).catch(() => undefined);
       const current = channels.store.receipt(prior.id);
-      if (current?.state !== prior.state) return ok({state:current?.state});
-      return ok({state:observed?.state ?? prior.state, verified:!!observed?.messageId && observed.state === "sent", readers});
+      if (current?.state !== prior.state) return ok({state:current?.state,recallFailure:current?.recallFailure});
+      const state = observed?.state ?? prior.state;
+      return ok({state, ...(state === "sent" && current.recallFailure && {recallFailure:current.recallFailure}), verified:!!observed?.messageId && observed.state === "sent", readers});
     }
     const removeId = method === "DELETE" && /^\/channels\/(?:feishu\/)?([a-zA-Z0-9._-]+)$/.exec(path)?.[1];
     if (removeId && feishu?.rooms && (feishu.binding(removeId) || path.startsWith("/channels/feishu/"))) {

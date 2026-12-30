@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { ChannelGateway, ChannelStore, FeishuChannel } from "../src/channels/index.ts";
+import { type DeliveryReceipt, ChannelGateway, ChannelStore, FeishuChannel } from "../src/channels/index.ts";
 import { feishuRooms } from "../src/channels/feishu-subscriptions.ts";
 import { createWebAPI } from "../src/console/web-api.ts";
 
@@ -412,6 +412,45 @@ test("Feishu merged messages stay quoted; history fills a missing card and enric
   const fresh = new ChannelGateway({store:second,adapters:[adapter]});
   assert.equal(await fresh.recoverForwarded(target,at-1,at+1),1);
   assert.equal(fresh.nextBatch(10)[0]?.message.text,message.text);
+});
+
+test("Feishu recall distinguishes explicit rejection from uncertainty and never exposes provider text",async t=>{
+  const intent = {id:"original",channel:"feishu",conversationId:"oc_group",text:"hi"};
+  const path="/channels/feishu/deliveries/query";
+  for (const code of [230009,230026,230027,0,500,408,429,-1]) {
+    let deletes=0;
+    const {request,channels,writes}=await fixture(t,["oc_group"],(url,init)=>{
+      if (init?.method==="DELETE") {
+        deletes++;
+        if (code===-1) throw new Error("network timeout");
+        return Response.json({code,msg:"private diagnostic"},{status:code===0?200:code<1000?code:400});
+      }
+      if (url.pathname.endsWith("/messages/out")) return success({items:[{chat_id:"oc_group",message_id:"out",deleted:false}]});
+      if (url.pathname.endsWith("/out/read_users")) return success({items:[]});
+    });
+    await channels.send(intent);
+    const receipt=await channels.recall(intent.id);
+    assert.equal(receipt?.messageId,"out");
+    assert.equal(receipt?.state,code===0?"recalled":code>1000?"sent":"recall-unknown");
+    assert.deepEqual(channels.store.receipt(intent.id),receipt);
+    assert.ok(!JSON.stringify(receipt).includes("private diagnostic"));
+    if (code>1000) {
+      assert.equal(receipt?.recallFailure?.code,code);
+      assert.match(receipt!.recallFailure!.reason,code===230009?/时限/:/权限/);
+      const result=await request("POST",path,{conversationId:intent.conversationId}) as {items:DeliveryReceipt[]};
+      assert.deepEqual(result.items[0]?.recallFailure,receipt?.recallFailure);
+      const query=await request("POST",path,intent) as DeliveryReceipt;
+      assert.deepEqual(query.recallFailure,receipt?.recallFailure);
+      channels.receive({...intent,kind:"recall",revision:"recalled",senderId:"",messageId:"out",occurredAt:Date.now()});
+      assert.equal(channels.store.receipt(intent.id)?.state,"recalled");
+      assert.equal(channels.store.receipt(intent.id)?.recallFailure,undefined);
+    } else {
+      assert.equal(receipt?.recallFailure,undefined);
+      await channels.recall(intent.id);
+    }
+    assert.equal(deletes,1);
+    assert.equal(writes.length,1);
+  }
 });
 
 test("Feishu async status verifies the exact chat and reports read evidence separately without resending",async t=>{
