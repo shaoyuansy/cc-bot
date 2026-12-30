@@ -788,8 +788,8 @@ export class TaskLedger {
       if (next.purpose === "reply" && next.final && next.outcome === "failed" &&
         task.phase === "running" && task.candidateEventId === next.workEventId && task.work?.eventId === next.workEventId && task.review?.accepted === true &&
         !task.interruption && task.sources.some(source => sameSource(source, next.source))) {
-        this.#record(task, { id: "delivery-failure:" + next.id, at: next.at, kind: "interrupted",
-          reason: "delivery-failed", detail: "The channel did not deliver the approved result." });
+        this.#record(task, { id: unavailableDeliveryChannelEventId(next.workEventId ?? next.id), at: next.at, kind: "interrupted",
+          reason: "delivery-failed", detail: "The channel did not deliver the approved result; reuse the verified Work evidence and choose an available route or fallback." });
       }
       if (channelRecorded && next.purpose === "reply" && next.final && next.outcome === "sent" &&
         task.phase === "running" && task.candidateEventId === next.workEventId && task.work?.eventId === next.workEventId && task.review?.accepted === true &&

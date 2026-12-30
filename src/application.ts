@@ -4009,8 +4009,10 @@ export class CCApplication {
     const final=this.ledger.receipt(s.roundId+":delivery");
     const report=this.ledger.receipt(s.roundId+":round-outcome");
     const receipt=final ?? report;
-    const needsFinal=!!final || !!task.review?.finalApproved && !!task.source &&
-      !this.channels.usesPlatformReplies(task.source.channel);
+    // The inbound source alone is not an outward result destination. Only wait
+    // for a final receipt when Work explicitly selected a result route.
+    const needsFinal=!!final || !!task.review?.finalApproved && !!task.work?.resultRequest &&
+      !this.channels.usesPlatformReplies(task.work.resultRequest.source.channel);
     if ((!s.decision.waiting && needsFinal && !final) || receipt && receipt.outcome!=="sent") return;
     const waiting=s.decision.waiting ? s.checkedFollowUp : undefined;
     if ((s.decision.waiting || !(task.review?.accepted===true && task.review.finalApproved===true)) &&
@@ -4286,12 +4288,19 @@ export class CCApplication {
       const receipts = this.ledger.finalReceiptsForWork(workEventId);
       if (missingDeliveryChannel) {
         const delivery = receipts.find(receipt => receipt.id === workEventId + ":delivery");
-        if (delivery && this.channels.store.receipt(delivery.id)) {
+        const observed = delivery && this.channels.store.receipt(delivery.id);
+        if (delivery && observed?.state === "sent") {
           this.ledger.recordReceipt(delivery, true);
           continue;
         }
         const target = task.work?.resultRequest?.source ?? task.source;
         if (!target || !this.channels.hasAdapter(target.channel)) continue;
+        const latest = this.ledger.task(task.id);
+        if (latest) void this.#startWork(latest,
+          "The final delivery did not reach the selected destination. Reuse the verified Work evidence, do not repeat the underlying operation, and choose an available destination or the configured fallback. Return the result through the normal Router route.",
+          undefined, undefined, undefined, undefined, undefined, [], undefined, task.work.progressRequest, [],
+          {workEventId, requirementEventId:latest.requirementEventId});
+        continue;
       }
       const assistance = this.ledger.receipt(workEventId + ":assistance");
       if (assistance) receipts.push(assistance);
@@ -4985,9 +4994,15 @@ export class CCApplication {
     const source = bound ? standalone
       ? this.channels.allowsOutboundConversation(bound.source.channel,bound.source.conversationId) ? bound.source : undefined
       : directTarget?.sequence === bound.sequence ? bound.source : undefined : judged.source;
-    if ((work.replySelection && work.resultRequest?.source.conversationId !== work.replySelection) || (bound && !source) ||
-        (verdict.finalApproved && !bound && judged.source && judged.sources.some(ref => !inConversation(ref,judged.source!)))) {
-      this.ledger.record(task.id, {kind:"interrupted",reason:"delivery-failed",detail:"The selected destination is unavailable. No send attempted."});
+    if ((work.replySelection && work.resultRequest?.source.conversationId !== work.replySelection) || (bound && !source)) {
+      const interruptionId = unavailableDeliveryChannelEventId(work.eventId);
+      const detail = "The selected destination is unavailable. The original Work result is preserved; Lead must choose an available route or fallback.";
+      this.ledger.record(task.id, {id:interruptionId, kind:"interrupted", reason:"delivery-failed", detail});
+      const latest = this.ledger.task(task.id);
+      if (latest) void this.#startWork(latest,
+        "The selected result destination is unavailable. Reuse the verified Work evidence, do not repeat the underlying operation, and choose an available destination or the configured fallback. Return the result through the normal Router route.",
+        undefined, undefined, traceId, undefined, undefined, [], undefined, work.progressRequest, [],
+        {workEventId:work.eventId, requirementEventId:latest.requirementEventId});
       return;
     }
     const progressEntry = (task: Task) => {
@@ -5200,6 +5215,17 @@ export class CCApplication {
         });
       if (!receipt) return;
       if (receipt.state === "sent") this.ledger.finishGoalReviewedDelivery(task.id, work.eventId, receipt.id);
+      else if (receipt.state === "failed") {
+        // A failed final send is a failed delivery fact, not a completed attempt.
+        // Re-enter the original Lead with the verified result so it can choose a
+        // usable route or fallback without repeating the underlying operation.
+        const latest = this.ledger.task(task.id);
+        if (latest?.interruption?.reason === "delivery-failed")
+          void this.#startWork(latest,
+            "The final delivery failed. Reuse the verified Work evidence, do not repeat the underlying operation, and choose an available destination or the configured fallback. Return the result through the normal Router route.",
+            undefined, undefined, traceId, undefined, undefined, [], undefined, work.progressRequest, [],
+            {workEventId:work.eventId, requirementEventId:latest.requirementEventId});
+      }
     } else if (delivery.action === "work" && delivery.instruction) {
       this.#startWork(judged, delivery.instruction, undefined, undefined, traceId,
         undefined, undefined, [], undefined, work.progressRequest, [], {workEventId:work.eventId, requirementEventId: judged.review?.requirementEventId});
