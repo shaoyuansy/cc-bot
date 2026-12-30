@@ -4030,6 +4030,20 @@ export class CCApplication {
     return !!result;
   }
 
+  #continueAutonomousSchedule(task: Task) {
+    if (task.scheduleId !== "autonomous-work") return;
+    const schedule = this.ledger.schedules().find(row => row.id === task.scheduleId);
+    if (!schedule?.enabled) return;
+    this.ledger.saveSchedule({
+      id: schedule.id,
+      instruction: schedule.instruction,
+      checkAt: new Date().toISOString(),
+      enabled: schedule.enabled,
+      recurrence: schedule.recurrence
+    });
+    this.#event("schedule.continue", "Autonomous work completed; Router will evaluate the same idle-work direction now", "router", task.id, undefined, { state: "completed" });
+  }
+
   async #closeQuietly(task:Task) {
     const s=task.settlement;
     if (s?.decision?.kind!=="quiet_close" || task.phase!=="running" || task.requirementEventId!==s.requirement ||
@@ -4051,9 +4065,11 @@ export class CCApplication {
     }
     if (receipt?.outcome === "sent" && goalReviewed(task, s.roundId) && deliveryFulfillsRequest(task, receipt)) {
       this.ledger.finishGoalReviewedDelivery(task.id, s.roundId, receipt.id);
+      this.#continueAutonomousSchedule(task);
       return;
     }
     this.ledger.record(task.id,{kind:"close",reason:s.decision.reason,reportReceiptId:receipt?.id,...(waiting && {waiting})});
+    this.#continueAutonomousSchedule(this.ledger.task(task.id) ?? task);
   }
 
   async #settleConfirmedReply(taskId: string, receiptId: string) {

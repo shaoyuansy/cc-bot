@@ -62,6 +62,7 @@ export interface Task {
   settlement?: LeadSettlement;
   id: string;
   title: string;
+  scheduleId?: string;
   phase: TaskPhase;
   source?: SourceRef;
   sources: SourceRef[];
@@ -106,7 +107,7 @@ export type TaskEvent = (
   | { kind: "add-source"; source: SourceRef; requirement?: true; resultDelivery?: ResultDelivery; responsiblePerson?: Task["responsiblePerson"]; responsibilityOwners?: Task["responsibilityOwners"]; updatedTitle?: string }
   | { kind: "operation-goal"; goal: OperationGoal }
   | { kind: "link-session"; role: SessionRole; sessionId: string }
-  | { kind: "start"; roundId?: string; checkedFollowUp?: RecordedFollowUp }
+  | { kind: "start"; roundId?: string; checkedFollowUp?: RecordedFollowUp; scheduleId?: string }
   | { kind: "estimate"; expectedAt: string; progressOnly?: true }
   | { kind: "commitments"; commitments: ReplyCommitments }
   | { kind: "restore-review-candidate"; workEventId:string; result:string; reviewEvidence?:string; receiptEntry?:string }

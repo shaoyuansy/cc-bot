@@ -403,7 +403,7 @@ export class TaskLedger {
       if (current.phase === "closed" && current.closure?.eventId !== input.closure?.eventId) return;
       const beforeStart = structuredClone(current);
       if (current.phase === "delivered" || current.phase === "closed") this.#record(current, { kind: "resume" });
-      this.#record(current, { kind: "start", roundId });
+      this.#record(current, { kind: "start", roundId, scheduleId: notice.scheduleId });
       this.#acceptSchedule(notice, timestamp());
       return beforeStart;
     });
@@ -1102,6 +1102,7 @@ export class TaskLedger {
       case "start":
         task.settlement=event.roundId ? {roundId:event.roundId,requirement:task.requirementEventId,
           inputSeq:0,attempts:0,state:"open",...(event.checkedFollowUp && {checkedFollowUp:event.checkedFollowUp})} : undefined;
+        if (event.scheduleId) task.scheduleId = event.scheduleId;
         delete task.candidateEventId;
         if (isTerminal(task)) throw new Error("Resume the closed task before starting");
         task.phase = "running";
