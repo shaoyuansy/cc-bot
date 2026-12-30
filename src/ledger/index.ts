@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import type {
   DueNotice, FollowUp, RecordedFollowUp, LedgerEvent, ModelAvailability, Receipt, RecordedReceipt,
-  Schedule, ScheduleSpec, SourceRef, Task, TaskEvent
+  Schedule, ScheduleOccurrence, ScheduleSpec, SourceRef, Task, TaskEvent
 } from "./types.ts";
 
 export type * from "./types.ts";
@@ -99,6 +99,8 @@ export class TaskLedger {
       CREATE INDEX IF NOT EXISTS receipts_task_recent
         ON receipts (json_extract(body, '$.taskId'), json_extract(body, '$.at') DESC);
       CREATE TABLE IF NOT EXISTS schedules (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS schedule_occurrences (id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL, due_at TEXT NOT NULL, triggered_at TEXT NOT NULL, body TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS schedule_occurrences_schedule ON schedule_occurrences (schedule_id, due_at DESC);
       CREATE TABLE IF NOT EXISTS due_acknowledgements (id TEXT PRIMARY KEY, at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS due_suspensions (id TEXT PRIMARY KEY, reason TEXT NOT NULL, at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS model_availability (
@@ -402,6 +404,7 @@ export class TaskLedger {
       const current = this.task(input.id) ?? this.#createTask(input);
       if (current.phase === "closed" && current.closure?.eventId !== input.closure?.eventId) return;
       const beforeStart = structuredClone(current);
+      this.#recordScheduleOccurrence(notice, input.id, "running");
       if (current.phase === "delivered" || current.phase === "closed") this.#record(current, { kind: "resume" });
       this.#record(current, { kind: "start", roundId, scheduleId: notice.scheduleId });
       this.#acceptSchedule(notice, timestamp());
@@ -412,8 +415,10 @@ export class TaskLedger {
   applyScheduledTaskDecision(notice: Extract<DueNotice, { kind: "schedule" }>,
     event: Extract<TaskEvent, { kind: "close" | "follow-up" }>): void {
     this.#transaction(() => {
-      if (!notice.taskId || !this.#pendingScheduleNotice(notice)) return;
-      this.#record(this.#requireTask(notice.taskId), event);
+      if (!this.#pendingScheduleNotice(notice)) return;
+      if (notice.taskId) this.#record(this.#requireTask(notice.taskId), event);
+      this.#recordScheduleOccurrence(notice, notice.taskId, event.kind === "close" ? "completed" : "triggered",
+        event.kind === "close" ? event.reason : undefined);
       this.#acceptSchedule(notice, timestamp());
     });
   }
@@ -887,6 +892,35 @@ export class TaskLedger {
   schedules(): Schedule[] {
     const rows = this.#db.prepare("SELECT body FROM schedules ORDER BY rowid").all() as BodyRow[];
     return rows.map(row => this.#withScheduleAcknowledgement(bodyOf<Schedule>(row)!));
+  }
+
+  scheduleOccurrences(scheduleId: string, limit = 50): ScheduleOccurrence[] {
+    const rows = this.#db.prepare("SELECT body FROM schedule_occurrences WHERE schedule_id=? ORDER BY due_at DESC LIMIT ?")
+      .all(scheduleId, Math.min(Math.max(limit, 1), 200)) as BodyRow[];
+    return rows.map(row => bodyOf<ScheduleOccurrence>(row)!).map(item => {
+      const task = item.taskId ? this.task(item.taskId) : undefined;
+      if (!task) return item;
+      const status = task.phase === "delivered" || task.phase === "closed" ? "completed"
+        : task.interruption ? "failed" : task.phase === "running" ? "running" : item.status;
+      return status === item.status ? item : { ...item, status };
+    });
+  }
+
+  recordScheduleOccurrence(notice: Extract<DueNotice, { kind: "schedule" }>, taskId?: string,
+    status: ScheduleOccurrence["status"] = "triggered", detail?: string): void {
+    this.#transaction(() => this.#recordScheduleOccurrence(notice, taskId, status, detail));
+  }
+
+  #recordScheduleOccurrence(notice: Extract<DueNotice, { kind: "schedule" }>, taskId: string | undefined,
+    status: ScheduleOccurrence["status"], detail?: string): void {
+    const id = "schedule-occurrence:" + notice.scheduleId + ":" + notice.dueAt;
+    const triggeredAt = timestamp();
+    const current = this.#db.prepare("SELECT body FROM schedule_occurrences WHERE id=?").get(id) as BodyRow | undefined;
+    const occurrence: ScheduleOccurrence = { ...(current ? bodyOf<ScheduleOccurrence>(current)! : {
+      id, scheduleId: notice.scheduleId, dueAt: timestamp(notice.dueAt), triggeredAt
+    }), ...(taskId ? { taskId } : {}), status, ...(detail ? { detail } : {}) };
+    this.#db.prepare("INSERT INTO schedule_occurrences (id,schedule_id,due_at,triggered_at,body) VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body")
+      .run(id, notice.scheduleId, occurrence.dueAt, occurrence.triggeredAt, JSON.stringify(occurrence));
   }
 
   nextEstimateDue(at?: string, busy?: (taskId: string) => boolean): EstimateDue | undefined {

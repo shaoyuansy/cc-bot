@@ -13,9 +13,11 @@ export type ScheduleState = 'active' | 'inactive';
 export type WorkOrigin = {kind:'unavailable'} | {kind:'web'|'channel'; id:string; name:string; type?:'chat'|'chat-room'};
 export type WorkRole = 'development'|'verification'|'investigation'|'general';
 export interface ScheduledTask {
-  id: string; title: string; state: ScheduleState; kind: string; scheduledAt: string; scheduleSummary: string;
+  id: string; title: string; state: ScheduleState; kind: string; scheduledAt: string; scheduleSummary: string; lastTriggeredAt?: string;
   delivery?: {mode:'silent'|'origin'|'router'; origin?:WorkOrigin};
 }
+export type ScheduleOccurrenceStatus = 'triggered'|'running'|'completed'|'failed'|'skipped';
+export interface ScheduleOccurrence { id:string; scheduleId:string; dueAt:string; triggeredAt:string; taskId?:string; status:ScheduleOccurrenceStatus; detail?:string; }
 export interface TimelineEvent { id?: string; at?: string; createdAt?: string; startedAt?: string; kind?: string; type?: string; state?: string; status?: string; summary?: string; label?: string; description?: string }
 export interface TimelineTrack { events?: TimelineEvent[]; segments?: TimelineEvent[]; milestones?: TimelineEvent[] }
 export interface TaskBlocker { kind: 'execution' | 'operation' | 'legacy' | 'session'; id: string; title: string; status: string | null; toolName?: string; drained?: boolean; recovering?: boolean }

@@ -115,6 +115,12 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
       }
       if(mode==="stale-follow-up" && last.includes("Ledger notice"))
         return answer("stale-follow-up",timer(new Date(Date.now()-1000).toISOString()));
+      if(mode==="stale-follow-up" && last.includes("previous settlement output was rejected because its follow-up checkAt was not strictly in the future")) {
+        repairs++;
+        assert.match(last,/Current time:/);
+        assert.match(sys,/Compute every new checkAt from the Current time in this turn/i);
+        return answer("stale-follow-up-correction",timer(new Date(Date.now()+120000).toISOString()));
+      }
       if (mode==="ordinary-reply") {
         if (last.includes("Ledger notice")) {
           assert.match(last,/no confirmed, independently approved final delivery for this round/i);
@@ -384,15 +390,12 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
           await app.patrol(at);
           await app.waitForWork();
           const current=row()!;
-          assert.equal(current.settlement?.rejection,"Invalid follow-up or checkAt is not in the future.");
-          const attempts=current.settlement?.attempts;
-          assert.equal(current.settlement?.state,"open");
-          assert.equal(current.interruption?.reason,"unreviewed-result");
-          assert.equal(current.followUp,undefined);
-          app.dispatchPatrol(new Date().toISOString());
-          await app.waitForWork();
-          assert.equal(row()?.settlement?.attempts,attempts);
-          assert.equal(row()?.interruption?.reason,"unreviewed-result");
+          assert.equal(current.settlement?.rejection,undefined);
+          assert.equal(current.settlement?.state,"passed");
+          assert.equal(current.interruption,undefined);
+          assert.equal(current.followUp?.plan.kind,"time");
+          assert.ok(Date.parse(current.followUp!.plan.checkAt)>Date.now());
+          assert.equal(repairs,1);
           assert.equal(row()?.phase,"running");
           return;
         }

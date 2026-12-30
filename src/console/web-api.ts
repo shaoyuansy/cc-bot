@@ -390,12 +390,16 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         items: items.map(x => ({ id: String(x.sequence), title: x.message.text.slice(0, 200), kind: "message",
           status: x.handedOffAt ? "processing" : "waiting", createdAt: new Date(x.receivedAt).toISOString() })) });
     }
+    const scheduleOccurrencePath = /^\/schedules\/([^/]+)\/occurrences$/.exec(path);
+    if (get && scheduleOccurrencePath) {
+      return ok({ items: ledger.scheduleOccurrences(decodeURIComponent(scheduleOccurrencePath[1]!), number(query.get("limit"), 50)) });
+    }
     if (get && path === "/schedules") {
       const state = query.get("state");
       const rows = ledger.schedules().filter(x => !state || (x.enabled && !x.acknowledgedAt ? "active" : "inactive") === state)
         .map(x => ({ id: x.id, title: x.instruction, state: x.enabled && !x.acknowledgedAt ? "active" : "inactive",
           kind: x.recurrence?.kind ?? "once", scheduledAt: x.checkAt,
-          scheduleSummary: scheduleSummary(x.recurrence) }));
+          scheduleSummary: scheduleSummary(x.recurrence), ...(x.lastTriggeredAt ? { lastTriggeredAt: x.lastTriggeredAt } : {}) }));
       return ok(page(rows, Math.min(offset, Math.floor(Math.max(rows.length - 1, 0) / limit) * limit), limit));
     }
     if (get && path === "/channels") return ok({ items: await listChannels() });

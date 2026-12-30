@@ -488,7 +488,7 @@ const workGuide = [
   "After analyzing the work in the current round, first update the current task record when the evidence changed its state, blocker, completed items, owner or next step. This private task update is independent of outward communication. " + blockedStageUpdateGuide + " Otherwise use your judgment about useful updates, honoring requested or promised updates, new actionable needs and final delivery.",
   "You own the task from the current request through a verified outcome. Decide what to advance now and what genuinely needs to wait. For complex or multi-person collaboration, keep TODOs in the available SDK task tools or TASK.md when useful: unresolved dependencies, who owes what, the original business requester and feedback still owed, and what to do when a reply arrives. Update them as facts change; choose the level of detail yourself.",
   "Ground your decisions in what is available in this session: configured tools and skills, task history, authorized evidence, and teammates. Use the runtime index only when you need to locate information. A limit of one tool or route does not establish that other authorized routes are unavailable; verify before declaring a blocker.",
-  "If a route does not work, use the error and current evidence to choose another permitted route or advance independent work. Reuse what is already verified. When only someone else can remove the blocker, ask the person who can act for the smallest missing input and retain responsibility for continuing. Never make the current Lead, Work Thread or Router itself the assignee of a wait; a self-wait is not an external dependency. Continue the work or record the real missing external owner.",
+  "If a route does not work, treat that route as failed rather than treating the objective as blocked: use the error and current evidence to choose another permitted route, source, installer, mirror, local cache or host capability, and continue from the original goal. For installation or configuration work, one failed download or package source is not by itself a blocker; first try the other available ways to obtain and verify the same artifact, and verify whether the target host or user environment is reachable. If the task requires persistence across process, Pod or image updates, inspect existing software first and use the configured persistent tool volume and its environment manifest; never treat a package installed only in the container writable layer or the current process PATH as a durable result. Reuse what is already verified. When only someone else can remove the blocker, ask the person who can act for the smallest missing input and retain responsibility for continuing. Never make the current Lead, Work Thread or Router itself the assignee of a wait; a self-wait is not an external dependency. Continue the work or record the real missing external owner.",
   "Use the channel's latest message lifecycle when reasoning: a participant recall removes the earlier text from current facts, and a participant edit makes the latest revision authoritative. Do not carry recalled or superseded content into the task. For a Bot correction, locate the original through the recorded delivery receipt and channel history even when the reply quote no longer resolves; after a confirmed self-recall, keep the old receipt marked recalled before deciding whether to resend.",
   "Verify the result yourself first and keep useful supporting evidence. Send ordinary replies and assistance directly to Router. A native SendMessage to Router is an internal session handoff, not external channel delivery: describe it as an internal return, never as a user-facing send or delivery, and do not wait for an external receipt unless the task has an explicit outward result destination. Goal Review judges the actual goal, result and evidence for completion or closure, not wording. Use specialized Review for authorization or sensitive operations only. Put the requester-facing result above any private evidence markers.",
   "For a query, record scope, response status and useful fields as private evidence. Put only the facts that answer the requester in the outward result. An environment probe is not proof of execution. Distinguish an empty result from an unattempted check. Do not ask the requester to run a command you can run.",
@@ -1473,6 +1473,7 @@ export class CCApplication {
 
   async #applyPatrol(notice: DueNotice, at?: string): Promise<DueNotice | undefined> {
     if (!this.#available()) return;
+    if (notice.kind === "schedule") this.ledger.recordScheduleOccurrence(notice, notice.taskId, "triggered");
     if (notice.kind === "schedule" && notice.scheduleId === "watch-self-check") {
       await this.#runWatch(notice);
       return notice;
@@ -3318,7 +3319,7 @@ export class CCApplication {
     if (!verdict.current || stillCurrent && !stillCurrent()) return false;
     this.ledger.record(task.id,{kind:"link-session",role:"goal-review",sessionId:verdict.sessionId});
     this.ledger.record(task.id, {kind:"review",role:"goal-review",completionOnly:true,
-      sessionId:verdict.sessionId,workEventId:work.eventId,requirements,accepted:verdict.accepted,
+      sessionId:verdict.sessionId,workEventId:work.eventId,requirementEventId:task.requirementEventId,requirements,accepted:verdict.accepted,
       finalApproved:verdict.accepted,reason:verdict.reason});
     if (!verdict.accepted) {
       this.ledger.record(task.id, {
@@ -4124,18 +4125,23 @@ export class CCApplication {
       }
       if (!claim?.claimed) return;
       const assistanceReceipts = this.ledger.assistanceReceipts(taskId).map(receipt => this.#receiptEvidence(receipt));
+      const currentGoalReview = goalReviewFor(task, round);
       const result=await this.#role("work",{
         task:taskId,objective:"Lead settlement",message:"Ledger notice",
         currentFacts:["The stop check did not pass. Apply the settlement requirements and supply what is missing; do not repeat any send.",
           "Current external commitments and internal check: "+JSON.stringify({expectedAt:task.expectedAt,checkInAt:task.checkInAt}),
           s.decision ? "Unconfirmed decision: "+JSON.stringify(s.decision) : "No valid settlement decision and plan on record.",
+          ...(currentGoalReview ? ["Goal Review verdict for this exact Work round: "+JSON.stringify({accepted:currentGoalReview.accepted,finalApproved:currentGoalReview.finalApproved,reason:currentGoalReview.reason}),
+            ...(currentGoalReview.accepted && currentGoalReview.finalApproved===false
+              ? ["Goal Review accepted the evidence as useful but did not approve completion. Do not return complete or quiet_close for this round; continue the missing evidence, record a genuine dependency, or state the remaining gap truthfully."] : [])] : []),
           ...(endingFinding ? [endingFinding] : claim.rejection ? [claim.rejection] : s.decision?.kind==="complete" ? [
             "The ledger has no confirmed, independently approved final delivery for this round. An ordinary reply receipt or a receipt from an earlier round does not satisfy this check."
           ] : []),
           ...(s.checkedFollowUp ? ["Checked follow-up: "+JSON.stringify(s.checkedFollowUp)] : []),
           "Recorded assistance receipts for this task (only these IDs may be used as person receiptId): " + JSON.stringify(assistanceReceipts),
           "A native SendMessage or peer receipt is not an assistance receiptId.",
-          "No active follow-up. Current time: "+new Date().toISOString()]
+          "No active follow-up. Current time: "+new Date().toISOString(),
+          "Any new follow-up checkAt must be recomputed from this current time, use an explicit timezone, and be strictly later; never reuse the previous checkAt."]
       },{taskId,traceId:claim.claimed,ledgerReminder:true,resume:s.sessionId,readOnlyProgress:true,
         schema:settlementSchema,guidance:settlementGuide}).catch(error=>{
           // SDK 内部重试耗尽只结束当前一次补做，不把断网或限额当作业务失败。
@@ -4152,7 +4158,8 @@ export class CCApplication {
         const invalidDecision = latestSettlement?.rejection === "Invalid decision or missing follow_up plan. Check kind, required fields and checkAt with timezone.";
         const invalidAssistanceReceipt = latestSettlement?.rejection === "receiptId is not a recorded assistance receipt for this task." ||
           latestSettlement?.rejection === "receiptId is not an assistance receipt for this task.";
-        if ((invalidDecision || invalidAssistanceReceipt) && latest?.phase === "running" && latestSettlement?.state === "open" && latestSettlement.sessionId) {
+        const invalidFutureFollowUp = latestSettlement?.rejection === "Invalid follow-up or checkAt is not in the future.";
+        if ((invalidDecision || invalidAssistanceReceipt || invalidFutureFollowUp) && latest?.phase === "running" && latestSettlement?.state === "open" && latestSettlement.sessionId) {
           // A blocked/awaiting result without its required follow-up plan is a
           // recoverable protocol error. Ask the same Lead session to correct
           // the settlement immediately, rather than leaving an open round with
@@ -4160,14 +4167,17 @@ export class CCApplication {
           const correction = await this.#role("work", {
             task: taskId,
             objective: "Correct the rejected Lead settlement",
-            message: "The previous settlement output was rejected because it omitted the required update.follow_up.plan. Return one corrected StructuredOutput now. Preserve the actual blocked reason, and include update {action:'follow_up', plan:{kind:'person', receiptId, assignee, nextStep, checkAt}} whenever an external person, authorization, channel or result is still required. Do not return a plain blocked decision, and do not use quiet_close to bypass an unresolved dependency.",
+            message: invalidFutureFollowUp
+              ? "The previous settlement output was rejected because its follow-up checkAt was not strictly in the future. Return one corrected StructuredOutput now. Preserve the actual blocked reason and the same dependency, but choose a concrete checkAt after the current time shown below, with an explicit timezone. Do not close or restart the underlying operation just to repair the timestamp."
+              : "The previous settlement output was rejected because it omitted the required update.follow_up.plan. Return one corrected StructuredOutput now. Preserve the actual blocked reason, and include update {action:'follow_up', plan:{kind:'person', receiptId, assignee, nextStep, checkAt}} whenever an external person, authorization, channel or result is still required. Do not return a plain blocked decision, and do not use quiet_close to bypass an unresolved dependency.",
             currentFacts: [
               "Rejected settlement: " + (latestSettlement.rejection ?? "Invalid decision"),
               "Previous output: " + JSON.stringify(result.output),
-              "Current task remains running; no valid assistance disposition has been recorded.",
+              "Current task remains running; no valid settlement disposition has been recorded.",
               "Only use a receiptId from the recorded assistance receipts below; never use an internal SendMessage or peer receipt ID.",
               "Recorded assistance receipts: " + JSON.stringify(this.ledger.assistanceReceipts(taskId).map(receipt => this.#receiptEvidence(receipt))),
-              "Use the existing assistance path and a real future checkAt."
+              "Use the existing assistance path and a real future checkAt.",
+              "Current time: " + new Date().toISOString()
             ]
           }, {
             taskId,
@@ -4176,7 +4186,7 @@ export class CCApplication {
             resume: latestSettlement.sessionId,
             readOnlyProgress: true,
             schema: settlementSchema,
-            guidance: settlementGuide + " This is a correction of a rejected settlement. Do not omit update for a blocked decision. Only use a receiptId from the recorded assistance receipts; never use an internal SendMessage ID."
+            guidance: settlementGuide + " This is a correction of a rejected settlement. Recompute checkAt from the current time instead of copying the rejected timestamp. Do not omit update for a blocked decision. Only use a receiptId from the recorded assistance receipts; never use an internal SendMessage ID."
           });
           if (correction && correction.sessionId !== latestSettlement.sessionId) throw new RoleRunError("settlement-session-mismatch");
           const corrected = correction
@@ -4219,6 +4229,20 @@ export class CCApplication {
   }
 
   #recoverSettlements(at?:string) {
+    // Goal Review can accept the evidence while withholding final approval.
+    // That is an interim verdict, not a terminal state: the original Lead
+    // must wake in both resident and one-shot runtimes to continue the saved
+    // round. Previously this recovery lived only behind the one-shot return,
+    // so the resident UAT service left an open settlement ownerless forever.
+    for (const task of this.ledger.openSettlements()) {
+      const s=task.settlement;
+      const review=s && goalReviewFor(task,s.roundId);
+      const legacyInterimReview=s && task.review?.role==="goal-review" &&
+        task.review.workEventId===s.roundId && task.review.finalApproved===false;
+      if (!s || s.state!=="open" || task.phase!=="running" || task.followUp || task.interruption ||
+          !(review?.finalApproved===false || legacyInterimReview) || this.#inFlight.has(task.id)) continue;
+      this.#trackWork(task.id,()=>this.#settleLead(task.id,s.roundId),true);
+    }
     if (this.#options.run) return;
     const now=at ? Date.parse(at) : Date.now();
     for (const task of this.ledger.openSettlements()) {
@@ -4926,7 +4950,7 @@ export class CCApplication {
           ? operationCheckpoint({ ...verdict.verifiedOperation, stage:"verified", nextOwner:"none" }, work.toolReceipts ?? []) : undefined;
         const reviewed = { kind: "review" as const, role:reviewRole, sessionId: review.sessionId, accepted: verdict.accepted,
           reason: verdict.reason, artifact: verdict.accepted ? verdict.artifact : undefined, workEventId: work.eventId,
-          requirements,
+          requirementEventId: current.requirementEventId, requirements,
           authorizationHandoffApproved: challengeCanBeApproved ? verdict.authorizationHandoffApproved === true && verdict.accepted === true : undefined,
           verification,
           finalApproved: verdict.accepted ? verdict.finalApproved : undefined,

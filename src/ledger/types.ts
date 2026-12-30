@@ -112,7 +112,7 @@ export type TaskEvent = (
   | { kind: "commitments"; commitments: ReplyCommitments }
   | { kind: "restore-review-candidate"; workEventId:string; result:string; reviewEvidence?:string; receiptEntry?:string }
   | { kind: "work-complete"; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; correction?: { receiptId: string; replacement?: string }; leadVerification?: string; reviewEvidence?: string; reviewOwner?: "lead"; memoryEvidence?: WorkMemoryEvidence; toolReceipts?: WorkToolReceipt[]; operation?: OperationCheckpoint; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; resultRequest?: WorkProgressRequest; responseRequest?: WorkProgressRequest; deliveryTarget?: DeliveryTarget; operationInputSequence?: number; verificationReceiptId?: string; replySelection?: string; transcriptEntryId?: string }
-  | { kind: "review"; sessionId: string; role?: "review" | "goal-review"; completionOnly?: true; accepted: boolean; reason?: string; artifact?: WorkArtifact; workEventId?: string; requirements?: string; finalApproved?: boolean; authorizationHandoffApproved?: boolean; requesterReply?: string; verification?: OperationCheckpoint }
+  | { kind: "review"; sessionId: string; role?: "review" | "goal-review"; completionOnly?: true; accepted: boolean; reason?: string; artifact?: WorkArtifact; workEventId?: string; requirementEventId?: string; requirements?: string; finalApproved?: boolean; authorizationHandoffApproved?: boolean; requesterReply?: string; verification?: OperationCheckpoint }
   | { kind: "lead-verified"; sessionId: string; workEventId: string; requirements?: string }
   | ({ kind: "review-disposition" } & NonNullable<Task["reviewDisposition"]>)
   | { kind: "interrupted"; sessionId?: string; reason: InterruptionReason; detail?: string; unsentAssignment?: UnsentLeadAssignment }
@@ -192,6 +192,17 @@ export interface ScheduleSpec {
 
 export type Schedule = Omit<ScheduleSpec, "enabled" | "taskId" | "recurrence">
   & { taskId?: string; recurrence?: ScheduleRecurrence; enabled: boolean; revision: string; updatedAt: string; acknowledgedAt?: string; lastTriggeredAt?: string };
+
+export type ScheduleOccurrenceStatus = "triggered" | "running" | "completed" | "failed" | "skipped";
+export interface ScheduleOccurrence {
+  id: string;
+  scheduleId: string;
+  dueAt: string;
+  triggeredAt: string;
+  taskId?: string;
+  status: ScheduleOccurrenceStatus;
+  detail?: string;
+}
 
 export type DueNotice = { id: string; dueAt: string } & (
   | ({ kind: "follow-up"; taskId: string; plan: RecordedFollowUp } & (
