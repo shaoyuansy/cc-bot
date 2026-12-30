@@ -530,8 +530,18 @@ export class FeishuChannel implements ChannelAdapter {
 
   async recall(receipt: DeliveryReceipt): Promise<DeliveryReceipt> {
     if (receipt.state !== "sent" || !receipt.messageId || !this.matches(receipt.channel,receipt.conversationId) || !this.allowsOutboundConversation(receipt.conversationId)) return receipt;
-    await this.#json(`/im/v1/messages/${encodeURIComponent(receipt.messageId)}`, { method: "DELETE" }, receipt.conversationId);
-    return { ...receipt, state: "recalled" };
+    try {
+      await this.#json(`/im/v1/messages/${encodeURIComponent(receipt.messageId)}`, { method: "DELETE" }, receipt.conversationId);
+      return { ...receipt, state: "recalled" };
+    } catch (error) {
+      // Keep the original send receipt. Never persist arbitrary provider diagnostics.
+      if (!(error instanceof FeishuError) || error.status !== 400 || error.code === undefined) throw error;
+      const { code } = error;
+      const reason = code === 230009 ? "已超过撤回时限"
+        : code === 230026 || code === 230027 ? "没有撤回权限" : undefined;
+      if (!reason) throw error;
+      return { ...receipt, recallFailure: { code, reason } };
+    }
   }
 
   async #expand(message: InboundMessage, signal: AbortSignal) {

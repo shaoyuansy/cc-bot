@@ -370,7 +370,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
 
 function FeishuDeliveries({conversationId}: {conversationId:string}) {
   const labels = {sent:'飞书已受理', pending:'待确认', unknown:'结果未知', failed:'发送失败', recalled:'已撤回', 'recall-unknown':'撤回结果未知'};
-  type Receipt = {id:string; state:keyof typeof labels; preview?:string; messageId?:string; verified?:boolean; readers?:number};
+  type Receipt = {id:string; state:keyof typeof labels; recallFailure?:{code:number;reason:string}; preview?:string; messageId?:string; verified?:boolean; readers?:number};
   const [rows,setRows] = useState<Receipt[]>();
   const [busy,setBusy] = useState(false);
   const [failed,setFailed] = useState(false);
@@ -381,7 +381,7 @@ function FeishuDeliveries({conversationId}: {conversationId:string}) {
     try {
       const result = await api<{items:Receipt[]} | Receipt>('/channels/feishu/deliveries/query',{method:'POST',body:{conversationId,id}});
       if ('items' in result) setRows(result.items);
-      else setRows(previous => previous?.map(row => row.id === id ? {...row,readers:undefined,verified:false,...result} : row));
+      else setRows(previous => previous?.map(row => row.id === id ? {...row,readers:undefined,verified:false,recallFailure:undefined,...result} : row));
     } catch { setFailed(true); }
     finally { setBusy(false); }
   };
@@ -395,6 +395,7 @@ function FeishuDeliveries({conversationId}: {conversationId:string}) {
       <span>{labels[row.state]}{row.state === 'sent' && row.verified !== undefined &&
         (!row.verified ? ' · 暂无法核实' : row.readers === undefined ? ' · 已读信息不可用' :
           row.readers ? ' · ' + row.readers + ' 人已读' : ' · 暂无已读记录')}</span>
+      {row.state === 'sent' && row.recallFailure && <span>撤回失败 · {row.recallFailure.reason}（{row.recallFailure.code}）</span>}
       {row.state === 'unknown' && !row.messageId && <span>缺少消息 ID，无法向飞书核实</span>}
       {row.messageId && ['sent','pending','unknown','recall-unknown'].includes(row.state) &&
         <Button variant="secondary" disabled={busy} onClick={() => refresh(row.id)}>查询状态</Button>}

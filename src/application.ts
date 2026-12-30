@@ -2875,6 +2875,8 @@ export class CCApplication {
     const local = target && inConversation(target, source) ? target : undefined;
     const taskId = (local && this.ledger.receipt(local.id)?.taskId) ?? correction.taskId;
     const awaitingSend = local?.providerId && (local.state === "pending" || local.state === "unknown");
+    // A recovered correction must not replay an already rejected recall.
+    if (local?.recallFailure && store.correction(entry.sequence)) return true;
     if (awaitingSend || local?.state === "sent" || local?.state === "recalled") store.saveCorrection(entry.sequence, correction);
     if (awaitingSend) {
       store.acknowledge([entry.sequence], true);
@@ -2882,8 +2884,10 @@ export class CCApplication {
     }
     const recalled = local?.state === "sent" ? await this.channels.recall(local.id) : local;
     const confirmed = recalled?.state === "recalled";
-    this.#event("channel.recall", confirmed ? "Channel confirmed recall" : "Channel did not confirm recall", "router", taskId,
-      undefined, { id: traceId + (confirmed ? ":recall:confirmed" : ":recall"), traceId });
+    const failure = recalled?.recallFailure;
+    this.#event("channel.recall", confirmed ? "Channel confirmed recall" : failure ? "Channel rejected recall" : "Channel did not confirm recall", "router", taskId,
+      undefined, { id: traceId + (confirmed ? ":recall:confirmed" : ":recall"), traceId,
+        ...(failure && { state: "failed", code: String(failure.code) }) });
     if (!original()) return true;
     const replacement = correction.replacement?.trim();
     if (recalled?.state === "recall-unknown") {
@@ -3057,7 +3061,7 @@ export class CCApplication {
       ...(text === undefined ? [] : this.channels.store.outbound(channel, conversationId, { text }))
     ];
     return [...new Map(receipts.map(receipt => [receipt.id, receipt])).values()].map(receipt => "Bot send in this conversation: " +
-      JSON.stringify({ receiptId: receipt.id, messageId: receipt.messageId, state: receipt.state, text: receipt.sentText?.slice(0, 600) }));
+      JSON.stringify({ receiptId: receipt.id, messageId: receipt.messageId, state: receipt.state, recallFailure: receipt.recallFailure, text: receipt.sentText?.slice(0, 600) }));
   }
 
   async #dispatchBatchWork(workBatch: ReadonlyMap<string, QueuedBatchWork>) {
@@ -3171,11 +3175,12 @@ export class CCApplication {
   }
 
   #receiptEvidence(receipt: RecordedReceipt) {
-    const channelState = this.channels.store.receipt(receipt.id)?.state;
+    const channel = this.channels.store.receipt(receipt.id);
+    const channelState = channel?.state;
     const outcome = channelState === "unknown" || channelState === "recall-unknown" ? "unknown"
       : receipt.outcome === "unknown" ? channelState ?? "not-confirmed" : receipt.outcome;
     return { id: receipt.id, purpose: receipt.purpose, source:receipt.source, outcome, at: receipt.at, final: receipt.final,
-      messageId: receipt.messageId, workEventId: receipt.workEventId, fileAttached: receipt.fileAttached, channelState };
+      messageId: receipt.messageId, workEventId: receipt.workEventId, fileAttached: receipt.fileAttached, channelState, recallFailure: channel?.recallFailure };
   }
 
 

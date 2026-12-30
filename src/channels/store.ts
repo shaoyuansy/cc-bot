@@ -208,7 +208,7 @@ export class ChannelStore {
             OR (json_extract(body, '$.conversationType') = 'chat' AND ? = 'chat-room'))`)
         .run(message.conversationType, channel, conversationId, messageId, kind, revision, message.conversationType);
     }
-    if (kind === "recall") this.#db.prepare("UPDATE channel_receipt SET body = json_set(body, '$.state', 'recalled') " +
+    if (kind === "recall") this.#db.prepare("UPDATE channel_receipt SET body = json_set(json_remove(body, '$.recallFailure'), '$.state', 'recalled') " +
       "WHERE json_extract(body, '$.channel') = ? AND json_extract(body, '$.conversationId') = ? " +
       "AND json_extract(body, '$.messageId') = ? AND json_extract(body, '$.state') IN ('sent', 'recall-unknown')")
       .run(channel, conversationId, messageId);

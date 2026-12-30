@@ -103,6 +103,8 @@ export interface DeliveryReceipt extends Destination {
   messageId?: string;
   replySourceId?: string;
   sentText?: string;
+  /** The send succeeded, but the provider explicitly rejected a later recall. */
+  recallFailure?: { code: number; reason: string };
   echoCheckUntil?: number;
   submittedAt?: number;
   returnedAt?: number;
