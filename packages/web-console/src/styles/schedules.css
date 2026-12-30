@@ -79,25 +79,26 @@
 .schedule-list-card > .pagination { margin: 0; padding: 13px 18px; border-top: 1px solid var(--board-border); }
 .schedule-row.selected { background: var(--board-primary-soft); }
 .schedule-rail-slot { display: flex; min-height: 0; }
-.schedule-history-card { width: 100%; min-width: 0; min-height: 240px; height: 100%; overflow: hidden; border: 1px solid var(--board-border); border-radius: 14px; background: var(--board-bg); box-shadow: 0 8px 24px rgb(15 23 42 / 6%); display: flex; flex-direction: column; }
+.schedule-history-card { width: 100%; min-width: 0; min-height: 240px; height: 100%; overflow: hidden; border: 1px solid var(--workspace-rule); border-radius: 14px; background: var(--workspace-paper); box-shadow: 0 8px 24px rgb(30 36 51 / 8%); display: flex; flex-direction: column; }
 .schedule-history-placeholder { min-height: 240px; padding: 28px 24px; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 9px; color: var(--board-muted); }
 .schedule-history-placeholder svg { color: var(--board-info); }
 .schedule-history-placeholder strong { color: var(--board-text); font-size: 15px; }
 .schedule-history-placeholder span { max-width: 230px; font-size: 12px; line-height: 1.6; }
-.schedule-history-card-header { display: flex; justify-content: space-between; gap: 14px; padding: 18px 18px 15px; border-bottom: 1px solid var(--board-border); min-width: 0; }
+.schedule-history-card-header { display: flex; justify-content: space-between; gap: 14px; padding: 18px 18px 15px; border-bottom: 1px solid var(--workspace-rule); background: var(--workspace-chrome); min-width: 0; }
 .schedule-history-card-header > div { min-width: 0; }
 .schedule-history-card-header h2 { margin: 0; color: var(--board-text); font-size: 15px; line-height: 1.45; font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .schedule-history-card-body { min-height: 0; flex: 1; overflow-y: auto; padding: 16px 18px 20px; }
 .schedule-drawer-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 16px; }
-.schedule-drawer-stats span { min-width: 0; padding: 9px 8px; border-radius: 9px; background: var(--board-panel); }
+.schedule-drawer-stats span { min-width: 0; padding: 9px 8px; border: 1px solid var(--workspace-rule); border-radius: 9px; background: var(--workspace-chrome); }
 .schedule-drawer-stats strong { display: block; color: var(--board-text); font-size: 16px; line-height: 1.1; font-variant-numeric: tabular-nums; }
 .schedule-drawer-stats strong.success { color: var(--board-success); }
 .schedule-drawer-stats strong.danger { color: var(--board-danger); }
 .schedule-drawer-stats small { display: block; margin-top: 4px; color: var(--board-muted); font-size: 10px; }
-.schedule-occurrence-summary { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .7fr); gap: 4px 10px; margin-top: 6px; color: var(--board-muted); font-size: 11px; line-height: 1.45; }
-.schedule-occurrence-summary span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.schedule-occurrence-summary span:first-child { grid-column: 1 / -1; }
-.schedule-occurrence-summary b { color: var(--board-text); font-weight: 500; font-variant-numeric: tabular-nums; }
+.schedule-occurrence-facts { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .8fr); gap: 6px; margin-top: 8px; }
+.schedule-occurrence-facts > div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; padding: 6px 8px; border-radius: 7px; background: var(--workspace-chrome); }
+.schedule-occurrence-facts > div:first-child { grid-column: 1 / -1; }
+.schedule-occurrence-facts span { flex: 0 0 auto; color: var(--board-muted); font-size: 10px; }
+.schedule-occurrence-facts b { min-width: 0; overflow: hidden; color: var(--board-text); font-size: 11px; font-weight: 550; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
 @media (min-width: 900px) {
   .schedule-rail-slot { flex: 0 0 auto; width: 0; margin-inline-start: 0; overflow: clip; transition: width 220ms cubic-bezier(.22,.72,.25,1), margin-inline-start 220ms cubic-bezier(.22,.72,.25,1); }
   .schedule-rail-slot:has(> .schedule-history-card) { width: clamp(300px, 23vw, 380px); margin-inline-start: 12px; }

@@ -1,6 +1,6 @@
 import { createPortal } from 'react-dom';
 import { useEffect, useState } from 'react';
-import { RiCalendarScheduleLine, RiCloseLine, RiHistoryLine } from '@remixicon/react';
+import { RiCalendarScheduleLine, RiHistoryLine } from '@remixicon/react';
 import { ApiError, type Page, type ScheduledTask, type ScheduleOccurrence, type ScheduleState } from './api';
 import { dateTime, navigate, useResource } from './hooks';
 import { EmptyState } from './components/BoardPrimitives';
@@ -62,11 +62,11 @@ export default function SchedulesPage({ route, railTarget }: { route: URL; railT
       </div>
       {selectedSchedule && railTarget && createPortal(<aside className="schedule-history-card has-selection" aria-label="schedule execution history">
         <>
-          <header className="schedule-history-card-header"><div><p className="schedule-drawer-kicker">定时任务执行记录</p><h2 tabIndex={0} title={selectedSchedule.title} aria-label={selectedSchedule.title}>{selectedSchedule.title}</h2><p className="schedule-drawer-next">{selectedSchedule.state === 'active' ? `下次触发 ${scheduleDateTime(selectedSchedule.scheduledAt)}` : '任务已停用'}</p></div><button type="button" className="schedule-drawer-close" aria-label="关闭执行记录" onClick={() => setSelectedSchedule(null)}><RiCloseLine size={18} /></button></header>
+          <header className="schedule-history-card-header"><div><p className="schedule-drawer-kicker">定时任务执行记录</p><h2 tabIndex={0} title={selectedSchedule.title} aria-label={selectedSchedule.title}>{selectedSchedule.title}</h2><p className="schedule-drawer-next">{selectedSchedule.state === 'active' ? `下次触发 ${scheduleDateTime(selectedSchedule.scheduledAt)}` : '任务已停用'}</p></div></header>
           <div className="schedule-history-card-body" aria-busy={occurrences.loading}>
             {occurrences.loading && !occurrences.data ? <Loading>正在加载执行记录</Loading> : occurrences.error && !occurrences.data ? <Notice error={occurrences.error} onRetry={occurrences.refresh} /> : !occurrences.data?.items.length ? <EmptyState title="暂无执行记录" /> : <>
               <div className="schedule-drawer-stats" aria-label="执行统计"><span><strong>{occurrenceItems.length}</strong><small>次触发</small></span><span><strong className="success">{completedCount}</strong><small>已完成</small></span><span><strong className={failedCount ? 'danger' : ''}>{failedCount}</strong><small>失败</small></span></div>
-              <ol className="schedule-occurrence-list">{occurrenceItems.map(item => <li key={item.id} className="schedule-occurrence"><span className={`schedule-occurrence-dot ${item.status}`} aria-hidden="true" /><div className="schedule-occurrence-content"><div className="schedule-occurrence-head"><time dateTime={item.triggeredAt}>{dateTime(item.triggeredAt, true, false)}</time><span className={`schedule-occurrence-status ${item.status}`}>{occurrenceStatusLabel[item.status]}</span></div><div className="schedule-occurrence-summary"><span>计划 <b>{dateTime(item.dueAt, true, false)}</b></span><span>类型 <b>定时</b></span><span>任务 <b>{item.taskId ? item.taskId.slice(0, 8) : '未创建'}</b></span></div>{item.detail && <p className="schedule-occurrence-detail" title={item.detail}>{item.detail}</p>}</div></li>)}</ol>
+              <ol className="schedule-occurrence-list">{occurrenceItems.map(item => <li key={item.id} className="schedule-occurrence"><span className={`schedule-occurrence-dot ${item.status}`} aria-hidden="true" /><div className="schedule-occurrence-content"><div className="schedule-occurrence-head"><time dateTime={item.triggeredAt}>{dateTime(item.triggeredAt, true, false)}</time><span className={`schedule-occurrence-status ${item.status}`}>{occurrenceStatusLabel[item.status]}</span></div><div className="schedule-occurrence-facts"><div><span>计划</span><b>{dateTime(item.dueAt, true, false)}</b></div><div><span>类型</span><b>定时</b></div><div><span>任务</span><b>{item.taskId ? item.taskId.slice(0, 8) : '未创建'}</b></div></div>{item.detail && <p className="schedule-occurrence-detail" title={item.detail}>{item.detail}</p>}</div></li>)}</ol>
             </>}
           </div>
         </>
@@ -74,3 +74,4 @@ export default function SchedulesPage({ route, railTarget }: { route: URL; railT
     </div>
   </div>;
 }
+
