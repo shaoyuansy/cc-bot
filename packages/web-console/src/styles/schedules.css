@@ -9,6 +9,9 @@
 .schedule-history-heading { width: 10%; }
 .schedule-table td:is(:nth-child(3), :nth-child(4)) { white-space: normal; }
 .schedule-title { flex: 1 1 auto; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; text-overflow: ellipsis; color: var(--board-text); font-size: 13px; font-weight: 500; line-height: 1.7; overflow-wrap: anywhere; align-self: center; cursor: help; }
+.schedule-name .task-name { position: relative; }
+.schedule-name .task-name::after { content: attr(data-tooltip); position: absolute; z-index: 30; left: 0; bottom: calc(100% + 8px); width: max-content; max-width: min(520px, calc(100vw - 40px)); padding: 8px 10px; border: 1px solid var(--workspace-rule); border-radius: 8px; background: var(--workspace-ink); color: var(--workspace-paper); box-shadow: 0 8px 24px rgb(30 36 51 / 18%); font-size: 12px; font-weight: 400; line-height: 1.55; white-space: normal; overflow-wrap: anywhere; opacity: 0; visibility: hidden; pointer-events: none; transform: translateY(4px); transition: opacity 120ms ease, transform 120ms ease, visibility 0ms linear 120ms; }
+.schedule-name .task-name:hover::after, .schedule-name .task-name:focus-within::after { opacity: 1; visibility: visible; transform: translateY(0); transition-delay: 0ms; }
 .schedule-title:focus-visible, .schedule-history-card-header h2:focus-visible { outline: 2px solid var(--board-info); outline-offset: 3px; border-radius: 4px; }
 .schedule-plan, .schedule-delivery { color: var(--board-muted); line-height: 1.7; overflow-wrap: anywhere; }
 .schedule-time time { line-height: 1.7; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
@@ -72,7 +75,7 @@
 
 .schedules-layout { min-width: 0; }
 .schedule-main { flex: 1 1 auto; min-width: 0; }
-.schedule-list-card { min-width: 0; overflow: hidden; border: 1px solid var(--board-border); border-radius: 14px; background: var(--board-surface); }
+.schedule-list-card { min-width: 0; overflow: visible; border: 1px solid var(--board-border); border-radius: 14px; background: var(--board-surface); }
 .schedule-list-card > .list-toolbar { margin: 0; padding: 15px 18px; border-bottom: 1px solid var(--board-border); }
 .schedule-list-card > .notice { margin: 14px 18px; }
 .schedule-list-card > .schedule-results { min-height: 168px; border: 0; border-radius: 0; }
@@ -105,6 +108,9 @@
 @media (min-width: 900px) {
   .schedule-rail-slot { flex: 0 0 auto; width: 0; margin-inline-start: 0; overflow: clip; transition: width 220ms cubic-bezier(.22,.72,.25,1), margin-inline-start 220ms cubic-bezier(.22,.72,.25,1); }
   .schedule-rail-slot:has(> .schedule-history-card) { width: clamp(300px, 23vw, 380px); margin-inline-start: 12px; }
+}
+@media (min-width: 761px) {
+  .schedule-results.task-table-wrap { overflow: visible; }
 }
 @media (max-width: 899px) {
   .schedule-rail-slot { position: absolute; z-index: 5; inset: 60px 12px auto auto; width: min(380px, calc(100% - 24px)); max-height: calc(100dvh - 72px); pointer-events: none; }

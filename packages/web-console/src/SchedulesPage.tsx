@@ -53,7 +53,7 @@ export default function SchedulesPage({ route, railTarget }: { route: URL; railT
             <table className="task-table schedule-table"><caption className="sr-only">定时任务执行计划</caption>
               <thead><tr><th scope="col">任务</th><th scope="col">状态</th><th scope="col">执行计划</th><th scope="col">结果回传</th><th scope="col">{selected.value === 'active' ? '下次触发' : '原计划'}</th><th scope="col" className="schedule-history-heading">执行记录</th></tr></thead>
               <tbody>{data.items.map(task => <tr className={`schedule-row${selectedSchedule?.id === task.id ? ' selected' : ''}`} key={task.id}>
-                <td className="schedule-name"><div className="task-name"><span className="task-glyph" aria-hidden="true"><RiCalendarScheduleLine size={19} /></span><span className="schedule-title" tabIndex={0} title={task.title} aria-label={task.title || 'δ������ʱ����'}>{task.title || '未命名定时任务'}</span></div></td>
+                <td className="schedule-name"><div className="task-name" data-tooltip={task.title}><span className="task-glyph" aria-hidden="true"><RiCalendarScheduleLine size={19} /></span><span className="schedule-title" tabIndex={0} aria-label={task.title || 'δ������ʱ����'}>{task.title || '未命名定时任务'}</span></div></td>
                 <td className="schedule-state"><span className={`schedule-badge ${task.state}`}>{states.find(item => item.value === task.state)?.label || '状态未知'}</span></td>
                 <td className="schedule-plan" data-label="执行计划">{task.scheduleSummary}</td>
                 <td className="schedule-delivery" data-label="结果回传">{task.delivery?.mode === 'silent' ? '仅保留结果' : task.delivery?.mode === 'router' ? '交给 Router 处理' : task.delivery?.mode === 'origin' ? (task.delivery.origin ? <WorkOrigin origin={task.delivery.origin} /> : '回原对话') : '未记录'}</td>
@@ -79,6 +79,7 @@ export default function SchedulesPage({ route, railTarget }: { route: URL; railT
     </div>
   </div>;
 }
+
 
 
 
