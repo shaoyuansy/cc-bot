@@ -4001,37 +4001,33 @@ export class CCApplication {
 
   #workResultsRecovered = false;
   #deferredReviews = new Map<string, string>();
+  readonly #deliveryFailureNotified = new Set<string>();
 
-  async #recoverFinalDelivery(task: Task, traceId?: string): Promise<boolean> {
+  async #notifyLeadDeliveryFailure(task: Task, traceId?: string): Promise<boolean> {
     const work = task.work;
-    if (!work || !goalReviewed(task, work.eventId)) return false;
-    const route = work.deliveryTarget?.conversationId ?? work.replySelection ?? work.resultRequest?.source.conversationId ?? task.source?.conversationId;
-    if (!route) return false;
-    const target = work.resultRequest && this.channels.store.message(work.resultRequest.source.channel, work.resultRequest.source.conversationId, work.resultRequest.source.messageId, true)
-      ? { source: work.resultRequest.source, sequence: work.resultRequest.sequence }
-      : this.#leadDestination(task, route);
-    if (!target || target.source.conversationId !== route) return false;
-    const replyTo = work.deliveryTarget?.replyTo?.messageId ?? target.source.messageId;
-    if (!this.channels.store.message(target.source.channel, target.source.conversationId, replyTo, true)) return false;
-    const operation = work.eventId + ":delivery";
-    if (this.ledger.receipt(operation) || this.channels.store.receipt(operation)) return true;
-    let text = work.result.trim();
-    if (work.correction) {
-      const prior = this.channels.store.receipt(work.correction.receiptId);
-      if (!prior || prior.channel !== target.source.channel || prior.conversationId !== target.source.conversationId ||
-          !["sent", "recalled"].includes(prior.state)) return false;
-      if (prior.state === "sent") {
-        const recalled = await this.channels.recall(prior.id);
-        this.#event("channel.recall", recalled?.state === "recalled" ? "Channel confirmed recall before recovered correction" : "Channel did not confirm recall before recovered correction", "router", task.id, undefined,
-          { id: operation + ":recall", traceId, state: recalled?.state === "recalled" ? "completed" : "failed" });
-        if (recalled?.state !== "recalled") return false;
-      }
-      text = work.correction.replacement?.trim() || text;
-    }
-    const receipt = await this.#reply({ ...target.source, messageId: replyTo }, {
-      text, replyTo, mentions: work.deliveryTarget?.mentions
-    }, operation, task, false, undefined, traceId, undefined, undefined, false, true, undefined, false, undefined, false, work.eventId);
-    return receipt.state === "sent" || receipt.state === "pending" || receipt.state === "unknown";
+    if (!work?.sessionId || !task.sessions.work) return false;
+    const key = task.id + ":" + work.eventId;
+    if (this.#deliveryFailureNotified.has(key)) return false;
+    this.#deliveryFailureNotified.add(key);
+    const result = await this.#askTaskLead(task, {
+      task: task.id,
+      objective: "The approved Work result was not delivered to its selected destination.",
+      event: "ledger-notice",
+      message: JSON.stringify({
+        taskId: task.id,
+        workEventId: work.eventId,
+        failure: task.interruption,
+        deliveryTarget: work.deliveryTarget,
+        resultRequest: work.resultRequest
+      }),
+      currentFacts: [
+        "Router observed a real channel delivery failure; no replacement was sent by the host.",
+        "The Work result and its independent Goal Review are preserved.",
+        "Decide the next action from the current evidence: correct the destination, recall and replace a prior Bot message, or report the concrete blocker. Do not rerun the underlying operation or wait for another internal session."
+      ],
+      history: this.#linkedTaskHistory(task)
+    }, traceId ?? key, false, true, false, true);
+    return !!result;
   }
 
   async #closeQuietly(task:Task) {
@@ -4335,14 +4331,7 @@ export class CCApplication {
           this.ledger.recordReceipt(delivery, true);
           continue;
         }
-        if (await this.#recoverFinalDelivery(task, this.#recordedEvent("work:" + workEventId)?.traceId)) continue;
-        const target = task.work?.resultRequest?.source ?? task.source;
-        if (!target || !this.channels.hasAdapter(target.channel)) continue;
-        const latest = this.ledger.task(task.id);
-        if (latest) void this.#startWork(latest,
-          "The final delivery did not reach the selected destination. Reuse the verified Work evidence, do not repeat the underlying operation, and choose an available destination or the configured fallback. Return the result through the normal Router route.",
-          undefined, undefined, undefined, undefined, undefined, [], undefined, task.work.progressRequest, [],
-          {workEventId, requirementEventId:latest.requirementEventId});
+        await this.#notifyLeadDeliveryFailure(task, this.#recordedEvent("work:" + workEventId)?.traceId);
         continue;
       }
       const assistance = this.ledger.receipt(workEventId + ":assistance");
