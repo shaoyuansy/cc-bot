@@ -94,7 +94,7 @@
 .schedule-drawer-stats strong.success { color: var(--board-success); }
 .schedule-drawer-stats strong.danger { color: var(--board-danger); }
 .schedule-drawer-stats small { display: block; margin-top: 4px; color: var(--board-muted); font-size: 10px; }
-.schedule-occurrence-facts { display: grid; grid-template-columns: minmax(0, 1fr); width: 50%; min-width: 0; gap: 6px; margin-top: 8px; }
+.schedule-occurrence-facts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 8px; }
 .schedule-occurrence-facts > div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; grid-column: 1; width: 100%; min-width: 0; padding: 6px 8px; border-radius: 7px; background: var(--workspace-chrome); }
 .schedule-occurrence-facts span { flex: 0 0 auto; color: var(--board-muted); font-size: 10px; }
 .schedule-occurrence-facts b { min-width: 0; overflow: hidden; color: var(--board-text); font-size: 11px; font-weight: 550; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
