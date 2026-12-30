@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
-import { getSessionMessages, type SDKControlGetContextUsageResponse, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { type SDKControlGetContextUsageResponse, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { openConversation } from "./conversation.ts";
+import { latestTranscriptEntry } from "./knowledge/history.ts";
+import { waitNativeTranscriptMessage } from "./console/web-sessions.ts";
 import type { SessionOptions } from "./runtime.ts";
 import type { InterruptionReason, WorkMemoryEvidence, WorkPermissionDenial, WorkToolReceipt } from "./ledger/types.ts";
 import { formatTurn, peerThinkingContext } from "./turn.ts";
@@ -162,7 +164,7 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
           ". Your address is " + sessionName + "; members of this Team use addresses beginning with " + prefix +
           ". Accept this Lead's scoped assignments and keep responsibility for your part. " +
           (options.thinkingPeer ? "Your assignment supports Think's independent advice: investigate the scoped question, challenge assumptions and return useful analysis or evidence, rather than carrying out the underlying business task. " : "") +
-          "When actual dependencies require cooperation, use native ListAgents to discover existing members of this Team and SendMessage to collaborate with them directly. Share only a new fact, decision, request or correction that advances the work; do not repeat known information or ask for redundant confirmation. A one-way fact does not require a reply. Keep working on your own goal, and once it is achieved, send the verified outcome directly to the Lead; send matters requiring the Lead's decision directly as well. Do not contact sessions outside this Team, perform external actions, review outward replies or delegate further."
+          "When actual dependencies require cooperation, use native ListAgents to discover existing members of this Team and SendMessage to collaborate with them directly. Share only a new fact, decision, request or correction that advances the work; do not repeat known information or ask for redundant confirmation. A one-way fact does not require a reply. Execute the Lead's assignment, return the concrete result or blocker directly to the Lead, and do not make task decisions on the Lead's behalf. Do not contact sessions outside this Team, perform external actions or review outward replies."
       });
       members.push(member);
       drains.push((async () => {
@@ -212,14 +214,14 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
       leadPeerAddress ??= await namedPeerReady(handle.session, options, lead);
     };
     options = { ...options, guidance: [options.guidance,
-      ...(options.thinkingPeer ? [] : ["当前 Thread 内委派成员时，先识别完成整体目标所需的能力及相互依赖，确定跨成员共用的设计决策、接口约定及共同验收事实。沿能力边界分派可独立交付和验收的 Goal，确认成员的工作可以在这些约定下真实独立推进；成员负责完整实现和自验，不默认按开发、测试、文档等阶段拆分，也不要把操作步骤当 Goal。不要为拆而拆：如果分开反而造成高度耦合，就保持一个 Goal。根据实际成果动态调整，跨边界决策由 Lead 协调，成员自行决定范围内的实现细节，依赖通过 Team 直接沟通。"]),
+      ...(options.thinkingPeer ? [] : ["简单或能直接查证的事项自己处理。需要协作时，围绕整体目标和实际依赖，确定跨成员共用的设计决策、接口约定及共同验收事实，沿能力边界分派可独立交付和验收的 Goal。给成员目标、必要背景和验收标准，由成员自主实现、自验并返回证据；可独立推进的并行，有实际依赖时直接协作。不要按开发、测试、文档等阶段或操作步骤机械拆分，高度耦合时保留为一个 Goal。根据成果和依赖动态调整分工，Lead 协调跨边界决策与共享变更，整合验证整体结果。"]),
       "Your own address is " + lead + ". Choose how many independent members you need, including none. " +
       "To enlist one, use SendMessage with a new name starting with " + prefix +
       " followed by a short role label (1-32 lowercase letters, digits or hyphens). The first assignment starts that session. " +
-      "ListAgents only discovers sessions. Reuse the same name for follow-ups and add members as needed. Members may cooperate directly within this Team when their work has dependencies; collect their verified outcomes and decisions that need your involvement, rather than relaying every exchange. " +
+      "ListAgents discovers existing sessions; reuse the same name for follow-ups. Let members exchange dependent evidence directly and return results or decisions requiring you. " +
       "If a send explicitly failed, confirm availability with ListAgents before retrying. Never replay an uncertain assignment. " +
-      "Wait for each member's evidence before assigning it more work. Sessions close with this turn.",
-      ...(teamModels.length ? ["Select an available model profile for each new Team member when its capabilities fit the assigned goal. For a member using a configured profile, use the exact native address "+prefix+"<short-role>--<profile-id>, for example "+prefix+"worker--"+teamModels[0]!.id+". Keep the combined role label, separator and profile ID within 32 characters. A name without a profile uses your own model. Reuse the exact same address after creation; the member retains its original model and reasoning effort. The message body is only the assignment. Evaluate the known capability facts and the operator description, rather than inferring unsupported capabilities just from a name. Null capability fields are unknown; reasoningEffort is the selected setting, not evidence that the model supports it. Available Team model profiles: "+JSON.stringify(teamModels.map(({id,provider,label,model,effort,description,input,contextWindow,reasoningEfforts})=>({id,provider,label,model,reasoningEffort:effort??"model-default",description,input,contextWindow,reasoningEfforts})))+"." ]:[])
+      "Sessions close with this turn.",
+      ...(teamModels.length ? ["Choose a model profile by its actual capabilities and operator description to fit the Goal. Use native address "+prefix+"<short-role>--<profile-id>, for example "+prefix+"worker--"+teamModels[0]!.id+". Keep the combined role label, separator and profile ID within 32 characters. Without a profile it uses your model. Reuse the exact address; the model and effort stay fixed. Null capabilities are unknown; selected reasoningEffort is not proof of model support. Send only the assignment in the message body. Available Team model profiles: "+JSON.stringify(teamModels.map(({id,provider,label,model,effort,description,input,contextWindow,reasoningEfforts})=>({id,provider,label,model,reasoningEffort:effort??"model-default",description,input,contextWindow,reasoningEfforts})))+"." ]:[])
     ].join("\n"), hooks:{ ...options.hooks, PreToolUse:[...(options.hooks?.PreToolUse ?? []),
       { matcher:"^SendMessage$", hooks:[async event => {
         if (event.hook_event_name !== "PreToolUse" || event.agent_id || closed) return {};
@@ -317,9 +319,8 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
     };
     options = { ...options, guidance: [options.guidance,
       "Think is your fixed independent thinking member in this Thread at " + think.address + ". " +
-      "Consult Think by native SendMessage when a problem would benefit from deeper independent thought. Give your objective, understanding, relevant facts and open questions, not just a request to repeat a lookup. " +
-      "Ask early when useful and continue independently achievable work while Think investigates. Discuss significant findings and follow-up questions with the same Think. Consider its evidence and alternatives when making decisions that depend on them. " +
-      "You own the decision: whether to change the plan, ask the requester, mention a concern, or proceed. Think is an advisor, not an approval or mandatory step."
+      "Throughout understanding the goal, shaping a solution, executing or adjusting it and judging the result, proactively consult Think early via native SendMessage whenever independent reasoning could clarify the real intent, improve a decision or advance the work. Share the objective, your understanding, relevant facts and open questions; continue independent work while Think investigates. " +
+      "Discuss material changes with the same Think and weigh its evidence when making decisions that depend on it. You own the decision and execution. Think advises; consultation is not an approval or mandatory step."
     ].join("\n"), hooks: {...options.hooks, PreToolUse:[...(options.hooks?.PreToolUse ?? []),
       {matcher:"^SendMessage$",hooks:[async event=>{
         if (event.hook_event_name!=="PreToolUse" || event.agent_id || closed) return {};
@@ -634,6 +635,9 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
         ] : text, false, sentId);
       });
     },
+    canReserveSupplement() {
+      return !!pending && (!pending.peer || pending.peer.received);
+    },
     reserveSupplement(reference: string, onReceived?: () => void) {
       const turn = pending;
       if (!turn || (turn.peer && !turn.peer.received)) return undefined;
@@ -701,7 +705,12 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
             submitted() {
               if (stage === "receipt") return;
               stage = "receipt";
-              clearTimeout(peer.timer);
+              // A successful SendMessage tool result only means that the
+              // message was accepted into the destination session's inbox.
+              // Keep a separate receipt window until that session actually
+              // emits the peer message.  Clearing the timer here turns an
+              // unread inbox entry into an infinite wait.
+              waitFor();
             },
             failed(error) {
               fail(error ?? new RoleRunError("peer-send-failed", undefined, sessionId));
@@ -719,10 +728,14 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
       closeNow();
       await done;
     },
-    appendTranscript(content: string) {
-      if (closed) return false;
-      handle.send(content, true, randomUUID(), false);
-      return true;
+    appendTranscript(contents: readonly string[]) {
+      if (closed || !sessionId) return Promise.resolve(false);
+      let last: ReturnType<typeof randomUUID> | undefined;
+      for (const content of contents) {
+        last = randomUUID();
+        handle.send(content, true, last, false);
+      }
+      return last ? waitNativeTranscriptMessage(options.dataDir, sessionId, last, done) : Promise.resolve(true);
     },
     async shadowCompact(upToMessageId: string): Promise<RouterShadowSession> {
       if (options.role !== "router" || !sessionId || !upToMessageId) throw new RoleRunError("shadow-fork-unavailable", undefined, sessionId);
@@ -746,8 +759,13 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
         if (!summary.value.trim() || !shadowSessionId) throw new RoleRunError("shadow-compaction-failed", undefined, sessionId);
         shadow.close();
         const runner = openRoleRunner({ ...options, resume: shadowSessionId, forkSession: false, resumeSessionAt: undefined }, observePeer);
-        await runner.initialization();
-        return { sessionId: shadowSessionId, summary: summary.value, runner };
+        try {
+          await runner.initialization();
+          return { sessionId: shadowSessionId, summary: summary.value, runner };
+        } catch (error) {
+          await runner.close();
+          throw error;
+        }
       } catch (error) {
         shadow.close();
         throw error;
@@ -756,8 +774,7 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
     contextUsage: () => readContext(),
     async latestTranscriptEntry(): Promise<string | undefined> {
       if (!sessionId) return;
-      const messages = await getSessionMessages(sessionId, { includeSystemMessages: true });
-      return messages.at(-1)?.uuid;
+      return latestTranscriptEntry(options.dataDir, sessionId);
     },
     finishStandaloneBy(deadline?: string) {
       if (!standaloneDrain) return;

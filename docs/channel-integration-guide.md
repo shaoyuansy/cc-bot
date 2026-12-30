@@ -264,6 +264,7 @@ Gateway 始终要求调用方提供完整目标：
 只有在回执明确为 sent 且有平台消息 ID 时才执行撤回：
 
 - 成功撤回记为 recalled。
+- 平台明确拒绝撤回时保留原发送状态 sent，可用 recallFailure 记录错误码和安全说明。
 - 结果不确定记为 recall-unknown。
 - 找不到原消息或不支持撤回时不伪造成功。
 - 不要为了纠正正文自动撤回其他人的消息。
@@ -360,3 +361,7 @@ Gateway 始终要求调用方提供完整目标：
 - [ ] 恢复失败有明确状态和可核对证据。
 - [ ] 交接边界已按消息 ID 和回执核对。
 
+
+## Contact lookup
+
+The shared channel operator (`node src/operators/channels.ts list`, `node src/operators/channels.ts lookup <channel-id> <person-name> [provider-recipient-id]`) queries the running Bot instance through local IPC. Set `CC_BOT_DATA_DIR` to the instance data directory when calling externally. A channel extension provides lookup by implementing the existing `ChannelAdapter.resolveDirectAssistanceRecipient` method. Provider-specific authentication and lookup stay within the adapter; the result is the actual resolved address or lookup status, not a contact-profile guess.

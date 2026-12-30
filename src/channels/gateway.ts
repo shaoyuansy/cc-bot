@@ -194,12 +194,13 @@ export class ChannelGateway {
     if (!prior || prior.state !== "sent" || !prior.messageId) return prior;
     const adapter = this.#adapter(prior.channel);
     if (!adapter.recall) return prior;
-    const uncertain = { ...prior, state: "recall-unknown" } as const;
+    const { recallFailure: _, ...sent } = prior;
+    const uncertain = { ...sent, state: "recall-unknown" } as const;
     this.store.record(uncertain);
-    const result = await adapter.recall(prior).catch(() => uncertain);
+    const result = await adapter.recall(sent).catch(() => uncertain);
     const observed = this.store.receipt(id);
     if (observed?.state === "recalled") return observed;
-    const receipt = { ...prior, ...result };
+    const receipt = { ...sent, ...result };
     this.store.record(receipt);
     return receipt;
   }

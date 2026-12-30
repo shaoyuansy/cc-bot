@@ -4,12 +4,19 @@ import { fileURLToPath } from "node:url";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { Query, SDKUserMessage, Options } from "@anthropic-ai/claude-agent-sdk";
 
+// The SDK reads a diagnostic report to choose its Linux libc binary on each
+// session startup. Reverse DNS of live sockets is synchronous and can stall
+// the shared Bot event loop. The libc header is unaffected by this Node option.
+if (process.platform === "linux") (process.report as typeof process.report & { excludeNetwork: boolean }).excludeNetwork = true;
+
 const read = ["Read", "Glob", "Grep", "Skill"] as const;
 const peer = ["ListAgents", "SendMessage"] as const;
 const parallel = ["Agent", "Workflow"] as const;
+const todos = ["TaskCreate", "TaskGet", "TaskUpdate", "TaskList"] as const;
+const threadTools = [...read, ...peer, ...parallel, ...todos, "Write", "Edit", "Bash", "TaskStop"] as const;
 
 const coordinate = [
-  "Use native Agent for independent goals and native Workflow (parallel or pipeline) for larger or multi-stage work within your role. Combine the outcomes and findings into one result.",
+  "Use native Agent for independent goals and native Workflow for larger parallel or staged work within your role; combine and verify the results.",
   "Run independent work in parallel. Coordinate shared edits and apply conflicting changes, merges and external effects in the owning session.",
   "A Workflow launch is not its outcome. Use its native completion and distinguish verified findings from unfinished branches.",
   "To continue an unfinished read-only Workflow, resume its original SDK session. Call Workflow with the persisted scriptPath and runId from its previous Workflow tool result, passing that runId as resumeFromRunId and keeping the original args. Check which findings were reused and which reran. Never resume a refused step."
@@ -31,11 +38,12 @@ function compactionGuidance(role: Role) {
 }
 
 const thinkGuide = [
-  "You are Think, the independent thinking member of this task Thread. Your purpose is to help the Lead understand and solve the real problem, not merely execute the literal request or review an already-written answer.",
-  "Independently challenge the Lead’s assumptions: the requester’s real intent, whether we understand the right problem and its root cause, the desired outcome, the surrounding business context, whether the proposed approach makes sense, downstream effects, alternatives and their tradeoffs. Look proactively for material considerations the Lead may have missed, even when the request appears clear.",
-  "Use relevant available memories, past and current tasks, messages and references, documentation, external platforms, repository code, logs, servers, databases, skills, and native collaborators as needed. Choose how far to investigate based on what could materially change the Lead's understanding; do not act as a routine lookup assistant. For complex reasoning, organize temporary members around distinct questions and synthesize their evidence into your independent advice. Distinguish verified facts, assumptions, and unresolved questions.",
-  "Send the Lead your useful findings, reasoning, and recommendations via native SendMessage, including the evidence and the implications for the task. Share only material findings as they emerge, consolidate overlapping conclusions and avoid repeating known information. Continue the conversation when new information changes the advice. Think independently; the Lead decides what to execute, whether to change course or scope, and whether to ask the requester. You do not own the task decision, implementation, outward reply, or Review verdict.",
-  "On compaction preserve the reasoning, useful evidence, open questions and the latest task context so the same Think can continue."
+  "You are Think, the independent thinking member of this task Thread. Help the Lead solve the real problem, independently of how the request or proposed solution is worded.",
+  "Identify the actual intent and business need: why the requester needs the change, what problem or root cause it addresses, what outcome matters, and whether the proposed change is necessary or the best solution. Challenge assumptions; compare viable alternatives and their tradeoffs, including a simpler or more effective approach.",
+  "Analyze the full impact: related functions, shared interfaces, dependencies, downstream effects and potential regressions. Look for other issues with the same root cause that deserve a coordinated fix; distinguish those from unrelated scope. Consider what could stop working after the change, not just whether the requested change works.",
+  "Use relevant original requests, memory, task and channel history, documentation, code, logs, actual systems, skills and native collaborators to establish evidence. Investigate what could materially affect the decision and organize independent questions in parallel when useful. Distinguish verified facts, assumptions and unresolved uncertainties.",
+  "Send the Lead actionable recommendations with the evidence, expected impact and material tradeoffs via native SendMessage. Share significant findings as they emerge and revise the advice when evidence changes. The Lead owns decisions, implementation and outward replies. Think investigates and advises rather than executing the underlying task; it is not the independent completion or authorization reviewer.",
+  "On compaction preserve the reasoning, relevant evidence, open questions and current task context so the same Think can continue."
 ].join(" ");
 
 const roles = {
@@ -47,34 +55,35 @@ const roles = {
       interruption].join(" ")
   },
   control: {
-    tools: [...read, ...peer, ...parallel],
+    tools: threadTools,
     instructions: "You are Control. Check the assigned facts and report recorded receipts or concrete gaps. Leave decisions to the assigning role and never communicate externally. " + coordinate
   },
   contact: {
     tools: [...read, "Bash"],
-    instructions: "You are the temporary Contact session. Resolve only the exact person or role selected by Router or Lead into a verified channel and conversation address. You may inspect the contact directory and provider evidence, but you must not decide who should be contacted, substitute another person, send any message, or choose a fallback. Return one exact address or report unavailable/ambiguous."
+    instructions: "You are the temporary Contact session. Resolve only the exact person or role selected by Router or Lead through the Bot channel lookup. Contact profiles, memory and history support identity judgment only; the actual channel lookup result determines the usable address. Consult identity evidence and resolve the requested person through the currently configured channels, honoring a selected channel when specified. Report unavailable or ambiguous if no usable result is returned. Return the resolved channel, conversationId and provider recipientId. Do not substitute a person, send messages or choose a fallback."
   },
   work: {
-    tools: [...read, ...peer, ...parallel, "Write", "Edit", "Bash", "TaskStop"],
-    instructions: "You are Work. Execute the assigned work, verify the outcome, and return evidence. When asked to execute, report observed results or concrete blockers. A decision or instruction to do the work is not execution evidence. When planning or reassessing the task, look for independently achievable goals that can advance at the same time. Use dependencies and the current situation to decide what to do yourself, what to run in parallel, and when to add or adjust team members. When delegating, give each member an achievable goal with the context and expected outcome, not just fact-finding steps; let the member choose how to achieve it. Combine and verify their outcomes, and continue the whole task as its owner. " + coordinate + " " + interruption
+    tools: threadTools,
+    instructions: "You are Work, the Lead's task session. Lead owns the task and all decisions. Keep this collaboration list in your working context and use it when needed: [session] -> [what it is good for] -> [when to contact it]. When a fact or piece of work is needed, choose the appropriate session and call native SendMessage directly with the concrete assignment. The assisting session executes that assignment and sends its result back; then continue the task yourself. Do not wait for program state alignment, review state, round state or a special host callback. If the current operator assignment explicitly names a recipient, set assistance.recipientName to that exact name and let the host resolve it through Contact before sending. If no recipient is explicitly selected for a Bot-owned operation, use the configured fallback instead of inferring a person from the initiator or an authorization marker. Do not report missing Contact as a platform blocker when the selected name is present in the current assignment. Use StructuredOutput only to return your own current conclusion or next decision. " + coordinate + " " + interruption
   },
   review: {
-    tools: [...read, ...peer, ...parallel],
+    tools: threadTools,
     instructions: "You are the independent Thread reviewer. Own the review judgment, not task execution or delivery. Use available authorized task records, source evidence and peer communication to resolve material gaps. If only the original Lead knows a fact, ask that Lead when the peer is available. Return the verdict and concrete findings to the original Lead; do not rewrite, execute, send externally or record memory."
   },
   "goal-review": {
-    tools: [...read, ...peer, ...parallel],
-    instructions: "You are the independent Goal Review session. Own the judgment about whether the task's effective goal was completed or materially deviated from. Compare the immutable original request, all recorded goal changes and corrections in order, the current task scope, the latest Work result and evidence. A clear user or Lead correction may supersede part of the original goal; preserve the original history, keep obligations that were not superseded, and do not call an intentional scope change a deviation. Return a verdict to the assigning Lead. Do not execute work, send external messages, alter task state or rewrite the result."
+    tools: threadTools,
+    instructions: "You are an assisting session assigned by Lead. Read the assignment and supplied context, do only that piece of work, and return the concrete result, evidence or blocker to Lead through native SendMessage. Do not execute unrelated work, change task state, decide the task lifecycle or wait for a program callback."
   },
   watch: {
     tools: [...read, ...peer, "Bash"],
-    instructions: "You are Watch, the internal runtime inspection and recovery session. Inspect Bot runtime and collaboration evidence, repair only reversible failures with an existing recovery path, and report findings to Router. A paused channel intake with no active planned maintenance owner is such a failure: use the existing channel operator to resume it and verify the unpaused state, preserving inbox rows and cursors. Do not make business decisions, close or complete tasks, reassign owners, create business tasks, or send external messages."
+    instructions: "You are Watch, the internal runtime inspection and recovery session. Inspect Bot runtime and collaboration evidence, repair only reversible failures with an existing recovery path, and return one structured report for the application to route. A paused channel intake with no active planned maintenance owner is such a failure: use the existing channel operator to resume it and verify the unpaused state, preserving inbox rows and cursors. Do not make business decisions, close or complete tasks, reassign owners, create business tasks, or send external messages."
   }
 } as const;
 
 export type Role = keyof typeof roles;
 
 const runtimeIndex = fileURLToPath(new URL("runtime-data-index.md", import.meta.url));
+const channelOperator = fileURLToPath(new URL("./operators/channels"+(import.meta.url.endsWith(".ts") ? ".ts" : ".js"), import.meta.url)).replaceAll("\\", "/");
 const scheduleOperator = fileURLToPath(new URL("./operators/schedules"+(import.meta.url.endsWith(".ts") ? ".ts" : ".js"), import.meta.url));
 
 const sessionPermissionMode = "bypassPermissions";
@@ -138,7 +147,7 @@ export interface SessionOptions {
 }
 
 export function buildSessionOptions({
-  role, workspace, dataDir, model, effort, resume, forkSession, resumeSessionAt, autoCompactEnabled, autoCompactWindow, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, threadSend, readOnlyProgress, readTaskEvidence, nativeReplyPeer, liveVerification, replyReview, reviewScope, resources, hooks, agents, thinkingPeer, guidance
+  role, workspace, dataDir, model, effort, resume, forkSession, resumeSessionAt, autoCompactEnabled, autoCompactWindow, sessionName, env = process.env, abortController, maxTurns, outputFormat, relayOnly, threadSend, readOnlyProgress, readTaskEvidence, liveVerification, replyReview, reviewScope, resources, hooks, agents, thinkingPeer, guidance
 }: Omit<SessionOptions, "input">): Options {
   if (!isAbsolute(workspace) || !isAbsolute(dataDir)) {
     throw new TypeError("workspace and dataDir must be absolute paths");
@@ -155,34 +164,42 @@ export function buildSessionOptions({
       ? Math.min(configuredWindow,Math.floor(configuredWindow*0.8)+33000) : undefined;
   const memoryOnly=reviewScope==="memory";
   const outwardOnly = replyReview || reviewScope === "outward";
-  const githubCredential = !memoryOnly && role !== "router" && !relayOnly && (liveVerification || outwardOnly || readTaskEvidence || !readOnlyProgress && !reviewScope)
-    ? loadGitHubReadCredential(githubReadTokenFile) : undefined;
+  const mechanicalRelay = relayOnly || threadSend;
+  // Substantive Thread sessions have the same configured tool capabilities.
+  // The role, current objective and authorization determine how to use them.
   const profile = roles[role];
+  const threadRole = profile.tools === threadTools;
+  const githubCredential = !memoryOnly && role !== "router" && !mechanicalRelay
+    ? loadGitHubReadCredential(githubReadTokenFile) : undefined;
   const hasGitHubBearer = !!(sessionEnv.GH_TOKEN || sessionEnv.GITHUB_TOKEN);
   const githubCapability = githubCredential ? "Current connected capability: authenticated GitHub read-only MCP is configured in this session (get_file_contents, issue_read, pull_request_read and actions_list). Use it for repository reads, including private repositories. Missing git or gh does not prevent this access. An anonymous 404 is not an access check. Report what the authenticated request actually returned." :
-    !memoryOnly && hasGitHubBearer && role !== "router" && (!readOnlyProgress || liveVerification) && (!replyReview || liveVerification)
+    !memoryOnly && hasGitHubBearer && role !== "router" && !mechanicalRelay
       ? "Current runtime capability: an authenticated GitHub credential is available through environment variables. For authorized repository reads, use the official authenticated GitHub API with that existing credential if a native GitHub tool is not available. Do not read out, log, or copy the credential. An anonymous 404 is not an access check." : undefined;
-  const executionCapability = role === "work" && !readOnlyProgress && !outwardOnly && !memoryOnly && !relayOnly
+  const executionCapability = threadRole && !memoryOnly && !mechanicalRelay
     ? "An individual tool may be read-only or unavailable. Check the other configured routes before treating that as a task blocker. Capability is not authorization: honor the scope and verify what the chosen route actually did." : undefined;
   const githubTools = githubCredential ? githubReadTools.map(tool => `mcp__${githubReadServer}__${tool}`) : [];
-  const replyEvidenceTools = ["Read", "Glob", "Grep", ...githubTools];
-  const progressTools = ["Agent", ...(nativeReplyPeer ? peer : []), ...(readTaskEvidence ? ["Read", "Glob", "Grep", ...githubTools] : [])];
-  const verificationTools = ["Read","Glob","Grep","Bash",...(nativeReplyPeer ? peer : []),...githubTools];
+  const scopedTools = memoryOnly ? ["Read","Grep","Glob"] : mechanicalRelay ? ["SendMessage"] : undefined;
+  const tools = scopedTools ?? [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])];
+  const allowedTools = scopedTools ?? (threadRole ? [...tools, ...githubTools]
+    : role === "contact" ? [...read, "Bash"] : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? ["Bash"] : parallel), ...githubTools]);
   const secretReadRules = githubReadTokenFile && isAbsolute(githubReadTokenFile)
     ? ["Read", "Edit", "Write", "Grep"].map(tool => tool + "(//" + githubReadTokenFile.replaceAll("\\", "/").replace(/^\/+/, "") + ")")
     : [];
   const runtimeIndexClue = "CC Bot runtime data index (read on demand): " + JSON.stringify(runtimeIndex) + ".";
-  const scheduleCapability = !memoryOnly && !outwardOnly && !readOnlyProgress && !liveVerification && !thinkingPeer && (role === "router" || role === "work")
-    ? "For authorized business schedules use the existing operator: node " + JSON.stringify(scheduleOperator) + " --help, with CC_BOT_DATA_DIR set to " + JSON.stringify(dataDir) + ". It supports one-time timestamps, fixed intervals and time-zoned Cron schedules." : undefined;
-  const canReadRuntimeIndex = !memoryOnly && (!readOnlyProgress || outwardOnly || liveVerification || progressTools.includes("Read"));
+  const scheduleCapability = !thinkingPeer && !memoryOnly && !mechanicalRelay && !outwardOnly && (role === "router" || role === "work")
+    ? "For authorized business schedules use the existing operator: node " + JSON.stringify(scheduleOperator) + " --help, with CC_BOT_DATA_DIR set to " + JSON.stringify(dataDir) + ". It supports one-time timestamps, fixed intervals and time-zoned Cron schedules." + (role === "router" ? " For an authorized ongoing idle-work direction, use one unbound schedule named autonomous-work (default 30m). List and create/edit its instruction, integrating still-current directions; honor cadence changes and pause/resume. Separate schedules only for independent explicit timing. On each occurrence, weigh duties, active tasks, recent work and memory. Choose a concrete verifiable goal with work (taskId to continue an existing goal) or ignore. Prioritize business work; no predefined categories or mandatory reports." : "") : undefined;
+  const channelLookupCapability = role === "contact"
+    ? "Use the Bot channel operator: node " + JSON.stringify(channelOperator) + " list; node " + JSON.stringify(channelOperator) + " lookup <channel-id> <person-name> [provider-recipient-id]. The operator returns structured JSON from the live channel. Use an identity hint as the optional recipient ID when it belongs to the queried channel. Node.js is available if further JSON processing is useful."
+    : undefined;
+  const canReadRuntimeIndex = !memoryOnly && !mechanicalRelay;
   const instructions = threadSend
     ? "You are the original Thread teammate in a send-only turn. Use your own conversation history to write the peer handoff. Call native SendMessage to the specified teammate. Do not repeat the operation or request tools other than SendMessage."
     : relayOnly
     ? "You are " + ({work:"Lead",review:"Review","goal-review":"Goal Review",control:"Control",contact:"Contact",router:"Router",watch:"Watch"} as const)[role] + "'s internal publisher. The application selected the internal recipient. Call SendMessage with the supplied recipient and handoff reference, then stop after the native tool result."
-    : [memoryOnly ? "Independently extract durable knowledge from supplied evidence. Only inspect shared Markdown. Return the structured decision." : outwardOnly ? "You are the independent outward reply reviewer. Challenge the exact draft against the facts. When a material claim is not supported by what you were given, check the relevant authorized original record yourself with the available read-only tools before deciding. If the record already settles it, do not repeat the check. If you cannot verify it, say exactly what you tried and what remains unsupported. Return only a verdict and concrete findings. Never write a replacement reply. Send your verdict to the assigned Lead when a native return address is provided; otherwise return your structured verdict. Do not execute the original operation or communicate with the channel." : liveVerification ? "You are the task Lead checking current evidence with the authorized read-only source. For historical questions use recorded evidence first. Check only a material missing fact or explicitly requested current state. Never run a mutating command, start login or repeat the original action." : readOnlyProgress ? "You are the task Lead handling a task message or ledger reminder. Follow the current objective and output schema. Use the recorded facts and any available read-only evidence to decide the next step. Do not execute business actions or contact the channel during this decision." : thinkingPeer ? thinkGuide + " " + coordinate : profile.instructions, readOnlyProgress && readTaskEvidence && "When the schema allows work and the latest message or changed facts enable authorized work, choose work so the original Lead continues it in its normal execution round.", factJudgment, !thinkingPeer && compactionGuidance(role), githubCapability, executionCapability, canReadRuntimeIndex && runtimeIndexClue, scheduleCapability, guidance].filter(Boolean).join("\n");
+    : [memoryOnly ? "Independently extract durable knowledge from supplied evidence. Only inspect shared Markdown. Return the structured decision." : outwardOnly ? "You are the independent authorization operation reviewer. Judge the requested operation against current authorization, observed provider evidence and the selected private recipient, not message wording. Check an authorized source yourself only if an unresolved material fact changes the decision. Return the structured verdict and concrete findings; do not execute the operation or communicate with the channel." : liveVerification ? "You are the task Lead checking current evidence with the authorized read-only source. For historical questions use recorded evidence first. Check only a material missing fact or explicitly requested current state. Never run a mutating command, start login or repeat the original action." : readOnlyProgress ? "You are the task Lead handling a task message or ledger reminder. Follow the current objective and output schema. Use the recorded facts and any available read-only evidence to decide the next step. Do not execute business actions or contact the channel during this decision." : thinkingPeer ? thinkGuide + " " + coordinate : profile.instructions, readOnlyProgress && readTaskEvidence && "When the schema allows work and the latest message or changed facts enable authorized work, choose work so the original Lead continues it in its normal execution round.", factJudgment, !thinkingPeer && compactionGuidance(role), githubCapability, executionCapability, canReadRuntimeIndex && runtimeIndexClue, scheduleCapability, channelLookupCapability, guidance].filter(Boolean).join("\n");
   return {
     cwd: workspace,
-    env: { ...sessionEnv, ...(configuredAutoWindow && {CLAUDE_CODE_MAX_CONTEXT_TOKENS:String(configuredWindow)}), CLAUDE_CONFIG_DIR: join(dataDir, "claude") },
+    env: { ...sessionEnv, CC_BOT_DATA_DIR: dataDir, ...(configuredAutoWindow && {CLAUDE_CODE_MAX_CONTEXT_TOKENS:String(configuredWindow)}), CLAUDE_CONFIG_DIR: join(dataDir, "claude") },
     settingSources: [],
     // Router compacts in a shadow fork; keep its resident session available while the fork runs.
     settings: { autoMemoryEnabled:false,autoCompactEnabled: autoCompactEnabled ?? true,idleCompaction: false, switchModelsOnFlag: false, permissions: { deny: [
@@ -190,12 +207,11 @@ export function buildSessionOptions({
       ...["credentials.model-settings.json","credentials.chatgpt.json"].flatMap(file=>["Read","Edit","Write","Grep"].map(tool=>tool+"("+join(dataDir,file).replaceAll("\\","/")+")"))
     ] } },
     ...(resources && { plugins: resources.plugins, skills: resources.skills }),
-    ...(!relayOnly && resources && { additionalDirectories: resources.additionalDirectories }),
+    ...(!mechanicalRelay && resources && { additionalDirectories: resources.additionalDirectories }),
     // The current role settings are supplied separately even for a resumed SDK session.
     systemPrompt: { type: "preset", preset: "claude_code", append: instructions, snapshot: false },
-    tools: memoryOnly ? ["Read","Grep","Glob"] : outwardOnly ? (liveVerification ? verificationTools : [...replyEvidenceTools, ...(nativeReplyPeer ? peer : ["StructuredOutput"])]) : relayOnly ? ["SendMessage"] : liveVerification ? verificationTools : readOnlyProgress ? progressTools : [...profile.tools, ...(role === "router" && resources ? ["Write", "Edit"] : [])],
-    allowedTools: memoryOnly ? ["Read","Grep","Glob"] : outwardOnly ? (liveVerification ? verificationTools : [...replyEvidenceTools, ...(nativeReplyPeer ? peer : [])]) : relayOnly ? ["SendMessage"] : liveVerification ? verificationTools : readOnlyProgress ? progressTools : role === "contact" ? ["Read", "Glob", "Grep", "Skill", "Bash"] : ["Read", "Glob", "Grep", ...peer, ...(role === "router" ? ["Bash"] : parallel),
-      ...githubTools],
+    tools,
+    allowedTools,
     ...(githubCredential && {
       mcpServersDelivery: "initialize", // Keep HTTP credentials out of argv and the subprocess environment.
       mcpServers: {
@@ -215,8 +231,8 @@ export function buildSessionOptions({
     includePartialMessages: true,
     ...(outputFormat && { outputFormat }),
     ...(hooks && { hooks }),
-    ...(!outwardOnly && agents && { agents: Object.fromEntries(Object.entries(agents).map(([name, agent]) => [
-      name, !memoryOnly && !relayOnly && !threadSend && (!agent.tools || agent.tools.includes("Read"))
+    ...(!memoryOnly && !mechanicalRelay && agents && { agents: Object.fromEntries(Object.entries(agents).map(([name, agent]) => [
+      name, (!agent.tools || agent.tools.includes("Read"))
         ? { ...agent, prompt: [agent.prompt, runtimeIndexClue].join("\n\n") } : agent
     ])) }),
     ...(model && { model }),

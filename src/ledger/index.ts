@@ -3,7 +3,7 @@ import { parseSettlement } from "./settlement.ts";
 import type { LeadSettlement } from "./types.ts";
 import { Learning } from "../knowledge/learning.ts";
 import { operationCheckpoint } from "../operation-evidence.ts";
-import { deliveryFulfillsRequest } from "./types.ts";
+import { deliveryFulfillsRequest, goalReviewed } from "./types.ts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import type {
   DueNotice, FollowUp, RecordedFollowUp, LedgerEvent, ModelAvailability, Receipt, RecordedReceipt,
-  Schedule, ScheduleSpec, SourceRef, Task, TaskEvent
+  Schedule, ScheduleOccurrence, ScheduleSpec, SourceRef, Task, TaskEvent
 } from "./types.ts";
 
 export type * from "./types.ts";
@@ -99,6 +99,8 @@ export class TaskLedger {
       CREATE INDEX IF NOT EXISTS receipts_task_recent
         ON receipts (json_extract(body, '$.taskId'), json_extract(body, '$.at') DESC);
       CREATE TABLE IF NOT EXISTS schedules (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS schedule_occurrences (id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL, due_at TEXT NOT NULL, triggered_at TEXT NOT NULL, body TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS schedule_occurrences_schedule ON schedule_occurrences (schedule_id, due_at DESC);
       CREATE TABLE IF NOT EXISTS due_acknowledgements (id TEXT PRIMARY KEY, at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS due_suspensions (id TEXT PRIMARY KEY, reason TEXT NOT NULL, at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS model_availability (
@@ -132,6 +134,15 @@ export class TaskLedger {
       .map(row => bodyOf<Task>(row)!);
   }
 
+  executingTaskCount(isRecovering: (task: Task) => boolean): number {
+    const underway="json_extract(body,'$.phase') IN ('running','queued') AND json_extract(body,'$.followUp') IS NULL";
+    const {total}=this.#db.prepare("SELECT count(*) AS total FROM tasks WHERE "+underway+
+      " AND json_extract(body,'$.phase')='running' AND json_extract(body,'$.interruption') IS NULL").get() as {total:number};
+    const interrupted=this.#db.prepare("SELECT body FROM tasks WHERE "+underway+
+      " AND json_extract(body,'$.interruption') IS NOT NULL").all() as BodyRow[];
+    return total+interrupted.filter(row=>isRecovering(bodyOf<Task>(row)!)).length;
+  }
+
   openSettlements():Task[] {
     const rows=this.#db.prepare("SELECT body FROM tasks WHERE json_extract(body, '$.settlement.state')='open'").all() as BodyRow[];
     return rows.map(row=>bodyOf<Task>(row)!);
@@ -155,12 +166,12 @@ export class TaskLedger {
         json_extract(r.body, '$.outcome')='unknown' OR (
           json_extract(r.body, '$.outcome')='sent'
           AND json_extract(t.body, '$.phase')='running'
-          AND (json_extract(t.body, '$.settlement') IS NULL OR json_extract(t.body, '$.settlement.decision.kind') IN ('complete','quiet_close'))
+          AND (json_extract(t.body, '$.settlement.decision.kind') IS NULL OR json_extract(t.body, '$.settlement.decision.kind') IN ('complete','quiet_close'))
           AND json_extract(t.body, '$.candidateEventId')=json_extract(r.body, '$.workEventId')
           AND json_extract(t.body, '$.work.eventId')=json_extract(r.body, '$.workEventId')
           AND (json_extract(t.body, '$.resultDelivery.kind') IS NULL OR
             (json_extract(t.body, '$.resultDelivery.kind')='artifact')=json_extract(r.body, '$.fileAttached'))
-          AND json_extract(t.body, '$.review.accepted')=1
+          AND (json_extract(t.body, '$.review.accepted')=1 OR json_extract(t.body, '$.settlement.decision.kind')='complete')
         )
       )
     `).all() as BodyRow[];
@@ -393,8 +404,9 @@ export class TaskLedger {
       const current = this.task(input.id) ?? this.#createTask(input);
       if (current.phase === "closed" && current.closure?.eventId !== input.closure?.eventId) return;
       const beforeStart = structuredClone(current);
+      this.#recordScheduleOccurrence(notice, input.id, "running");
       if (current.phase === "delivered" || current.phase === "closed") this.#record(current, { kind: "resume" });
-      this.#record(current, { kind: "start", roundId });
+      this.#record(current, { kind: "start", roundId, scheduleId: notice.scheduleId });
       this.#acceptSchedule(notice, timestamp());
       return beforeStart;
     });
@@ -403,8 +415,10 @@ export class TaskLedger {
   applyScheduledTaskDecision(notice: Extract<DueNotice, { kind: "schedule" }>,
     event: Extract<TaskEvent, { kind: "close" | "follow-up" }>): void {
     this.#transaction(() => {
-      if (!notice.taskId || !this.#pendingScheduleNotice(notice)) return;
-      this.#record(this.#requireTask(notice.taskId), event);
+      if (!this.#pendingScheduleNotice(notice)) return;
+      if (notice.taskId) this.#record(this.#requireTask(notice.taskId), event);
+      this.#recordScheduleOccurrence(notice, notice.taskId, event.kind === "close" ? "completed" : "triggered",
+        event.kind === "close" ? event.reason : undefined);
       this.#acceptSchedule(notice, timestamp());
     });
   }
@@ -495,6 +509,8 @@ export class TaskLedger {
       if (plan?.kind==="time" && !validTimedCondition(plan)) return reject("Missing time trigger or condition.");
       // Lead 选择续等哪一笔求助，账本只按提交的 ID 查证投递事实。
       const receipt=plan?.kind==="person" ? this.receipt(plan.receiptId) : undefined;
+      if (plan?.kind === "person" && !receipt)
+        return reject("receiptId is not a recorded assistance receipt for this task.");
       if (receipt && (receipt.taskId!==taskId || receipt.purpose!=="assistance"))
         return reject("receiptId is not an assistance receipt for this task.");
       if (receipt?.outcome==="failed") return reject("Assistance delivery failed.");
@@ -506,6 +522,28 @@ export class TaskLedger {
       }
       this.#record(task,{id,kind:"settlement",value});
       if (receipt && value.pending) this.#confirmLeadWait(task,receipt);
+      return true;
+    });
+  }
+
+  recordSettlementProposal(taskId:string, roundId:string, inputSeq:number, resultId:string, output:unknown) {
+    return this.#transaction(()=>{
+      const task=this.#requireTask(taskId), s=task.settlement;
+      if (!s || s.state!=="open" || s.roundId!==roundId || s.inputSeq!==inputSeq ||
+          task.requirementEventId!==s.requirement || isTerminal(task) || task.followUp) return false;
+      if (s.proposal?.resultId===resultId) return true;
+      if (s.proposal) {
+        // A terminal output made before Goal Review is only a proposal. Once
+        // the Lead receives the verdict, a new terminal output is the Lead's
+        // actual lifecycle decision and may replace the stale proposal.
+        const events = this.events(taskId);
+        const reviewIndex = task.review?.role === "goal-review" && task.review.eventId
+          ? events.findIndex(event => event.id === task.review?.eventId) : -1;
+        const previousIndex = events.findLastIndex(event => event.kind === "settlement" &&
+          event.value.proposal?.resultId === s.proposal?.resultId);
+        if (reviewIndex < 0 || previousIndex < 0 || reviewIndex <= previousIndex) return false;
+      }
+      this.#record(task,{kind:"settlement",value:{...s,proposal:{resultId,output}}});
       return true;
     });
   }
@@ -542,7 +580,7 @@ export class TaskLedger {
       }
       else if (task.followUp && task.followUp.eventId===s.waitEventId && !task.interruption ||
           s.decision?.kind==="quiet_close" && task.closure ||
-          s.decision?.kind==="complete" && task.delivery && task.review?.finalApproved &&
+          s.decision?.kind==="complete" && task.delivery && goalReviewed(task,roundId) &&
             this.receipt(task.delivery.receiptId)?.workEventId===roundId) value.state="passed";
       else if (action==="claim" && !isTerminal(task) && !task.followUp) {
         if (s.claimed) return s;
@@ -556,6 +594,24 @@ export class TaskLedger {
       if (value.state!=="open") delete value.claimed;
       this.#record(task,{kind:"settlement",value});
       return value;
+    });
+  }
+
+  finishGoalReviewedDelivery(taskId:string, roundId:string, receiptId:string) {
+    return this.#transaction(()=>{
+      const task=this.#requireTask(taskId), s=task.settlement, receipt=this.receipt(receiptId);
+      if (s && (s.state!=="open" || s.roundId!==roundId || s.requirement!==task.requirementEventId ||
+          s.decision && s.decision.kind!=="complete") || task.followUp || !goalReviewed(task,roundId) ||
+          task.work?.eventId!==roundId || receipt?.outcome!=="sent" ||
+          !receipt.final || receipt.workEventId!==roundId || !deliveryFulfillsRequest(task,receipt)) return;
+      if (task.phase==="running" && task.candidateEventId===roundId) this.#record(task,{kind:"delivered",receiptId});
+      if (task.phase!=="delivered" || task.delivery?.receiptId!==receiptId) return;
+      if (s) {
+        const value={...s,state:"passed" as const};
+        delete value.claimed;
+        this.#record(task,{kind:"settlement",value});
+      }
+      return this.#requireTask(taskId);
     });
   }
 
@@ -595,7 +651,7 @@ export class TaskLedger {
   recordDueReview(notice: Extract<TaskDue, {kind:"interruption"}>, review: Extract<TaskEvent, {kind:"review" | "lead-verified"}>): Task | undefined {
     return this.#transaction(() => {
       const current = this.currentDueTask(notice);
-      if (current?.interruption?.reason !== "unreviewed-result" || current.phase !== "running" || current.candidateEventId !== review.workEventId ||
+      if (!current || (current.interruption?.reason !== "unreviewed-result" && current.interruption?.reason !== "review-decision-missing") || current.phase !== "running" || current.candidateEventId !== review.workEventId ||
           !current.work || current.work.eventId !== review.workEventId || current.review || current.followUp) return;
       const judged = this.#record(current, review);
       this.#acknowledgeDue(notice.id, timestamp());
@@ -649,6 +705,15 @@ export class TaskLedger {
 
   receipt(id: string): RecordedReceipt | undefined {
     return bodyOf<RecordedReceipt>(this.#db.prepare("SELECT body FROM receipts WHERE id=?").get(id) as BodyRow | undefined);
+  }
+
+  assistanceReceipts(taskId: string): RecordedReceipt[] {
+    const rows = this.#db.prepare(`
+      SELECT body FROM receipts
+      WHERE json_extract(body, '$.taskId')=? AND json_extract(body, '$.purpose')='assistance'
+      ORDER BY json_extract(body, '$.at') DESC, rowid DESC
+    `).all(taskId) as BodyRow[];
+    return rows.map(row => bodyOf<RecordedReceipt>(row)!);
   }
 
   recentReceiptsInScope(taskId: string, scope: Pick<SourceRef, "channel" | "conversationId">): RecordedReceipt[] {
@@ -731,6 +796,21 @@ export class TaskLedger {
       if (current && isDeepStrictEqual({ ...next, at: current.at }, current)) return current;
       this.#db.prepare(`INSERT INTO receipts (id,body) VALUES (?,?)
         ON CONFLICT(id) DO UPDATE SET body=excluded.body`).run(next.id, JSON.stringify(next));
+      // A provider receipt may arrive after the original final send returned
+      // unknown. Project the already approved result immediately instead of
+      // waiting for a later reconciliation pass.
+      if (channelRecorded && next.purpose === "reply" && next.final && next.outcome === "sent" &&
+          next.workEventId && task.phase === "running" && task.candidateEventId === next.workEventId &&
+          task.work?.eventId === next.workEventId && goalReviewed(task, next.workEventId) &&
+          task.settlement?.decision?.kind === "complete" &&
+          deliveryFulfillsRequest(task, next)) {
+        const delivered = this.#record(task, {kind:"delivered", receiptId:next.id});
+        if (delivered.phase === "delivered" && delivered.delivery?.receiptId === next.id && delivered.settlement?.state === "open") {
+          const value = {...delivered.settlement, state:"passed" as const};
+          delete value.claimed;
+          this.#record(task, {kind:"settlement", value});
+        }
+      }
       if (next.purpose === "reply" && next.commitments && next.outcome === "sent" && next.messageId &&
           (current?.outcome !== "sent" || !current.messageId) && !isTerminal(task)) {
         this.#record(task, { id: "commitments:" + next.id, at: next.at, kind: "commitments", commitments: next.commitments });
@@ -738,8 +818,8 @@ export class TaskLedger {
       if (next.purpose === "reply" && next.final && next.outcome === "failed" &&
         task.phase === "running" && task.candidateEventId === next.workEventId && task.work?.eventId === next.workEventId && task.review?.accepted === true &&
         !task.interruption && task.sources.some(source => sameSource(source, next.source))) {
-        this.#record(task, { id: "delivery-failure:" + next.id, at: next.at, kind: "interrupted",
-          reason: "delivery-failed", detail: "The channel did not deliver the approved result." });
+        this.#record(task, { id: unavailableDeliveryChannelEventId(next.workEventId ?? next.id), at: next.at, kind: "interrupted",
+          reason: "delivery-failed", detail: "The channel did not deliver the approved result; reuse the verified Work evidence and choose an available route or fallback." });
       }
       if (channelRecorded && next.purpose === "reply" && next.final && next.outcome === "sent" &&
         task.phase === "running" && task.candidateEventId === next.workEventId && task.work?.eventId === next.workEventId && task.review?.accepted === true &&
@@ -785,7 +865,7 @@ export class TaskLedger {
     return row?.sessionId;
   }
 
-  recordWatchRun(run: { id: string; startedAt: string; sessionId?: string; finishedAt?: string; status: string; scope?: readonly string[]; findings?: readonly unknown[]; actions?: readonly unknown[]; verification?: readonly unknown[]; error?: string }): void {
+  recordWatchRun(run: { id: string; startedAt: string; sessionId?: string; finishedAt?: string; status: string; conclusion?: string; scope?: readonly string[]; findings?: readonly unknown[]; actions?: readonly unknown[]; verification?: readonly unknown[]; error?: string }): void {
     this.#db.prepare("INSERT INTO watch_runs (id, started_at, body) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body")
       .run(run.id, timestamp(run.startedAt), JSON.stringify(run));
   }
@@ -822,6 +902,36 @@ export class TaskLedger {
   schedules(): Schedule[] {
     const rows = this.#db.prepare("SELECT body FROM schedules ORDER BY rowid").all() as BodyRow[];
     return rows.map(row => this.#withScheduleAcknowledgement(bodyOf<Schedule>(row)!));
+  }
+
+  scheduleOccurrences(scheduleId: string, limit = 50): ScheduleOccurrence[] {
+    const rows = this.#db.prepare("SELECT body FROM schedule_occurrences WHERE schedule_id=? ORDER BY due_at DESC LIMIT ?")
+      .all(scheduleId, Math.min(Math.max(limit, 1), 200)) as BodyRow[];
+    return rows.map(row => bodyOf<ScheduleOccurrence>(row)!).map(item => {
+      const task = item.taskId ? this.task(item.taskId) : undefined;
+      if (!task) return item;
+      const taskTitle = task.title || undefined;
+      const status = task.phase === "delivered" || task.phase === "closed" ? "completed"
+        : task.interruption ? "failed" : task.phase === "running" ? "running" : item.status;
+      return status === item.status && taskTitle === item.taskTitle ? item : { ...item, status, ...(taskTitle ? { taskTitle } : {}) };
+    });
+  }
+
+  recordScheduleOccurrence(notice: Extract<DueNotice, { kind: "schedule" }>, taskId?: string,
+    status: ScheduleOccurrence["status"] = "triggered", detail?: string): void {
+    this.#transaction(() => this.#recordScheduleOccurrence(notice, taskId, status, detail));
+  }
+
+  #recordScheduleOccurrence(notice: Extract<DueNotice, { kind: "schedule" }>, taskId: string | undefined,
+    status: ScheduleOccurrence["status"], detail?: string): void {
+    const id = "schedule-occurrence:" + notice.scheduleId + ":" + notice.dueAt;
+    const triggeredAt = timestamp();
+    const current = this.#db.prepare("SELECT body FROM schedule_occurrences WHERE id=?").get(id) as BodyRow | undefined;
+    const occurrence: ScheduleOccurrence = { ...(current ? bodyOf<ScheduleOccurrence>(current)! : {
+      id, scheduleId: notice.scheduleId, dueAt: timestamp(notice.dueAt), triggeredAt
+    }), ...(taskId ? { taskId } : {}), status, ...(detail ? { detail } : {}) };
+    this.#db.prepare("INSERT INTO schedule_occurrences (id,schedule_id,due_at,triggered_at,body) VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body")
+      .run(id, notice.scheduleId, occurrence.dueAt, occurrence.triggeredAt, JSON.stringify(occurrence));
   }
 
   nextEstimateDue(at?: string, busy?: (taskId: string) => boolean): EstimateDue | undefined {
@@ -981,6 +1091,20 @@ export class TaskLedger {
     switch (event.kind) {
       case "settlement":
         task.settlement=event.value;
+        if (event.value.decision?.kind === "complete" && task.phase === "running" && task.work &&
+            task.candidateEventId === task.work.eventId && goalReviewed(task, task.work.eventId)) {
+          const receipt = this.finalReceiptsForWork(task.work.eventId)
+            .find(item => item.outcome === "sent" && deliveryFulfillsRequest(task, item));
+          if (receipt) {
+            delete task.candidateEventId;
+            task.phase = "delivered";
+            task.delivery = {eventId:event.id, receiptId:receipt.id, at};
+            task.followUp = undefined;
+            task.interruption = undefined;
+            task.settlement = {...event.value, state:"passed" as const};
+            delete task.settlement.claimed;
+          }
+        }
         return;
       case "created":
         return;
@@ -1023,6 +1147,7 @@ export class TaskLedger {
       case "start":
         task.settlement=event.roundId ? {roundId:event.roundId,requirement:task.requirementEventId,
           inputSeq:0,attempts:0,state:"open",...(event.checkedFollowUp && {checkedFollowUp:event.checkedFollowUp})} : undefined;
+        if (event.scheduleId) task.scheduleId = event.scheduleId;
         delete task.candidateEventId;
         if (isTerminal(task)) throw new Error("Resume the closed task before starting");
         task.phase = "running";
@@ -1034,6 +1159,7 @@ export class TaskLedger {
         this.#sameSession(task, "work", event.sessionId);
         task.phase = "running";
         task.candidateEventId = event.id;
+        delete task.goalReview;
         task.reviewDisposition = undefined;
         const operation = operationCheckpoint(event.operation, event.toolReceipts ?? []);
         task.work = { eventId: event.id, sessionId: event.sessionId, result: event.result, instruction: event.instruction,
@@ -1072,7 +1198,7 @@ export class TaskLedger {
           throw new Error("Lead verification has no matching work result");
         this.#sameSession(task, "work", event.sessionId);
         task.reviewDisposition = undefined;
-        task.review = { eventId: event.id, requirements: event.requirements, requirementEventId: task.requirementEventId, sessionId: event.sessionId, accepted: true, finalApproved: true,
+        task.review = { eventId: event.id, workEventId: event.workEventId, requirements: event.requirements, requirementEventId: task.requirementEventId, sessionId: event.sessionId, accepted: true, finalApproved: true,
           verifiedBy: "lead", reason: task.work.leadVerification, artifact: task.work.artifact, at };
         if (task.interruption?.reason === "unreviewed-result") task.interruption = undefined;
         return;
@@ -1081,17 +1207,24 @@ export class TaskLedger {
           (event.workEventId && event.workEventId !== task.work.eventId)) {
           throw new Error("Review has no matching work result");
         }
-        this.#sameSession(task, "review", event.sessionId);
+        this.#sameSession(task, event.role ?? "review", event.sessionId);
+        if (event.role === "goal-review" && event.completionOnly) {
+          task.goalReview = { eventId:event.id, workEventId:task.work.eventId, requirementEventId:task.requirementEventId,
+            requirements:event.requirements, sessionId:event.sessionId, accepted:event.accepted, reason:event.reason,
+            ...(event.accepted && event.finalApproved !== undefined && {finalApproved:event.finalApproved}), at };
+          if (task.interruption?.reason === "unreviewed-result" || task.interruption?.reason === "review-decision-missing") task.interruption = undefined;
+          return;
+        }
         task.reviewDisposition = undefined;
         if (task.operationGoal && !task.work.operation && event.accepted && event.finalApproved && event.verification?.stage === "verified")
           task.work.operation = operationCheckpoint(event.verification, task.work.toolReceipts ?? []);
         const finalApproved = event.finalApproved;
-        task.review = { eventId: event.id, requirements: event.requirements, requirementEventId: task.requirementEventId, sessionId: event.sessionId, accepted: event.accepted, reason: event.reason,
+        task.review = { eventId: event.id, workEventId: task.work.eventId, requirements: event.requirements, requirementEventId: task.requirementEventId, sessionId: event.sessionId, ...(event.role && {role:event.role}), accepted: event.accepted, reason: event.reason,
           ...(event.accepted && event.artifact && { artifact: event.artifact }),
-          ...(event.accepted && finalApproved !== undefined && { finalApproved }),
+          ...((event.role === "goal-review" || event.accepted) && finalApproved !== undefined && { finalApproved }),
           ...(event.accepted && event.authorizationHandoffApproved !== undefined && { authorizationHandoffApproved: event.authorizationHandoffApproved }),
           ...(event.accepted && finalApproved && event.requesterReply && { requesterReply: event.requesterReply }), at };
-        if (task.interruption?.reason === "unreviewed-result") task.interruption = undefined;
+        if (task.interruption?.reason === "unreviewed-result" || task.interruption?.reason === "review-decision-missing") task.interruption = undefined;
         return;
       }
       case "review-disposition": {
@@ -1120,6 +1253,7 @@ export class TaskLedger {
         task.delivery = undefined;
         task.closure = undefined;
         task.review = undefined;
+        delete task.goalReview;
         task.reviewDisposition = undefined;
         return;
       case "delivered": {
@@ -1176,7 +1310,6 @@ export class TaskLedger {
           if ((receipt.recipientId ?? (receipt.assistance?.conversationWide ? receipt.assistance.conversationId : undefined)) !== plan.assignee) throw new Error("Assistance was sent to a different recipient");
           if (!assistanceDeadline(receipt.assistance?.checkAt)) throw new Error("Assistance requires a recorded deadline");
           // 首次等待沿用发送期限。原 Lead 根据后续回复决定的复核时间独立保留。
-          if (!task.settlement && receipt.assistance?.authorizationRequester) plan.checkAt = timestamp(receipt.assistance.checkAt);
           if (task.interruption?.reason === "assistance-failed" || task.interruption?.eventId === assistanceBreakpointId(plan.receiptId)) task.interruption = undefined;
         }
         if (plan.kind === "prerequisite") {
@@ -1191,7 +1324,7 @@ export class TaskLedger {
     }
   }
 
-  #sameSession(task: Task, role: "work" | "review", sessionId: string): void {
+  #sameSession(task: Task, role: "work" | "review" | "goal-review", sessionId: string): void {
     if (task.sessions[role] && task.sessions[role] !== sessionId) {
       throw new Error(role + " result belongs to a different session");
     }
@@ -1200,8 +1333,11 @@ export class TaskLedger {
 
   #sentReceipt(task: Task, id: string, purpose: "reply" | "assistance"): RecordedReceipt {
     const receipt = this.receipt(id);
+    // A final result belongs to the exact destination selected by Lead, even
+    // when the original request came from another conversation.
+    const destinations = purpose === "reply" && task.work?.resultRequest ? [task.work.resultRequest.source] : task.sources;
     if (!receipt || receipt.taskId !== task.id || receipt.purpose !== purpose || receipt.outcome !== "sent" ||
-      !task.sources.some(source => sameSource(source, receipt.source))) {
+      !destinations.some(source => sameSource(source, receipt.source))) {
       throw new Error("No confirmed " + purpose + " receipt for this task and source");
     }
     return receipt;
@@ -1240,3 +1376,5 @@ export class TaskLedger {
     }
   }
 }
+
+

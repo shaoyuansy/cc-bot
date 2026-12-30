@@ -9,6 +9,9 @@ import { buildSessionOptions, startSession } from "../src/runtime.ts";
 import { reviewAgents } from "../src/review/roles.ts";
 import { openConversation } from "../src/conversation.ts";
 import { fixture } from "./sdk-fixture.ts";
+import { fileURLToPath } from "node:url";
+import { ChannelGateway, ChannelStore, DingTalkChannel } from "../src/channels/index.ts";
+import { startChannelLookup, queryChannelLookup } from "../src/channels/lookup.ts";
 
 test("all four roles use native SDK bypass and Router can query its runtime data", () => {
   const workspace = tmpdir();
@@ -17,7 +20,7 @@ test("all four roles use native SDK bypass and Router can query its runtime data
     assert.equal(options.permissionMode, "bypassPermissions");
     assert.equal(options.extraArgs?.autocompact,"193000");
     assert.equal(options.allowDangerouslySkipPermissions, true);
-    assert.equal(Array.isArray(options.tools) && options.tools.includes("Bash"), role === "work" || role === "router");
+    assert.ok(Array.isArray(options.tools) && options.tools.includes("Bash"));
   }
 });
 
@@ -28,6 +31,87 @@ test("temporary Contact role is read-only and returns a route without peer tools
   assert.ok(!options.allowedTools?.includes("SendMessage"));
   assert.ok(!options.allowedTools?.includes("Agent"));
   assert.match(JSON.stringify(options.systemPrompt), /temporary Contact session/);
+});
+
+test("native Contact independently queries live Bot channels through one operator", {timeout:30000}, async t => {
+  const operator=fileURLToPath(new URL("../src/operators/channels.ts",import.meta.url)).replaceAll("\\","/");
+  const command=(args:string)=>"node "+JSON.stringify(operator)+" "+args;
+  const wire:string[][]=[], extensionQueries:string[]=[];
+  const resolved: {channel:string;conversationId:string;recipientId:string}[]=[];
+  const f=await fixture(t,body=>{
+    const system=JSON.stringify(body.system);
+    assert.match(system,/Use the Bot channel operator/);
+    assert.doesNotMatch(system,/CC_DINGTALK_BINARY|conversation-info --open-dingtalk-id/);
+    const result=body.messages.at(-1)?.content?.find((block:any)=>block.type==="tool_result");
+    if(!result) return {type:"tool_use",name:"Bash",id:"toolu_channel_list",input:{command:command("list"),description:"List Bot lookup channels"}};
+    assert.ok(!result.is_error);
+    const text=typeof result.content==="string"?result.content:result.content?.find((block:any)=>block.type==="text")?.text;
+    const value=JSON.parse(text.split(/\r?\n/)[0].trim());
+    if(result.tool_use_id==="toolu_channel_list"){
+      assert.deepEqual(value.channels,["dingtalk","extension"]);
+      return {type:"tool_use",name:"Bash",id:"toolu_channel_ding",input:{command:command('lookup dingtalk "Exact name"'),description:"Look up selected person"}};
+    }
+    assert.equal(value.status,"resolved");
+    const {channel,conversationId,recipientId}=value;
+    resolved.push({channel,conversationId,recipientId});
+    if(result.tool_use_id==="toolu_channel_ding") return {type:"tool_use",name:"Bash",id:"toolu_channel_extension",input:{command:command('lookup extension "Exact name"'),description:"Look up selected person through the other configured channel"}};
+    return {type:"text",text:"Both live routes checked."};
+  });
+  const ding=new DingTalkChannel({selfSenderId:"fixture-self",transport:{
+    async *events(){throw Error("lookup must not subscribe")},
+    async run(args){
+      wire.push([...args]);
+      if(args.includes("+search-user"))return {outcome:"success",data:{count:1,users:[{name:"Exact name",openDingTalkId:"named-peer"}]}};
+      if(args.includes("+conversation-info"))return {outcome:"success",data:{conversationInfo:{openConversationId:"private-room",singleChat:true}}};
+      if(args.includes("+messages-send"))return {outcome:"success",data:{sendReceipt:{openTaskId:"pending"}}};
+      if(args.includes("+messages-query-send-status"))return {outcome:"success",data:{result:{sendStatus:"SUCCESS",openMessageId:"confirmed",openConversationId:"private-room"}}};
+      throw Error("unhandled fixture query");
+    }
+  }});
+  const store=new ChannelStore(":memory:");
+  const gateway=new ChannelGateway({store,adapters:[ding,{
+    id:"extension",
+    async resolveDirectAssistanceRecipient(name){extensionQueries.push(name); return {channel:"extension",conversationId:"ext-room",recipientId:"ext-peer"};},
+    async send(intent){return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"ext-confirmed"};}
+  }]});
+  const lookup=await startChannelLookup(f.dataDir,gateway);
+  try{
+    for await(const e of startSession({...f,role:"contact",input:"Find the selected Exact name on available Bot channels."})){
+      if(e.type==="result") assert.equal(e.subtype,"success");
+    }
+    assert.deepEqual(resolved,[
+      {channel:"dingtalk",conversationId:"private-room",recipientId:"named-peer"},
+      {channel:"extension",conversationId:"ext-room",recipientId:"ext-peer"}
+    ]);
+    assert.deepEqual(extensionQueries,["Exact name"]);
+    assert.ok(wire[0]?.includes("+search-user")&&wire[1]?.includes("+conversation-info"));
+    // Lookup ran on the live adapter: its resolved peer is already available
+    // for the existing send path, not merely an address from a separate process.
+    const receipt=await gateway.send({...resolved[0]!,id:"fixture-ding-send",text:"Fixture only"});
+    assert.equal(receipt.state,"pending");
+    assert.equal((await gateway.refresh(receipt.id))?.messageId,"confirmed");
+    assert.ok(wire.find(args=>args.includes("+messages-send"))?.includes("--chat-id"));
+    assert.equal((await gateway.send({...resolved[1]!,id:"fixture-extension-send",text:"Fixture only"})).messageId,"ext-confirmed");
+  } finally {
+    await lookup.close();
+    store.close();
+  }
+  await assert.rejects(queryChannelLookup(f.dataDir));
+});
+
+test("native peer receipt timeout starts after SendMessage submission", { timeout: 10000 }, async t => {
+  const f = await fixture(t, () => ({ type: "text", text: "ready" }));
+  const { openRoleRunner } = await import("../src/role-runner.ts");
+  const runner = openRoleRunner({ ...f, role: "review", sessionName: "cc-receipt-timeout-" + process.pid });
+  try {
+    const pending = runner.receivePeer("receipt-required", async (_publisher, progress) => {
+      progress.submitted();
+    }, undefined, 25);
+    await assert.rejects(pending, (error: unknown) =>
+      error instanceof Error && (error as Error & { code?: string }).code === "peer-not-received");
+  } finally {
+    await runner.close();
+  }
 });
 
 test("compaction guidance follows the active role, including read-only Lead turns", () => {
@@ -275,24 +359,32 @@ test("verification forks the original native client context without starting the
   assert.equal(await readFile(statePath,"utf8"),originalScheme);
 });
 
-test("the review role does not offer shell or write tools to the model", { timeout: 60000 }, async (t) => {
-  const f = await fixture(t, () => ({ type: "text", text: "Review connected" }));
-  let result: string | undefined;
-  for await (const event of startSession({ ...f, role: "review", input: "Confirm the review role" })) {
-    if (event.type === "result" && event.subtype === "success") result = event.result;
+for (const role of ["control","review","goal-review"] as const)
+test(role+" can directly verify evidence with the Thread's native tools", {timeout:60000}, async t=>{
+  const f=await fixture(t,(request,n)=>{
+    const names=request.tools.map((tool:{name:string})=>tool.name);
+    for(const name of ["Read","Bash","Edit","Write","Skill","Agent","Workflow","SendMessage","ListAgents","TaskCreate","TaskList","TaskGet","TaskUpdate","TaskStop"])
+      assert.ok(names.includes(name),name+" in "+role);
+    if(n===1) return {type:"tool_use",id:"toolu_thread_read",name:"Bash",input:{command:"echo confirmed-thread-evidence",description:"Check fixture evidence"}};
+    assert.match(JSON.stringify(request.messages.at(-1)),/confirmed-thread-evidence/);
+    return {type:"text",text:"Evidence verified."};
+  });
+  let result:string|undefined;
+  for await(const event of startSession({...f,role,input:"Verify the recorded evidence."})) {
+    if(event.type==="result"&&event.subtype==="success") result=event.result;
   }
-  assert.equal(result, "Review connected");
-  const toolNames = f.requests[0].tools.map((x: { name: string }) => x.name);
-  assert.ok(toolNames.includes("Read"));
-  assert.equal(toolNames.some((name: string) => /^(Bash|Write|Edit|mcp__)/.test(name)), false);
+  assert.equal(result,"Evidence verified.");
 });
+
 
 test("a scoped outward review uses one native verdict without spawning specialists", { timeout: 30000 }, async (t) => {
   const verdict = {accepted:true,reason:"The notice is supported."};
   const f = await fixture(t, request => {
     assert.ok(request.tools.some((tool: {name:string}) => tool.name === "StructuredOutput"));
     assert.ok(request.tools.some((tool: {name:string}) => tool.name === "Read"));
-    assert.ok(!request.tools.some((tool: {name:string}) => /^(Agent|Workflow|Write|Edit|Bash|SendMessage)$/.test(tool.name)));
+    for(const name of ["Agent","Workflow","Write","Edit","Bash","SendMessage","TaskCreate","TaskGet","TaskList","TaskUpdate"])
+      assert.ok(request.tools.some((tool:{name:string})=>tool.name===name),name);
+    assert.match(JSON.stringify(request.system),/independent authorization operation reviewer/);
     return {type:"tool_use",id:"toolu_outward_verdict",name:"StructuredOutput",input:verdict};
   });
   const {runRole}=await import("../src/role-runner.ts");
@@ -349,7 +441,7 @@ test("a verified Lead round updates existing memory and a separate native sessio
   },run:async(options,turn,observe,publisher,onResult)=>{
     if(options.replyReview) return fixtureResult("fixture-reply-review",{accepted:true,text:turn.message,reason:"The draft can be sent."});
     if(options.role==="router") return fixtureResult("fixture-router",{action:"work",title:"Check the comparison",instruction:"Compare the sample."});
-    if(options.role==="review") return fixtureResult("fixture-review",{accepted:true,finalApproved:false,reason:"Sample checked; wait for export."});
+    if((options.role === "review" || options.role === "goal-review")) return fixtureResult("fixture-review",{accepted:true,finalApproved:false,reason:"Sample checked; wait for export."});
     if(options.readOnlyProgress) return fixtureResult("fixture-disposition",{action:"follow_up",followUp:{kind:"time",nextStep:"Check the planned export",assignee:"lead",checkAt:"2090-01-01T00:00:00Z"}});
     return runRole(options,turn,observe,publisher,onResult);
   }});
@@ -374,6 +466,9 @@ for(const followUpSocket of [false,true]) test("Lead sizes its team on demand, r
   const f = await fixture(t, body => {
     const system = JSON.stringify(body.system), history = JSON.stringify(body.messages);
     if (system.includes("independent team member")) {
+      assert.doesNotMatch(system,/or delegate further/);
+      for(const name of ["Read","Agent","Workflow","Bash","Edit","Write","TaskCreate","TaskList","TaskGet","TaskUpdate"])
+        assert.ok(body.tools.some((tool:{name:string})=>tool.name===name),name+" in Team member");
       const n = history.match(/fixture-assignment-(\d)/g)?.at(-1)?.at(-1);
       assert.ok(n);
       if (n==="1") assert.ok(history.includes("fixture-assignment-0"), "follow-up retains the original member context");
@@ -415,6 +510,10 @@ test("Think uses the full Work capability with its own advisory role", () => {
   assert.equal(think.permissionMode,work.permissionMode);
   assert.match(JSON.stringify(think.systemPrompt),/You are Think, the independent thinking member/);
   assert.match(JSON.stringify(think.systemPrompt),/alternatives and their tradeoffs/);
+  const system=JSON.stringify(think.systemPrompt);
+  for(const phrase of ["actual intent and business need","problem or root cause","proposed change is necessary or the best solution","Analyze the full impact","other issues with the same root cause","potential regressions","what could stop working","actionable recommendations","Lead owns decisions, implementation and outward replies"])
+    assert.ok(system.includes(phrase),phrase);
+  assert.match(system,/not the independent completion or authorization reviewer/);
   assert.doesNotMatch(JSON.stringify(think.systemPrompt),/You are Work\. Execute/);
 });
 
@@ -429,6 +528,8 @@ test("native peer messaging Think investigates during Lead work and resumes the 
   const f=await fixture(t,body=>{
     const system=JSON.stringify(body.system), history=JSON.stringify(body.messages);
     if(system.includes("You are Think, the independent thinking member")){
+      for(const name of ["Read","Agent","Workflow","Bash","Edit","Write","TaskCreate","TaskList","TaskGet","TaskUpdate"])
+        assert.ok(body.tools.some((tool:{name:string})=>tool.name===name),name+" in Think");
       assert.ok(history.includes("original-request-"+phase),history.slice(-1000));
       assert.ok(history.includes("business-background-"+phase));
       const latest=JSON.stringify(body.messages.at(-1));
@@ -828,33 +929,66 @@ test("resident Router does not consume an older native peer result as the next u
   } finally {finishPeer.resolve();await Promise.all([router.close(),sender.close()]);}
 });
 
-test("resumed Lead switches between ledger decision and real execution even with a recorded SDK prompt", {timeout:60000}, async t=>{
+test("resumed Lead can directly read evidence and maintain TODO in every substantive turn", {timeout:60000}, async t=>{
   let path:string;
-  const f=await fixture(t,(_body,n)=>n===2
-    ? {type:"tool_use",id:"toolu_execute_read",name:"Read",input:{file_path:path}}
-    : {type:"text",text:"done"});
+  const modes=[
+    {name:"execute",options:{}},
+    {name:"ledger-decision",options:{readOnlyProgress:true}},
+    {name:"task-message",options:{readOnlyProgress:true,readTaskEvidence:true,nativeReplyPeer:true}},
+    {name:"verification",options:{readOnlyProgress:true,liveVerification:true,nativeReplyPeer:true}},
+    {name:"settlement",options:{readOnlyProgress:true}}
+  ];
+  let i=0;
+  let taskId:string|undefined;
+  let toolNames:string[]|undefined;
+  const f=await fixture(t,(body)=>{
+    const mode=modes[i]!.name, all=JSON.stringify(body.messages);
+    // Every actual model request, including resume from an older prompt,
+    // uses the same set of ordinary Work tools.
+    const names=body.tools.map((tool:{name:string})=>tool.name).sort();
+    toolNames??=names;
+    assert.deepEqual(names,toolNames);
+    for(const name of ["Read","Bash","Edit","Write","Skill","Agent","Workflow","SendMessage","ListAgents","TaskCreate","TaskList","TaskGet","TaskUpdate","TaskStop"])
+      assert.ok(names.includes(name),name+" in "+mode);
+    if(!all.includes("toolu_fixture_read_"+mode)) return {type:"tool_use",id:"toolu_fixture_read_"+mode,name:"Read",input:{file_path:path}};
+    assert.match(all,/confirmed-by-native-read/);
+    if(!all.includes("toolu_fixture_todo_"+mode)) {
+      if(mode==="execute") return {type:"tool_use",id:"toolu_fixture_todo_"+mode,name:"TaskCreate",input:{subject:"Return the verified result",description:"Unresolved until checked."}};
+      if(mode==="ledger-decision"||mode==="task-message") return {type:"tool_use",id:"toolu_fixture_todo_"+mode,name:"TaskList",input:{}};
+      assert.ok(taskId);
+      if(mode==="settlement")return {type:"tool_use",id:"toolu_fixture_todo_"+mode,name:"TaskUpdate",input:{taskId,status:"completed"}};
+      return {type:"tool_use",id:"toolu_fixture_todo_"+mode,name:"TaskGet",input:{taskId}};
+    }
+    const result=JSON.stringify(body.messages.at(-1));
+    if(mode==="execute"){
+      taskId=result.match(/Task #(\d+) created/i)?.[1];
+      assert.ok(taskId);
+    } else if(mode==="settlement") assert.match(result,/updated/i);
+    else assert.match(result,/Return the verified result/);
+    return {type:"text",text:"done"};
+  });
   path=join(f.workspace,"status.txt");
   await writeFile(path,"confirmed-by-native-read");
   let sessionId:string|undefined;
-  for(const mode of ["decide","execute","decide-again"]) {
-    const decision=mode!=="execute";
-    const options=buildSessionOptions({...f,role:"work",resume:sessionId,readOnlyProgress:decision,guidance:"active-mode-"+mode+"."});
-    // Simulate a session recorded before the fix, then reuse that exact session twice.
+  for(i=0;i<modes.length;i++){
+    const mode=modes[i]!;
+    const options=buildSessionOptions({...f,role:"work",resume:sessionId,...mode.options,guidance:"active-mode-"+mode.name+"."});
+    // The actual session was created before the current prompt.
     if(!sessionId) options.systemPrompt={type:"preset",preset:"claude_code",append:"legacy-decision-only",snapshot:true};
-    for await(const e of query({prompt:mode,options})) if(e.type==="result") {
+    for await(const e of query({prompt:mode.name,options})) if(e.type==="result") {
       assert.equal(e.subtype,"success");
       sessionId??=e.session_id;
       assert.equal(e.session_id,sessionId);
     }
     assert.ok(sessionId);
     const request=f.requests.at(-1);
-    if(mode==="decide"){assert.match(JSON.stringify(request.system),/legacy-decision-only/);continue;}
-    assert.ok(JSON.stringify(request.system).includes("active-mode-"+mode+"."));
+    if(i===0){assert.match(JSON.stringify(request.system),/legacy-decision-only/);continue;}
+    assert.ok(JSON.stringify(request.system).includes("active-mode-"+mode.name+"."));
     assert.doesNotMatch(JSON.stringify(request.system),/legacy-decision-only/);
-    assert.equal(request.tools.some((tool:{name:string})=>tool.name==="Bash"),!decision);
-    if(!decision)assert.match(JSON.stringify(request.messages),/confirmed-by-native-read/);
   }
+  assert.ok(f.requests.every(r=>!r.messages.some(m=>JSON.stringify(m).includes('"name":"Agent","input"'))),"Lead used its own evidence and task tools");
 });
+
 
 test("resumed reviewer receives the current return address", {timeout:60000}, async t=>{
   const f=await fixture(t,()=>({type:"text",text:"checked"}));
@@ -1044,6 +1178,10 @@ for(const bySocket of [false,true]) test("native Team members exchange dependent
     }
     assert.match(sys,/确定跨成员共用的设计决策、接口约定及共同验收事实/);
     assert.match(sys,/沿能力边界分派可独立交付和验收的 Goal/);
+    for(const phrase of ["简单或能直接查证的事项自己处理","自主实现、自验并返回证据","可独立推进的并行","有实际依赖时直接协作","不要按开发、测试、文档等阶段或操作步骤机械拆分","高度耦合时保留为一个 Goal","根据成果和依赖动态调整分工","整合验证整体结果"])
+      assert.ok(sys.includes(phrase),phrase);
+    assert.equal(sys.split("沿能力边界分派可独立交付和验收的 Goal").length,2);
+    assert.doesNotMatch(sys,/Wait for each member's evidence before assigning it more work/);
     prefix=sys.match(/cc-member-[a-f0-9-]+-/)![0];
     if(history.includes(resultA)&&history.includes(resultB)) return {type:"text",text:"Verified combined team outcome"};
     if(!history.includes("toolu_assign_source")) return send("toolu_assign_source",prefix+"source","verify-source");
@@ -1079,8 +1217,11 @@ test("native Team one-way facts wake an idle member repeatedly without requiring
   const send=(id:string,to:string,message:string)=>({type:"tool_use",id,name:"SendMessage",input:{to,message,summary:"Return useful evidence"}});
   const f=await fixture(t,body=>{
     const sys=JSON.stringify(body.system),history=JSON.stringify(body.messages);
-    const fact="Verified schema fact "+phase+" uses a stable key.";
-    const aDone="A completed schema check "+phase+".";
+    // Derive the phase from the actual delivered input, not the outer test loop.
+    // A member can still finish its previous native turn after Lead has received its outcome.
+    const inputPhase=Number([...history.matchAll(/(?:Check fixture phase |Check the schema phase |Verified schema fact )(\d+)/g)].at(-1)?.[1] ?? 1);
+    const fact="Verified schema fact "+inputPhase+" uses a stable key.";
+    const aDone="A completed schema check "+inputPhase+".";
     if(sys.includes("independent team member")){
       assert.match(sys,/A one-way fact does not require a reply/);
       if(sys.includes("Your address is "+prefix+"receiver")){
@@ -1092,16 +1233,16 @@ test("native Team one-way facts wake an idle member repeatedly without requiring
         if(!history.includes("toolu_receiver_done")) return send("toolu_receiver_done",lead,bDone);
         return {type:"text",text:"My outcome is returned."};
       }
-      if(!history.includes("toolu_oneway_fact_"+phase)) return send("toolu_oneway_fact_"+phase,prefix+"receiver",fact);
-      if(!history.includes("toolu_sender_done_"+phase)) return {...send("toolu_sender_done_"+phase,lead,aDone),wait:observed.promise};
+      if(!history.includes("toolu_oneway_fact_"+inputPhase)) return send("toolu_oneway_fact_"+inputPhase,prefix+"receiver",fact);
+      if(!history.includes("toolu_sender_done_"+inputPhase)) return {...send("toolu_sender_done_"+inputPhase,lead,aDone),wait:observed.promise};
       return {type:"text",text:"My outcome is returned."};
     }
     prefix=sys.match(/cc-member-[a-f0-9-]+-/)![0];
     if(!history.includes("toolu_assign_receiver")) return send("toolu_assign_receiver",prefix+"receiver","Check the independent evidence.");
     if(!history.includes(bDone))return {type:"text",text:"Waiting for receiver outcome."};
-    if(!history.includes("toolu_assign_sender_"+phase)) return send("toolu_assign_sender_"+phase,prefix+"sender","Check the schema; share relevant findings with receiver.");
+    if(!history.includes("toolu_assign_sender_"+inputPhase)) return send("toolu_assign_sender_"+inputPhase,prefix+"sender","Check the schema phase "+inputPhase+"; share relevant findings with receiver.");
     if(!history.includes(aDone))return {type:"text",text:"Waiting for sender outcome."};
-    return {type:"text",text:"Both independent outcomes verified "+phase};
+    return {type:"text",text:"Both independent outcomes verified "+inputPhase};
   });
   const runner=openRoleRunner({...f,role:"work",teamLead:true,sessionName:lead});
   try {

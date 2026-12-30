@@ -10,7 +10,7 @@ for (const batch of [false, true]) test("Router outlines and directly sends its 
   const f=await fixture(t,(req,n)=>{
     const current=JSON.stringify(req.messages.at(-1));
     assert.doesNotMatch(current,/<reply_reviewer_prefix>|router-reply-verdict:/);
-    assert.doesNotMatch(JSON.stringify(req.system),/You are the independent outward reply reviewer/);
+    assert.doesNotMatch(JSON.stringify(req.system),/You are the independent authorization operation reviewer/);
     const decisions=questions.flatMap((q,i)=>current.includes(q)?[{position:i+1,decision:{action:"reply",outline:{recipient:"requester",conclusion:replies[i]},text:replies[i]}}]:[]);
     if (!decisions.length) return {type:"text",text:"Recorded."};
     const input=decisions.length>1 ? {action:"batch",decisions} : decisions[0]!.decision;
@@ -23,6 +23,6 @@ for (const batch of [false, true]) test("Router outlines and directly sends its 
     for(let i=0;i<(batch?2:1);i++) service.channels.receive({channel:"fixture",conversationId:"room",messageId:"q"+i,senderId:"requester",kind:"message",text:questions[i]!,occurredAt:Date.now(),revision:"1"});
     for(let n=0;n<200 && seen.length<(batch?2:1);n++) await new Promise(r=>setTimeout(r,100));
     assert.deepEqual(seen,replies.slice(0,batch?2:1));
-    assert.equal(service.app.snapshot().events?.filter(e=>e.role==="review").length??0,0);
+    assert.equal(service.app.snapshot().events?.filter(e=>(e.role === "review" || e.role === "goal-review")).length??0,0);
   } finally {await service.close();}
 });

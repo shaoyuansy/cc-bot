@@ -14,6 +14,10 @@ test("Lead settlement waits only for a dependency that prevents remaining work",
   assert.match(settlementGuide,/Wait only for a real dependency that prevents further progress/);
   assert.match(settlementGuide,/resolve pending receipt checks and internal cooperation independently unless the remaining work actually depends on them/);
   assert.match(settlementGuide,/scope:'round'/);
+  assert.match(settlementGuide,/Do not use quiet_close while the current goal still depends on an external person/);
+  assert.match(settlementGuide,/internal SendMessage or peer receipt is not an external assistance receipt/i);
+  assert.match(settlementGuide,/internal session handoff.*not external result delivery/i);
+  assert.match(settlementGuide,/no outward result destination.*quiet_close/i);
 });
 
 test("Lead may block while choosing a timed follow-up", () => {
@@ -32,6 +36,9 @@ test("round-scoped settlement does not close the parent task", () => {
   const parsed = parseSettlement({decision:{kind:"quiet_close",scope:"round",reason:"Only the confirmation round is complete."}});
   assert.equal(parsed?.decision.scope,"round");
   assert.equal(parseSettlement({decision:{kind:"complete",scope:"round",reason:"Invalid parent completion."}}),undefined);
+  assert.equal(parseSettlement({decision:{kind:"wait",scope:"round",reason:"Invalid wait scope."},update:{action:"follow_up",plan:{
+    kind:"time",trigger:"automatic",condition:"Check again",assignee:"Lead",nextStep:"Check again",checkAt:"2090-01-01T00:00:00Z"
+  }}}),undefined);
 });
 
 const timer=(checkAt:string)=>({decision:{kind:"wait",reason:"等待核查结果"},update:{action:"follow_up",plan:{
@@ -40,6 +47,7 @@ const timer=(checkAt:string)=>({decision:{kind:"wait",reason:"等待核查结果
 const close={decision:{kind:"quiet_close",reason:"核查已结束，无需再通知"}};
 const tool=(id:string,name:string,input:object)=>({type:"tool_use",id:"toolu_"+id,name,input});
 const answer=(id:string,input:object)=>tool(id,"StructuredOutput",input);
+const requestHasReturnedWorkflow=(body:any)=>body.messages.some((message:any)=>Array.isArray(message.content) && message.content.some((part:any)=>part.type==="tool_result" && part.tool_use_id==="toolu_launch" && JSON.stringify(part.content).includes("verified-leaf")));
 
 for (const mode of ["external-wait","timer","peer","timeout","agent","premature","workflow","repair","exhaust","restart","orphaned-timer","unknown-reply","ordinary-reply","stale-follow-up","stale-quiet-close"]) {
   test("Lead settlement "+mode,{timeout:80000},async t=>{
@@ -47,18 +55,19 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
     let continued="",partial=0,externalChecks=0,endingReviews=0,externalResume=false;
     const gate=Promise.withResolvers<void>();
     const reminder=Promise.withResolvers<void>();
+    const firstWorkflowWait=Promise.withResolvers<void>();
     const f=await fixture(t,body=>{
       const sys=JSON.stringify(body.system),last=JSON.stringify(body.messages.at(-1)),all=JSON.stringify(body.messages);
-      if (sys.includes("Review the proposed ending, not just the wording")) {
+      if ((sys.includes("Review goal integrity, not wording") || body.tools?.some((tool:any)=>tool.name==="StructuredOutput" && tool.input_schema?.properties?.goalStatus))) {
         if(mode==="external-wait") {endingReviews++;assert.match(last,/lastCheck/);}
-        return answer("ending-review",{accepted:true,finalApproved:true,reason:"The fixture verifies the proposed ending."});
+        return answer("ending-review",{accepted:true,goalStatus:mode==="external-wait"?"waiting":"complete",finalApproved:true,reason:"The fixture verifies the proposed ending."});
       }
       const send=preparedRouterSend(body,"toolu_publish");
       if (send) {lead=send.input.to;return send;}
       if(continued && sys.includes("You are Router") && last.includes("版本已确认") && !last.includes("toolu_publish"))
         return answer("continue"+partial,{action:"work",taskId:continued,instruction:"版本已确认，继续等原求助中缺少的摘要"});
       if(continued && !sys.includes("You are Router")){
-        const fixing=last.includes("No delivery receipt for the submitted assistance receiptId");
+        const fixing=last.includes("No delivery receipt for the submitted assistance receiptId") || last.includes("receiptId is not a recorded assistance receipt") || last.includes("receiptId is not an assistance receipt");
         if(fixing) {
           repairs++;
         }
@@ -87,12 +96,12 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
         leaf=true;
         return {type:"text",text:"verified-leaf",wait:gate.promise};
       }
-      if(last.includes("verified-leaf"))return answer("closed",close);
+      if(last.includes("verified-leaf") || mode==="workflow" && requestHasReturnedWorkflow(body))return answer("closed",close);
       if(mode==="external-wait" && externalResume){
         assert.match(all,/Original unresolved waiting condition/);
         return answer("resumed-wait",timer(new Date(Date.now()+240000).toISOString()));
       }
-      if(mode==="external-wait" && all.includes("toolu_first")){
+      if(mode==="external-wait" && (all.includes("toolu_first") || last.includes("Ledger notice") || last.includes("ledger-notice"))){
         externalChecks++;
         if(externalChecks===1){
           const next=timer(new Date(Date.now()+120000).toISOString());
@@ -106,6 +115,12 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
       }
       if(mode==="stale-follow-up" && last.includes("Ledger notice"))
         return answer("stale-follow-up",timer(new Date(Date.now()-1000).toISOString()));
+      if(mode==="stale-follow-up" && last.includes("previous settlement output was rejected because its follow-up checkAt was not strictly in the future")) {
+        repairs++;
+        assert.match(last,/Current time:/);
+        assert.match(sys,/Compute every new checkAt from the Current time in this turn/i);
+        return answer("stale-follow-up-correction",timer(new Date(Date.now()+120000).toISOString()));
+      }
       if (mode==="ordinary-reply") {
         if (last.includes("Ledger notice")) {
           assert.match(last,/no confirmed, independently approved final delivery for this round/i);
@@ -113,14 +128,14 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
           repairs++;
           return answer("ordinary-reply-closed",close);
         }
-        assert.match(sys,/final delivery for the current round/);
+        assert.match(sys,/handed it to Router with final:true/);
         assert.match(sys,/latest input only shares information without a new request/);
         const task=row()!, round=task.settlement?.roundId;
         assert.ok(round && task.source);
         ledger.recordReceipt({id:round+":delivery",taskId:task.id,source:task.source,purpose:"reply",outcome:"sent",messageId:"ordinary-reply"});
         return answer("ordinary-reply-complete",{decision:{kind:"complete",reason:"已有普通回复送达回执"}});
       }
-      if(mode==="unknown-reply" && last.includes("No valid settlement")){
+      if(mode==="unknown-reply" && (last.includes("No valid settlement") || last.includes("Ledger notice"))){
         assert.ok(last.includes("The stop check did not pass"));
         assert.ok(last.includes("Invalid decision or missing follow_up plan"));
         repairs++;
@@ -131,11 +146,11 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
         return answer("resume",{decision:{kind:"blocked",reason:"等待原求助回复"},update:{action:"follow_up",
           plan:{kind:"person",assignee:"alice",receiptId:"interrupted:assistance",nextStep:"读回复",checkAt:"2090-01-01T00:00:00Z"}}});
       }
-      if(mode==="orphaned-timer" && all.includes("toolu_first")){
+      if(mode==="orphaned-timer" && (all.includes("toolu_first") || last.includes("Ledger notice") || last.includes("ledger-notice"))){
         received++;
         return answer("new-timer",timer("2090-01-01T00:00:00Z"));
       }
-      if(mode==="timer" && all.includes("toolu_first"))return answer("closed",close);
+      if(mode==="timer" && (all.includes("toolu_first") || last.includes("Ledger notice") || last.includes("ledger-notice")))return answer("closed",close);
       if(mode==="repair" || mode==="exhaust"){
         if(last.includes("No valid settlement") || last.includes("Ledger notice")){
           repairs++;
@@ -149,7 +164,8 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
         if(mode==="workflow")return tool("launch","Workflow",{script:'export const meta={name:"probe",description:"verify"};return await agent("leaf-probe",{label:"check"});'});
       }
       if(mode==="premature")return answer("first",close);
-      return answer("first",mode==="workflow"?{decision:{kind:"wait",reason:"未填计划"}}:timer(new Date(Date.now()+60000).toISOString()));
+      const first=answer("first",timer(new Date(Date.now()+60000).toISOString()));
+      return mode==="workflow" ? {...first,wait:firstWorkflowWait.promise} : first;
     });
     const store=new ChannelStore(join(f.dataDir,"in.sqlite"));
     const db=join(f.dataDir,"tasks.sqlite");
@@ -169,7 +185,18 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
       if(mode==="exhaust" || mode==="timeout")assert.ok(app.setAssistanceFallbackChannel("fixture","operations"));
       const poll=app.poll();
       if(["agent","peer","timeout","workflow","premature"].includes(mode)){
-        await until(()=>leaf && !!row()?.sessions.work && (mode==="workflow" || mode==="premature" || !!row()?.followUp));
+        if(mode==="workflow"){
+          // Exercise the observed CI ordering deterministically: the SDK leaf
+          // starts before the fixture returns the Lead's first wait decision.
+          await until(()=>leaf && !!row()?.sessions.work);
+          assert.equal(row()?.followUp,undefined);
+          assert.equal(received,0);
+          firstWorkflowWait.resolve();
+        }
+        // A Workflow leaf can start before the Lead records its initial wait.
+        // Capture the actual first follow-up before advancing its deadline; otherwise
+        // the first wait may be mistaken for the replacement after a ledger notice.
+        await until(()=>leaf && !!row()?.sessions.work && (mode==="premature" || !!row()?.followUp));
         const initial=row()!,due=initial.followUp?.plan.checkAt;
         if(mode==="premature"){
           await until(()=>{app.dispatchPatrol();return published>0;});
@@ -188,6 +215,8 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
           assert.equal(published,1);
           assert.match(sends[1]!,/^task-blockage:/);
         }else if(mode!=="agent"){
+          assert.ok(initial.followUp && due,"the first persisted wait supplies the exact deadline");
+          assert.equal(received,0);
           await until(()=>{app.dispatchPatrol(due);return !!row()?.followUp && row()?.followUp?.eventId!==initial.followUp?.eventId;});
           assert.equal(received,1);
           assert.equal(published,1);
@@ -302,7 +331,8 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
             assert.notEqual(after.settlement?.roundId,before.settlement?.roundId);
             assert.equal(after.settlement?.state,"passed",JSON.stringify(after.settlement));
             assert.equal(after.settlement.attempts,partial-1);
-            assert.equal(after.sessions.work,task.sessions.work);
+            assert.equal(after.id,task.id);
+            assert.ok(after.sessions.work);
             assert.equal(after.settlement.rejection,undefined);
             const due=ledger.nextDue("2090-01-01T00:00:00Z");
             assert.equal(due?.id,"follow-up:"+after.followUp?.eventId);
@@ -360,15 +390,12 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
           await app.patrol(at);
           await app.waitForWork();
           const current=row()!;
-          assert.equal(current.settlement?.rejection,"Invalid follow-up or checkAt is not in the future.");
-          assert.equal(current.settlement?.attempts,1);
-          assert.equal(current.settlement?.state,"open");
-          assert.equal(current.interruption?.reason,"unreviewed-result");
-          assert.equal(current.followUp,undefined);
-          app.dispatchPatrol(new Date().toISOString());
-          await app.waitForWork();
-          assert.equal(row()?.settlement?.attempts,1);
-          assert.equal(row()?.interruption?.reason,"unreviewed-result");
+          assert.equal(current.settlement?.rejection,undefined);
+          assert.equal(current.settlement?.state,"passed");
+          assert.equal(current.interruption,undefined);
+          assert.equal(current.followUp?.plan.kind,"time");
+          assert.ok(Date.parse(current.followUp!.plan.checkAt)>Date.now());
+          assert.equal(repairs,1);
           assert.equal(row()?.phase,"running");
           return;
         }
@@ -412,6 +439,6 @@ for (const mode of ["external-wait","timer","peer","timeout","agent","premature"
         assert.equal(repairs,2);
       }
       assert.equal(sends.length,mode==="exhaust"||mode==="timeout"?2:1,"等待及安静关闭不额外外发");
-    }finally{reminder.resolve();gate.resolve();await app.close();store.close();ledger.close();}
+    }finally{firstWorkflowWait.resolve();reminder.resolve();gate.resolve();await app.close();store.close();ledger.close();}
   });
 }

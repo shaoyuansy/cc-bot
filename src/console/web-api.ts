@@ -3,6 +3,7 @@ import { projectContextWindow } from "./context-window.ts";
 import { nativeToolResultId } from "./failures.ts";
 
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { CCApplication } from "../application.ts";
@@ -20,6 +21,7 @@ import type { TaskLedger } from "../ledger/index.ts";
 import type { Task } from "../ledger/types.ts";
 import type { ConsoleEvent } from "./index.ts";
 import type { ConsoleHistory } from "./history.ts";
+import { NativeUsageHistory, usageDate, validUsageDate } from "./usage-history.ts";
 import { routerOriginLabel, type RouterOrigin } from "./router-origin.ts";
 import { nativeSessionPage, nativeSessionLastInput, visibleToolBody } from "./web-sessions.ts";
 import { readTaskRecord } from "../task-workspace.ts";
@@ -142,12 +144,12 @@ const number = (input: string | null, fallback: number) => input !== null && /^\
 const page = <T>(items: readonly T[], offset: number, limit: number) =>
   ({ items: items.slice(offset, offset + limit), total: items.length, offset, nextOffset: offset + limit < items.length ? offset + limit : null });
 
-export function createWebAPI({ app, channels, ledger, knowledge, history, options, adapters, dataDir, workspace, workLog, modelSettings }:
+export function createWebAPI({ app, channels, ledger, knowledge, history, options, adapters, dataDir, workspace, workLog, modelSettings, usageHistory = new NativeUsageHistory(dataDir) }:
   { app: CCApplication; channels: ChannelGateway; ledger: TaskLedger; knowledge: Knowledge; history: ConsoleHistory;
     options: { env?: NodeJS.ProcessEnv; model?: string; dingtalkSubscriptions?: DingTalkSubscriptionConfig; channelStatus?: (channel: string) => { connected: boolean; degraded: boolean } | undefined;
       conversationName?: (channel: string, conversationId: string) => string | undefined;
       conversationConnected?: (channel: string, conversationId: string) => boolean | undefined }; adapters: readonly ChannelAdapter[]; dataDir: string; workspace: string;
-    workLog: Awaited<ReturnType<typeof createWorkLog>>; modelSettings?: ReturnType<typeof openModelSettings> }) {
+    workLog: Awaited<ReturnType<typeof createWorkLog>>; modelSettings?: ReturnType<typeof openModelSettings>; usageHistory?: NativeUsageHistory }) {
   const recovering = (task: Task) => !!task.interruption && !task.followUp && (task.phase==="running" || task.phase==="queued") &&
     (app?.isRecoveringInterruption?.(task.id,task.interruption.eventId) ?? false);
   const isExecuting = (task: Task) => recovering(task) || task.phase === "running" && !task.interruption && !task.followUp;
@@ -204,7 +206,9 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       if (!rooms.has(key)) rooms.set(key, history.get(key) ?? { channel, conversationId: room.id });
     }
     for (const [key, room] of history) if (!rooms.has(key)) rooms.set(key, room);
-    return [...rooms].map(([id, { channel, conversationId, updatedAt }]) => {
+    return [...rooms].map(([id,room])=>projectRoom(id,room,aliases));
+  };
+  const projectRoom = (id: string, {channel,conversationId,updatedAt}: {channel:string;conversationId:string;updatedAt?:number}, aliases: Record<string,string>) => {
       const subscribed = configuredRooms(channel).some(room => room.id === conversationId);
       const connection = options.conversationConnected?.(channel, conversationId);
       const type = roomType(channel, conversationId);
@@ -216,8 +220,20 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         name: managed?.name || aliases[id] || managed?.resolvedName || managed?.channelId || saved?.name || roomName(channel, conversationId, type),
         customName: aliases[id] ?? null, updatedAt: updatedAt === undefined ? undefined : new Date(updatedAt).toISOString(),
         ...(subscribed && { subscriptionState: channels.store.intake(channel === "feishu" && feishu ? feishu.address(conversationId).channel : channel).paused ? "paused" : connection === true ? "ready" : connection === false ? "reconnecting" : "unknown" }) };
-    });
   };
+  const findRoom = async (id:string) => {
+    const room = decodeRoom(id);
+    if (!room || room[0]===webChannel || !knownChannels.includes(room[0])) return;
+    const [channel,conversationId] = room;
+    const single=singleRoom(channel);
+    if (single && single.id!==conversationId) return;
+    const configured=configuredRooms(channel).some(row=>row.id===conversationId);
+    const updatedAt=channels.store.conversationUpdatedAt(channel,single?undefined:conversationId);
+    if (!configured && !single && updatedAt===undefined) return;
+    const key=consoleKey(channel,conversationId);
+    return projectRoom(key,{channel,conversationId,updatedAt},await names());
+  };
+
   const knownChannels = adapters.map(adapter => adapter.id);
   const ingressErrors = new Set<string>();
   type Feedback = { id: string; title: string; body: string; state: "ready"; target: string };
@@ -331,8 +347,13 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
     const settings = await operatorSettings.api(request);
     if (settings) return settings;
     if (path === "/settings/appearance" && method === "PUT") return ok(await appearance.save(await body()));
-    if (get && path === "/usage") return ok(history.tokenUsage());
+    if (get && path === "/usage") {
+      const date = query.get("date") ?? usageDate();
+      if (!validUsageDate(date)) return webError(400, "INVALID_USAGE_DATE");
+      return ok(await usageHistory.read(date));
+    }
     if (get && path === "/overview") {
+      if (query.get("summary") === "1") return ok({running:{total:ledger.executingTaskCount(recovering)}});
       const tasks = ledger.tasks();
       const recent = tasks.toSorted((a, b) => Number(isExecuting(b)) - Number(isExecuting(a)) || latestFirst(a, b));
       return ok({ tasks: page(recent.map(task => project(task)), 0, 10), running: page(tasks.filter(isExecuting).map(task => project(task)), 0, 30),
@@ -369,12 +390,16 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
         items: items.map(x => ({ id: String(x.sequence), title: displayMentions(x.message).slice(0, 200), kind: "message",
           status: x.handedOffAt ? "processing" : "waiting", createdAt: new Date(x.receivedAt).toISOString() })) });
     }
+    const scheduleOccurrencePath = /^\/schedules\/([^/]+)\/occurrences$/.exec(path);
+    if (get && scheduleOccurrencePath) {
+      return ok({ items: ledger.scheduleOccurrences(decodeURIComponent(scheduleOccurrencePath[1]!), number(query.get("limit"), 50)) });
+    }
     if (get && path === "/schedules") {
       const state = query.get("state");
       const rows = ledger.schedules().filter(x => !state || (x.enabled && !x.acknowledgedAt ? "active" : "inactive") === state)
         .map(x => ({ id: x.id, title: x.instruction, state: x.enabled && !x.acknowledgedAt ? "active" : "inactive",
           kind: x.recurrence?.kind ?? "once", scheduledAt: x.checkAt,
-          scheduleSummary: scheduleSummary(x.recurrence) }));
+          scheduleSummary: scheduleSummary(x.recurrence), ...(x.lastTriggeredAt ? { lastTriggeredAt: x.lastTriggeredAt } : {}) }));
       return ok(page(rows, Math.min(offset, Math.floor(Math.max(rows.length - 1, 0) / limit) * limit), limit));
     }
     if (get && path === "/channels") return ok({ items: await listChannels() });
@@ -417,15 +442,16 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       if (!feishu || typeof conversationId !== "string" || !feishu.subscribed(conversationId))
         return webError(404, "FEISHU_NOT_FOUND");
       if (id === undefined) return ok({items:channels.store.recentFeishuReceipts(conversationId)
-        .map(({id,state,messageId,providerId,sentText}) => ({id,state,messageId:messageId ?? providerId,preview:sentText?.slice(0,60)}))});
+        .map(({id,state,messageId,providerId,sentText,recallFailure}) => ({id,state,recallFailure,messageId:messageId ?? providerId,preview:sentText?.slice(0,60)}))});
       const prior = typeof id === "string" && channels.store.receipt(id);
       if (!prior || !feishu.matches(prior.channel,prior.conversationId) || feishu.address(prior.conversationId).conversationId !== conversationId)
         return webError(404, "FEISHU_NOT_FOUND");
       const observed = await feishu.status(prior).catch(() => undefined);
       const readers = observed && await feishu.readCount(observed).catch(() => undefined);
       const current = channels.store.receipt(prior.id);
-      if (current?.state !== prior.state) return ok({state:current?.state});
-      return ok({state:observed?.state ?? prior.state, verified:!!observed?.messageId && observed.state === "sent", readers});
+      if (current?.state !== prior.state) return ok({state:current?.state,recallFailure:current?.recallFailure});
+      const state = observed?.state ?? prior.state;
+      return ok({state, ...(state === "sent" && current.recallFailure && {recallFailure:current.recallFailure}), verified:!!observed?.messageId && observed.state === "sent", readers});
     }
     const removeId = method === "DELETE" && /^\/channels\/(?:feishu\/)?([a-zA-Z0-9._-]+)$/.exec(path)?.[1];
     if (removeId && feishu?.rooms && (feishu.binding(removeId) || path.startsWith("/channels/feishu/"))) {
@@ -582,6 +608,11 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       }
     }
     if (get && path === "/conversations") return ok({ items: await listRooms() });
+    const conversationDetail = /^\/conversations\/([^/]+)$/.exec(path);
+    if (get && conversationDetail) {
+      const room=await findRoom(decodeURIComponent(conversationDetail[1]!));
+      return room ? ok(room) : webError(404,"CONVERSATION_NOT_FOUND");
+    }
     const conversation = /^\/conversations\/([^/]+)\/(messages|name|tasks)(?:\/([^/]+))?$/.exec(path);
     if (conversation) {
       const id = decodeURIComponent(conversation[1]!);
@@ -838,5 +869,19 @@ export function createWebAPI({ app, channels, ledger, knowledge, history, option
       }});
     } finally { pendingChannelIds.delete(pending); }
   };
-  return { api, appearance: appearance.get, operatorName: operator };
+  const changeState = () => {
+    // Only configuration and connection facts; no lists of messages or tasks.
+    const roomKeys = knownChannels.flatMap(channel=>configuredRooms(channel).map(room=>[channel,room.id] as const));
+    const nameStat = statSync(namesFile,{throwIfNoEntry:false});
+    return {
+      channels: revisionOf(JSON.stringify([nameStat?.mtimeMs,nameStat?.ctimeMs,nameStat?.ino,nameStat?.size,roomKeys,
+        feishu?.rooms?.rows().map(({channelId,conversationId,conversationType,name,resolvedName,writesAuthorized,chatId})=>
+          [channelId,conversationId,conversationType,name,resolvedName,writesAuthorized,chatId]),
+        options.dingtalkSubscriptions?.rows().map(row=>[row.channelId,row.subscription.conversationId,row.conversationType,row.name,row.resolvedName,row.writesAuthorized])])),
+      connections: revisionOf(JSON.stringify([knownChannels.map(channel=>[channel,options.channelStatus?.(channel)]),
+        roomKeys.map(([channel,id])=>[channel,id,options.conversationConnected?.(channel,id)]),
+        [...ingressErrors].sort(),[...(feishu?.recoveryFailures ?? [])].sort()]))
+    };
+  };
+  return { api, appearance: appearance.get, operatorName: operator, changeState };
 }

@@ -418,6 +418,57 @@ test("a parked malformed interim plan gets one repair notice and cannot bind a m
   assert.equal(db.nextDue(at(11))?.kind,"follow-up");
 });
 
+test("Goal Review can be recorded while recovering a review-decision-missing breakpoint", t=>{
+  const db = new TaskLedger(":memory:");
+  t.after(() => db.close());
+  db.createTask({id:"missing-verdict", title:"Missing Goal Review verdict", source, at:at(0)});
+  db.record("missing-verdict", {kind:"start", at:at(1)});
+  db.record("missing-verdict", {kind:"link-session", role:"work", sessionId:"work-session", at:at(2)});
+  db.record("missing-verdict", {kind:"link-session", role:"goal-review", sessionId:"review-session", at:at(2)});
+  db.record("missing-verdict", {kind:"work-complete", id:"work-result", sessionId:"work-session", result:"Saved result", at:at(3)});
+  db.record("missing-verdict", {kind:"interrupted", reason:"review-decision-missing", detail:"Goal Review returned no verdict", at:at(4)});
+  const notice = db.nextDue(at(5));
+  assert.ok(notice?.kind === "interruption");
+  const judged = db.recordDueReview(notice as any, {
+    kind:"review", role:"goal-review", sessionId:"review-session", workEventId:"work-result",
+    completionOnly:true, accepted:true, finalApproved:true, reason:"Saved result is aligned with the goal.", at:at(6)
+  } as any);
+  assert.equal(judged?.goalReview?.accepted, true);
+  assert.equal(judged?.interruption, undefined);
+});
+
+test("terminal settlement proposal is held until the current review verdict", t => {
+  const db = new TaskLedger(":memory:");
+  t.after(() => db.close());
+  db.createTask({id:"proposal", title:"Proposal", source});
+  db.record("proposal", {kind:"start", roundId:"round"});
+  db.record("proposal", {kind:"link-session", role:"work", sessionId:"lead"});
+  db.record("proposal", {kind:"work-complete", id:"round", sessionId:"lead", result:"Saved result"});
+  const output={decision:{kind:"quiet_close", reason:"Await review."}};
+  assert.equal(db.recordSettlementProposal("proposal", "round", 0, "terminal", output), true);
+  assert.equal(db.task("proposal")?.settlement?.decision, undefined);
+  assert.deepEqual(db.task("proposal")?.settlement?.proposal, {resultId:"terminal", output});
+  db.record("proposal", {kind:"review", role:"goal-review", sessionId:"review", workEventId:"round", completionOnly:true, accepted:true, finalApproved:true, reason:"Approved"});
+  assert.equal(db.leadResult("proposal", "round", 0, "terminal", output), true);
+  assert.equal(db.task("proposal")?.settlement?.decision?.kind, "quiet_close");
+});
+
+test("a pre-review terminal proposal cannot become the Lead lifecycle decision", t => {
+  const db = new TaskLedger(":memory:");
+  t.after(() => db.close());
+  db.createTask({id:"lead-decision", title:"Lead decision", source});
+  db.record("lead-decision", {kind:"start", roundId:"round"});
+  db.record("lead-decision", {kind:"link-session", role:"work", sessionId:"lead"});
+  db.record("lead-decision", {kind:"work-complete", id:"round", sessionId:"lead", result:"Saved result"});
+  const first={decision:{kind:"quiet_close", reason:"Before review"}};
+  const second={decision:{kind:"wait", reason:"Continue after review", waiting:true},update:{action:"follow_up",plan:{kind:"time",trigger:"automatic",condition:"new evidence",assignee:"Lead",nextStep:"check",checkAt:"2090-01-01T01:00:00+08:00"}}};
+  assert.equal(db.recordSettlementProposal("lead-decision", "round", 0, "first", first), true);
+  db.record("lead-decision", {kind:"review", role:"goal-review", sessionId:"review", workEventId:"round", accepted:false, finalApproved:false, reason:"Missing evidence"});
+  assert.equal(db.recordSettlementProposal("lead-decision", "round", 0, "second", second), true);
+  assert.deepEqual(db.task("lead-decision")?.settlement?.proposal, {resultId:"second", output:second});
+  assert.equal(db.task("lead-decision")?.settlement?.decision, undefined);
+});
+
 test("收尾在重启、迟到决定和多条回件间只消费当前等待",async t=>{
   const root=await mkdtemp(join(tmpdir(),"lead-wait-"));
   const file=join(root,"tasks.sqlite");
@@ -541,6 +592,8 @@ test("Lead 自选本任务的求助回执，跨轮次、有新求助或原期限
     sent("other","foreign");
     sent("t","original","2020-01-01T00:00:00Z");
     sent("t","t:assistance");
+    assert.equal(db.leadResult("t","t",0,"missing",blocked("internal-peer-id")),false);
+    assert.match(db.task("t")!.settlement!.rejection!,/recorded assistance receipt/);
     db.leadResult("t","t",0,"initial",blocked("t:assistance"));
     assert.equal(db.checkLead("t","t",0)?.state,"passed");
     db.record("t",{kind:"start",roundId:"next"});
@@ -650,4 +703,52 @@ test("marked final external wait remains durable through a due Lead round and cl
   const future={...plan,checkAt:new Date(Date.now()+60000).toISOString(),lastCheck:false};
   assert.ok(db.leadResult(taskId,"new",0,"progress",{decision:{kind:"wait",reason:"new evidence"},update:{action:"follow_up",plan:future}}));
   assert.equal(db.task(taskId)?.followUp?.plan.lastCheck,false);
+});
+
+
+test("Goal Review verdicts keep their own session through successive results and replay", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "cc-goal-review-ledger-"));
+  const path=join(dir,"tasks.sqlite");
+  let db=new TaskLedger(path);
+  t.after(async()=>{db.close();await rm(dir,{recursive:true,force:true});});
+  db.createTask({id:"goal",title:"Verify two facts",source});
+  db.record("goal",{kind:"start"});
+  db.record("goal",{kind:"link-session",role:"work",sessionId:"lead"});
+  db.record("goal",{kind:"link-session",role:"review",sessionId:"other-review"});
+  db.record("goal",{kind:"work-complete",id:"first",sessionId:"lead",result:"First fact verified"});
+  db.record("goal",{kind:"link-session",role:"goal-review",sessionId:"goal-review-1"});
+  db.record("goal",{kind:"review",role:"goal-review",sessionId:"goal-review-1",workEventId:"first",accepted:true,finalApproved:false});
+  db.record("goal",{kind:"work-complete",id:"second",sessionId:"lead",result:"Both facts verified"});
+  db.record("goal",{kind:"link-session",role:"goal-review",sessionId:"goal-review-2"});
+  db.record("goal",{kind:"review",role:"goal-review",sessionId:"goal-review-2",workEventId:"second",accepted:true,finalApproved:true});
+  db.close();db=new TaskLedger(path);
+  const task=db.task("goal")!;
+  assert.equal(task.sessions.review,"other-review");
+  assert.equal(task.sessions["goal-review"],"goal-review-2");
+  assert.equal(task.review?.role,"goal-review");
+  assert.equal(task.review?.workEventId,"second");
+  assert.equal(task.review?.finalApproved,true);
+});
+
+test("a Goal Reviewed final result settles its exact selected cross-conversation delivery without changing task sources", t=>{
+  const ledger=new TaskLedger(":memory:");
+  t.after(()=>ledger.close());
+  const target={channel:"another-channel",conversationId:"private-recipient",messageId:"conversation-anchor"};
+  ledger.createTask({id:"cross",title:"Verify and send to the selected recipient",source});
+  ledger.record("cross",{kind:"start",roundId:"round"});
+  ledger.record("cross",{kind:"link-session",role:"work",sessionId:"lead"});
+  ledger.record("cross",{kind:"work-complete",id:"round",sessionId:"lead",result:"Verified result",resultRequest:{source:target,sequence:2}});
+  ledger.leadResult("cross","round",0,"complete",{decision:{kind:"complete",reason:"Verified result; final delivery selected"}});
+  ledger.record("cross",{kind:"review",role:"goal-review",sessionId:"review",workEventId:"round",accepted:true,finalApproved:true});
+  const wrong={id:"wrong",taskId:"cross",source,final:true as const,workEventId:"round",outcome:"sent" as const,messageId:"wrong-route-message"};
+  ledger.recordReceipt(wrong,true);
+  assert.equal(ledger.finishGoalReviewedDelivery("cross","round","wrong"),undefined,"the original request conversation is not the selected destination");
+  const sent=ledger.recordReceipt({...wrong,id:"round:delivery",source:target,messageId:"actual-provider-message"},true);
+  assert.equal(ledger.task("cross")?.phase,"running");
+  const delivered=ledger.finishGoalReviewedDelivery("cross","round",sent.id);
+  assert.equal(delivered?.phase,"delivered");
+  assert.equal(delivered?.settlement?.state,"passed");
+  assert.equal(delivered?.delivery?.receiptId,sent.id);
+  assert.deepEqual(delivered?.sources,[source],"a destination is not a new task origin");
+  assert.equal(ledger.receipt(sent.id)?.messageId,"actual-provider-message");
 });

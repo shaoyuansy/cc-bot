@@ -5,7 +5,41 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { ChannelGateway, ChannelStore, DingTalkChannel, FeishuChannel } from "../src/channels/index.ts";
+import { startChannelLookup, queryChannelLookup } from "../src/channels/lookup.ts";
 import type { ChannelAdapter, DingTalkTransport, InboundMessage } from "../src/channels/index.ts";
+
+test("live Bot channel lookup reports the provider outcome per instance",async()=>{
+  const first=await mkdtemp(join(tmpdir(),"cc-channel-lookup-a-"));
+  const second=await mkdtemp(join(tmpdir(),"cc-channel-lookup-b-"));
+  const oneStore=new ChannelStore(":memory:"), twoStore=new ChannelStore(":memory:");
+  const ding=new DingTalkChannel({selfSenderId:"fixture-self",transport:{
+    async *events(){},
+    async run(args){
+      if(args.includes("+search-user"))return {outcome:"success",data:{count:2,users:[
+        {name:"Same name",openDingTalkId:"peer-1"},{name:"Same name",openDingTalkId:"peer-2"}
+      ]}};
+      if(args.includes("+conversation-info"))return {outcome:"success",data:{conversationInfo:{openConversationId:"room-2",singleChat:true}}};
+      throw Error("unexpected provider call");
+    }
+  }});
+  const one=new ChannelGateway({store:oneStore,adapters:[ding]});
+  const two=new ChannelGateway({store:twoStore,adapters:[]});
+  const serverOne=await startChannelLookup(first,one), serverTwo=await startChannelLookup(second,two);
+  try{
+    assert.deepEqual(await queryChannelLookup(first),{channels:["dingtalk"]});
+    assert.deepEqual(await queryChannelLookup(second),{channels:[]});
+    const request={channel:"dingtalk",name:"Same name"};
+    assert.deepEqual(await queryChannelLookup(first,request),{status:"ambiguous",...request,reason:"multiple provider matches"});
+    assert.deepEqual(await queryChannelLookup(first,{...request,recipientId:"peer-2"}),{
+      status:"resolved",name:"Same name",channel:"dingtalk",conversationId:"room-2",recipientId:"peer-2"
+    });
+    assert.deepEqual(await queryChannelLookup(second,request),{status:"unavailable",...request,reason:"no usable address returned"});
+  } finally {
+    await serverOne.close();await serverTwo.close();
+    oneStore.close();twoStore.close();
+    await rm(first,{recursive:true,force:true});await rm(second,{recursive:true,force:true});
+  }
+});
 
 test("private files never use a group or a different DingTalk peer", async () => {
   const calls: string[][] = [];
@@ -17,6 +51,17 @@ test("private files never use a group or a different DingTalk peer", async () =>
     assert.equal(receipt.state, "failed");
   }
   assert.deepEqual(calls, []);
+});
+
+test("DingTalk self direct messages use the personal recipient route", async () => {
+  const calls: string[][] = [];
+  const channel = new DingTalkChannel({selfSenderId:"self", directPeers:{"self-dm":"self"}, transport:{
+    async *events(){}, async run(args){calls.push([...args]); return {ok:true,data:{openMessageId:"sent",openConversationId:"self-dm"}};}
+  }});
+  const receipt = await channel.send({channel:"dingtalk",id:"self-send",conversationId:"self-dm",text:"visible self message"});
+  assert.equal(receipt.state,"sent");
+  assert.ok(calls.some(args=>args.includes("--open-dingtalk-id") && args.includes("self")));
+  assert.ok(!calls.some(args=>args.includes("--chat-id") && args.includes("self-dm")));
 });
 
 test("DingTalk files require a known conversation after restart", async () => {

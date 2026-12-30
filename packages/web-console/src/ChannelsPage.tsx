@@ -370,7 +370,7 @@ function ChannelConfiguration({ conversations, onSaved, channelId, onDelete, onI
 
 function FeishuDeliveries({conversationId}: {conversationId:string}) {
   const labels = {sent:'飞书已受理', pending:'待确认', unknown:'结果未知', failed:'发送失败', recalled:'已撤回', 'recall-unknown':'撤回结果未知'};
-  type Receipt = {id:string; state:keyof typeof labels; preview?:string; messageId?:string; verified?:boolean; readers?:number};
+  type Receipt = {id:string; state:keyof typeof labels; recallFailure?:{code:number;reason:string}; preview?:string; messageId?:string; verified?:boolean; readers?:number};
   const [rows,setRows] = useState<Receipt[]>();
   const [busy,setBusy] = useState(false);
   const [failed,setFailed] = useState(false);
@@ -381,7 +381,7 @@ function FeishuDeliveries({conversationId}: {conversationId:string}) {
     try {
       const result = await api<{items:Receipt[]} | Receipt>('/channels/feishu/deliveries/query',{method:'POST',body:{conversationId,id}});
       if ('items' in result) setRows(result.items);
-      else setRows(previous => previous?.map(row => row.id === id ? {...row,readers:undefined,verified:false,...result} : row));
+      else setRows(previous => previous?.map(row => row.id === id ? {...row,readers:undefined,verified:false,recallFailure:undefined,...result} : row));
     } catch { setFailed(true); }
     finally { setBusy(false); }
   };
@@ -395,6 +395,7 @@ function FeishuDeliveries({conversationId}: {conversationId:string}) {
       <span>{labels[row.state]}{row.state === 'sent' && row.verified !== undefined &&
         (!row.verified ? ' · 暂无法核实' : row.readers === undefined ? ' · 已读信息不可用' :
           row.readers ? ' · ' + row.readers + ' 人已读' : ' · 暂无已读记录')}</span>
+      {row.state === 'sent' && row.recallFailure && <span>撤回失败 · {row.recallFailure.reason}（{row.recallFailure.code}）</span>}
       {row.state === 'unknown' && !row.messageId && <span>缺少消息 ID，无法向飞书核实</span>}
       {row.messageId && ['sent','pending','unknown','recall-unknown'].includes(row.state) &&
         <Button variant="secondary" disabled={busy} onClick={() => refresh(row.id)}>查询状态</Button>}
@@ -458,9 +459,9 @@ function ChannelCardHealth({ item }: { item: Channel }) {
 type AssistanceFallbackSettings = { channelId: string | null; channels: string[]; destinationId?: string };
 const fallbackEndpoint = '/settings/channels/assistance-fallback';
 
-export default function ChannelsPage({ id, initialChannel, onConversationRenamed }: { id?: string; initialChannel?: string; onConversationRenamed: () => void }) {
-  const channels = useResource<{ items: Channel[] }>('/channels', 10000);
-  const conversations = useResource<{ items: Conversation[] }>('/conversations', 5000);
+export default function ChannelsPage({ id, selectedConversation, initialChannel, onConversationRenamed }: { id?: string; selectedConversation?:Conversation; initialChannel?: string; onConversationRenamed: () => void }) {
+  const channels = useResource<{ items: Channel[] }>(id ? null : '/channels', 10000,{refreshOn:['channels','connections'],quiet:true});
+  const conversations = useResource<{ items: Conversation[] }>(id ? null : '/conversations', 10000,{refreshOn:['channels','connections'],quiet:true});
   const currentWeb = useResource<CurrentWebConversation>(id ? null : '/chat-current');
   const fallback = useResource<AssistanceFallbackSettings>(id ? null : fallbackEndpoint);
   const [fallbackOverride,setFallbackOverride] = useState<AssistanceFallbackSettings>();
@@ -493,7 +494,7 @@ export default function ChannelsPage({ id, initialChannel, onConversationRenamed
   });
   const [ingressRequest, setIngressRequest] = useState<ChannelIngressRequest | null>(null);
   const [pendingIngress, setPendingIngress] = useState(() => new Set<string>());
-  const selected = conversations.data?.items.find(item => item.id === id);
+  const selected = selectedConversation;
   const query = useChannelMessages(id);
   const subscriptions = (conversations.data?.items ?? []).filter(item => item.channelId === 'dingtalk' && item.subscriptionState);
   const sharedDingTalk = subscriptions.length ? channels.data?.items.find(item => item.channelId === 'dingtalk' && item.type === 'dingtalk-dws' && !item.conversationType) : undefined;

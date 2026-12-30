@@ -13,9 +13,11 @@ export type ScheduleState = 'active' | 'inactive';
 export type WorkOrigin = {kind:'unavailable'} | {kind:'web'|'channel'; id:string; name:string; type?:'chat'|'chat-room'};
 export type WorkRole = 'development'|'verification'|'investigation'|'general';
 export interface ScheduledTask {
-  id: string; title: string; state: ScheduleState; kind: string; scheduledAt: string; scheduleSummary: string;
+  id: string; title: string; state: ScheduleState; kind: string; scheduledAt: string; scheduleSummary: string; lastTriggeredAt?: string;
   delivery?: {mode:'silent'|'origin'|'router'; origin?:WorkOrigin};
 }
+export type ScheduleOccurrenceStatus = 'triggered'|'running'|'completed'|'failed'|'skipped';
+export interface ScheduleOccurrence { id:string; scheduleId:string; dueAt:string; triggeredAt:string; taskId?:string; taskTitle?:string; status:ScheduleOccurrenceStatus; detail?:string; }
 export interface TimelineEvent { id?: string; at?: string; createdAt?: string; startedAt?: string; kind?: string; type?: string; state?: string; status?: string; summary?: string; label?: string; description?: string }
 export interface TimelineTrack { events?: TimelineEvent[]; segments?: TimelineEvent[]; milestones?: TimelineEvent[] }
 export interface TaskBlocker { kind: 'execution' | 'operation' | 'legacy' | 'session'; id: string; title: string; status: string | null; toolName?: string; drained?: boolean; recovering?: boolean }
@@ -99,7 +101,8 @@ export interface TaskTodos {
 }
 export interface ExecutionLive {items: Message[]; tools?: {callId: string; startedAt: string}[]; active: boolean; revision?: string; phase?: 'preparing' | 'waiting' | 'processing' | 'thinking' | 'text' | 'tool' | 'compaction' | 'retry'; phaseStartedAt?: string; notice?: {kind: 'failed' | 'cancelled' | 'retry'; source?: 'model' | 'compaction'; message?: string; attempt?: number; maxAttempts?: number}}
 export interface TokenUsage {input: number | null; output: number | null; cacheWrite: number | null; cacheRead: number | null; total: number | null; basis: 'committed-native-entries'}
-export interface UsageSummary {status:'ready';basis:'retained-console-history';source:'provider'|'sdk'|'estimated'|null;inputTokens:number;outputTokens:number;cacheReadTokens:number;cacheWriteTokens:number;totalTokens:number;requests:number;recordedEvents:number;hourly:{at:string;tokens:number}[];daily:{at:string;tokens:number}[]}
+export interface UsageTotals {inputTokens:number;outputTokens:number;cacheReadTokens:number;cacheWriteTokens:number;totalTokens:number;requests:number;incompleteRequests:number}
+export interface UsageSummary {status:'ready';basis:'committed-native-entries';date:string;today:string;firstDate:string|null;lifetime:UsageTotals;day:UsageTotals;week:UsageTotals;hourly:{at:string;tokens:number}[];daily:{at:string;tokens:number}[]}
 export interface ExecutionPage extends Page<Message> { sessionId?: string | null; timingUpdates?: Record<string, MessageTiming>; compactionUpdates?: Record<string, {mode?: 'foreground' | 'background'; tokensAfter?: number}>; tokenUsage?: TokenUsage; liveProof?: string; resourceProof?: string; historyChanged?: boolean; live?: ExecutionLive; status: 'ready' | 'pending' | 'unavailable'; scope: string; routingMode?: 'shared'; reason?: string; generation?: number; activeGeneration?: number; checkpoint?: string | null; before?: string | null; hasNewer?: boolean; todos?: TaskTodos | null }
 export interface LearningSource { taskId: string; eventId: string; reviewId: string }
 export interface TaskReview { reviewId: string; taskId: string; status: 'done' | 'skipped' | 'failed'; summary: string; at: string; eventId: string }

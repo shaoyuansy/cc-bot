@@ -51,6 +51,7 @@ export interface LeadSettlement {
   checkedFollowUp?: RecordedFollowUp;
   rejection?: string;
   pending?: Extract<FollowUp,{kind:"person"}>;
+  proposal?: {resultId: string; output: unknown};
   waitEventId?: string;
   attempts: number;
   claimed?: string;
@@ -61,6 +62,7 @@ export interface Task {
   settlement?: LeadSettlement;
   id: string;
   title: string;
+  scheduleId?: string;
   phase: TaskPhase;
   source?: SourceRef;
   sources: SourceRef[];
@@ -76,8 +78,10 @@ export interface Task {
   expectedAt?: string;
   checkInAt?: string;
   candidateEventId?: string;
-  work?: { eventId: string; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; reviewOwner?: "lead"; memoryEvidence?: WorkMemoryEvidence; toolReceipts?: WorkToolReceipt[]; operation?: OperationCheckpoint; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; resultRequest?: WorkProgressRequest; responseRequest?: WorkProgressRequest; deliveryTarget?: DeliveryTarget; operationInputSequence?: number; verificationReceiptId?: string; replySelection?: string; transcriptEntryId?: string; at: string };
-  review?: { eventId?: string; requirementEventId?: string; requirements?: string; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; finalApproved?: boolean; authorizationHandoffApproved?: boolean; requesterReply?: string; verifiedBy?: "lead"; at: string };
+  work?: { eventId: string; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; correction?: { receiptId: string; replacement?: string }; leadVerification?: string; reviewEvidence?: string; reviewOwner?: "lead"; memoryEvidence?: WorkMemoryEvidence; toolReceipts?: WorkToolReceipt[]; operation?: OperationCheckpoint; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; resultRequest?: WorkProgressRequest; responseRequest?: WorkProgressRequest; deliveryTarget?: DeliveryTarget; operationInputSequence?: number; verificationReceiptId?: string; replySelection?: string; transcriptEntryId?: string; at: string };
+  review?: { eventId?: string; workEventId?: string; requirementEventId?: string; requirements?: string; sessionId: string; role?: "review" | "goal-review"; accepted: boolean; reason?: string; artifact?: WorkArtifact; finalApproved?: boolean; authorizationHandoffApproved?: boolean; requesterReply?: string; verifiedBy?: "lead"; at: string };
+  /** Completion-only Goal Review when a separate specialist result is already recorded. */
+  goalReview?: { eventId: string; workEventId: string; requirementEventId?: string; requirements?: string; sessionId: string; accepted: boolean; reason?: string; finalApproved?: boolean; at: string };
   reviewDisposition?: { workEventId: string; reviewId: string; requirements: string; decision: ReviewDecision; nativeReviewedText?: string };
   delivery?: { eventId: string; receiptId: string; at: string };
   closure?: { eventId: string; reason: string; cancelled: boolean; at: string; reportReceiptId?: string; waiting?: RecordedFollowUp };
@@ -103,12 +107,12 @@ export type TaskEvent = (
   | { kind: "add-source"; source: SourceRef; requirement?: true; resultDelivery?: ResultDelivery; responsiblePerson?: Task["responsiblePerson"]; responsibilityOwners?: Task["responsibilityOwners"]; updatedTitle?: string }
   | { kind: "operation-goal"; goal: OperationGoal }
   | { kind: "link-session"; role: SessionRole; sessionId: string }
-  | { kind: "start"; roundId?: string; checkedFollowUp?: RecordedFollowUp }
+  | { kind: "start"; roundId?: string; checkedFollowUp?: RecordedFollowUp; scheduleId?: string }
   | { kind: "estimate"; expectedAt: string; progressOnly?: true }
   | { kind: "commitments"; commitments: ReplyCommitments }
   | { kind: "restore-review-candidate"; workEventId:string; result:string; reviewEvidence?:string; receiptEntry?:string }
-  | { kind: "work-complete"; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; leadVerification?: string; reviewEvidence?: string; reviewOwner?: "lead"; memoryEvidence?: WorkMemoryEvidence; toolReceipts?: WorkToolReceipt[]; operation?: OperationCheckpoint; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; resultRequest?: WorkProgressRequest; responseRequest?: WorkProgressRequest; deliveryTarget?: DeliveryTarget; operationInputSequence?: number; verificationReceiptId?: string; replySelection?: string; transcriptEntryId?: string }
-  | { kind: "review"; sessionId: string; accepted: boolean; reason?: string; artifact?: WorkArtifact; workEventId?: string; requirements?: string; finalApproved?: boolean; authorizationHandoffApproved?: boolean; requesterReply?: string; verification?: OperationCheckpoint }
+  | { kind: "work-complete"; sessionId: string; result: string; instruction?: string; artifact?: WorkArtifact; correction?: { receiptId: string; replacement?: string }; leadVerification?: string; reviewEvidence?: string; reviewOwner?: "lead"; memoryEvidence?: WorkMemoryEvidence; toolReceipts?: WorkToolReceipt[]; operation?: OperationCheckpoint; permissionDenials?: WorkPermissionDenial[]; progressRequest?: WorkProgressRequest; resultRequest?: WorkProgressRequest; responseRequest?: WorkProgressRequest; deliveryTarget?: DeliveryTarget; operationInputSequence?: number; verificationReceiptId?: string; replySelection?: string; transcriptEntryId?: string }
+  | { kind: "review"; sessionId: string; role?: "review" | "goal-review"; completionOnly?: true; accepted: boolean; reason?: string; artifact?: WorkArtifact; workEventId?: string; requirementEventId?: string; requirements?: string; finalApproved?: boolean; authorizationHandoffApproved?: boolean; requesterReply?: string; verification?: OperationCheckpoint }
   | { kind: "lead-verified"; sessionId: string; workEventId: string; requirements?: string }
   | ({ kind: "review-disposition" } & NonNullable<Task["reviewDisposition"]>)
   | { kind: "interrupted"; sessionId?: string; reason: InterruptionReason; detail?: string; unsentAssignment?: UnsentLeadAssignment }
@@ -139,7 +143,6 @@ export interface Receipt {
     requestedAt?: string;
     recipientName?: string;
     requestText?: string;
-    authorizationRequester?: SourceRef;
     expectedReply?: string;
     blockingReason?: string;
     ownerRef?: SourceRef;
@@ -160,6 +163,17 @@ export const deliveryFulfillsRequest = (task: Task, receipt: Receipt): boolean =
   (!task.review || task.review.requirementEventId === task.requirementEventId) &&
   (!task.resultDelivery || (task.resultDelivery.kind === "artifact") === receipt.fileAttached);
 
+/** The goal verdict belongs to an exact Work result and effective requirement. */
+export const goalReviewFor = (task: Task, workEventId = task.work?.eventId) => {
+  const review = task.review?.role === "goal-review" ? task.review : task.goalReview;
+  return workEventId !== undefined && review?.workEventId === workEventId &&
+    review.requirementEventId === task.requirementEventId ? review : undefined;
+};
+export const goalReviewed = (task: Task, workEventId = task.work?.eventId): boolean => {
+  const review = goalReviewFor(task, workEventId);
+  return review?.accepted === true && review.finalApproved === true;
+};
+
 export type RecordedReceipt = Omit<Receipt, "purpose" | "at">
   & { purpose: "reply" | "assistance"; at: string };
 
@@ -178,6 +192,18 @@ export interface ScheduleSpec {
 
 export type Schedule = Omit<ScheduleSpec, "enabled" | "taskId" | "recurrence">
   & { taskId?: string; recurrence?: ScheduleRecurrence; enabled: boolean; revision: string; updatedAt: string; acknowledgedAt?: string; lastTriggeredAt?: string };
+
+export type ScheduleOccurrenceStatus = "triggered" | "running" | "completed" | "failed" | "skipped";
+export interface ScheduleOccurrence {
+  id: string;
+  scheduleId: string;
+  dueAt: string;
+  triggeredAt: string;
+  taskId?: string;
+  taskTitle?: string;
+  status: ScheduleOccurrenceStatus;
+  detail?: string;
+}
 
 export type DueNotice = { id: string; dueAt: string } & (
   | ({ kind: "follow-up"; taskId: string; plan: RecordedFollowUp } & (

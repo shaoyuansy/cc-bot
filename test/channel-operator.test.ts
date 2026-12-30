@@ -75,6 +75,39 @@ test("the operator CLI drains existing work, preserves new ingress and resumes w
   }
 });
 
+test("the channel lookup operator follows the running service across restart", async () => {
+  const dataDir=await mkdtemp(join(tmpdir(),"cc-channel-live-operator-"));
+  const adapter=(id:string):ChannelAdapter=>({id,
+    async resolveDirectAssistanceRecipient(name){return {channel:id,conversationId:id+"-room",recipientId:name};},
+    async send(intent){return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent"};}
+  });
+  const options:ServiceOptions={dataDir,workspace:dataDir,adapters:[adapter("first")],
+    async run(){return {sessionId:"router",text:"",output:{action:"ignore"},durationMs:0};}
+  };
+  const run=(...args:string[])=>exec(process.execPath,["--disable-warning=ExperimentalWarning",cli,...args],
+    {env:{...process.env,CC_BOT_DATA_DIR:dataDir}});
+  let service:Awaited<ReturnType<typeof startService>>|undefined;
+  try {
+    service=await startService(options);
+    assert.deepEqual(JSON.parse((await run("list")).stdout),{channels:["first"]});
+    assert.deepEqual(JSON.parse((await run("lookup","first","Alice")).stdout),
+      {status:"resolved",name:"Alice",channel:"first",conversationId:"first-room",recipientId:"Alice"});
+    await service.close(); service=undefined;
+    await assert.rejects(run("list"),(error:any)=>{
+      assert.equal(error.code,1);
+      assert.equal(JSON.parse(error.stderr).status,"unavailable");
+      return true;
+    });
+    service=await startService({...options,adapters:[adapter("second")]});
+    assert.deepEqual(JSON.parse((await run("list")).stdout),{channels:["second"]});
+    assert.equal(JSON.parse((await run("lookup","first","Alice")).stdout).status,"unavailable");
+    assert.equal(JSON.parse((await run("lookup","second","Alice")).stdout).channel,"second");
+  } finally{
+    await service?.close();
+    await rm(dataDir,{recursive:true,force:true});
+  }
+});
+
 test("a service restart closes already-confirmed delivery and persists explicit rejection without re-sending", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "cc-delivery-recovery-"));
   const operatorLedger = new TaskLedger(join(dataDir, "tasks.sqlite"));
@@ -84,7 +117,7 @@ test("a service restart closes already-confirmed delivery and persists explicit 
     operatorLedger.createTask({ id, title: id, source });
     operatorLedger.record(id, { kind: "link-session", role: "work", sessionId: "work-" + id });
     const task = operatorLedger.record(id, { kind: "work-complete", sessionId: "work-" + id, result: id });
-    operatorLedger.record(id, { kind: "review", sessionId: "review-" + id, workEventId: task.work!.eventId, accepted: true, finalApproved: true });
+    operatorLedger.record(id, { kind: "review", role: "goal-review", sessionId: "review-" + id, workEventId: task.work!.eventId, accepted: true, finalApproved: true });
     operatorLedger.recordReceipt({
       id: "op-" + id, taskId: id, source, final: true, workEventId: task.work!.eventId,
       outcome: id === "confirmed" ? "sent" : "unknown", ...(id === "confirmed" && { messageId: "delivered-id" })
@@ -107,6 +140,7 @@ test("a service restart closes already-confirmed delivery and persists explicit 
   const service = await startService({
     dataDir, workspace: dataDir, adapters: [adapter],
     run: withReplyReview(async (options, turn ) => {
+      assert.notEqual(options.role, "goal-review", "the restart reuses the durable Goal Review verdict");
       if (turn.objective === "Continue the original task." && turn.message.includes('"kind":"interruption"')) {
         assert.equal(options.role, "work");
         assert.equal(options.resume, "work-rejected");

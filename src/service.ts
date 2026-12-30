@@ -2,6 +2,7 @@ import { access, mkdir } from "node:fs/promises";
 import { isAbsolute, relative, sep, join, resolve } from "node:path";
 import { CCApplication } from "./application.ts";
 import { ChannelGateway, ChannelStore } from "./channels/index.ts";
+import { startChannelLookup } from "./channels/lookup.ts";
 import type { ChannelAdapter } from "./channels/index.ts";
 import type { DingTalkSubscriptionConfig } from "./channels/dingtalk-subscriptions.ts";
 import { TaskLedger } from "./ledger/index.ts";
@@ -13,10 +14,12 @@ import { reviewMemory } from "./knowledge/review.ts";
 import { SkillUsageStore } from "./knowledge/skill-usage.ts";
 import { MemoryUsageStore } from "./knowledge/memory-usage.ts";
 import { startConsole } from "./console/index.ts";
+import { openConsoleChanges } from "./console/changes.ts";
 import { consoleAssets } from "./console/web.ts";
 import { createWorkLog } from "./console/work-log.ts";
 import { createWebAPI, createWebChannel } from "./console/web-api.ts";
 import { ConsoleHistory } from "./console/history.ts";
+import { NativeUsageHistory } from "./console/usage-history.ts";
 import { openRoleRunner, RoleRunError } from "./role-runner.ts";
 import type { ApplicationOptions } from "./application.ts";
 
@@ -105,12 +108,18 @@ export async function startService(options: ServiceOptions) {
     }
   });
   await app.startRouter().catch(() => {}); // Bring up the resident before channel polling; the service tick retries a disconnected session.
+  const usageHistory = hasLegacyAssets ? new NativeUsageHistory(dataDir) : undefined;
+  const legacy = hasLegacyAssets && eventHistory ? createWebAPI({ app, channels, ledger, knowledge, history: eventHistory, options, adapters, dataDir, workspace, workLog, modelSettings, usageHistory }) : undefined;
+  let changes: ReturnType<typeof openConsoleChanges> | undefined;
+  if (legacy) try { changes=openConsoleChanges(dataDir,legacy.changeState); }
+  catch { console.error("Console change notifications unavailable; existing read API remains available"); }
   const web = options.console && eventHistory && await startConsole({
     ...options.console, snapshot: () => app.snapshot(),
-    legacy: hasLegacyAssets ? createWebAPI({ app, channels, ledger, knowledge, history: eventHistory, options, adapters, dataDir, workspace, workLog, modelSettings }) : undefined,
+    legacy: legacy ? {...legacy,changes} : undefined,
     history: (before, _, traceId) => eventHistory.page(before, traceId),
     reviews: (taskId, before, limit) => ledger.reviewHistory(taskId, before, limit)
   });
+  const channelLookup = await startChannelLookup(dataDir, channels);
   let active: Promise<void> | undefined;
   let activeReplies: Promise<void> | undefined;
   let activeDeliveries: Promise<void> | undefined;
@@ -119,6 +128,7 @@ export async function startService(options: ServiceOptions) {
   let routerWake: NodeJS.Immediate | undefined;
   let patrolWake: NodeJS.Immediate | undefined;
   let nextIndexRefresh = 0;
+  let nextUsageRefresh = 0;
   let contactSequence = 0;
   let nextContactScan = 0;
   let contactScan: Promise<void> | undefined;
@@ -144,15 +154,19 @@ export async function startService(options: ServiceOptions) {
     if (!inboxOnly) void app.startRouter().catch(() => {});
     if (!inboxOnly) {
       const now = Date.now();
+      if (usageHistory && now >= nextUsageRefresh) {
+        nextUsageRefresh = now + 5 * 60_000;
+        void usageHistory.refresh().catch(() => console.error("Native usage indexing failed"));
+      }
       if (!contactScan && now >= nextContactScan) {
         contactScan = (async () => {
           const senders = inbox.observedContactSenders(contactSequence);
           await knowledge.observeContactSenders(senders);
           contactSequence = senders.at(-1)?.sequence ?? contactSequence;
           nextContactScan = Date.now() + (senders.length === 200 ? 0 : 10_000);
-        })().catch(() => {
+        })().catch((error: unknown) => {
           nextContactScan = Date.now() + 60_000;
-          if (!stop.signal.aborted) console.error("Contact roster update failed");
+          if (!stop.signal.aborted) console.error("Contact roster update failed", error instanceof Error ? error.name : "unknown", (error as NodeJS.ErrnoException | undefined)?.code ?? "");
         }).finally(() => { contactScan = undefined; });
       }
       if (now >= nextAssistanceLedgerCheck) {
@@ -248,7 +262,10 @@ export async function startService(options: ServiceOptions) {
       await learning.idle();
       await app.waitForWork();
       await app.close();
+      await channelLookup.close();
       await web?.close();
+      changes?.close();
+      await usageHistory?.idle().catch(() => {});
       chatgptAuth.close();
       await chatgptBridge.close();
       eventHistory?.close();
