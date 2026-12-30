@@ -158,13 +158,18 @@ export function openRoleRunner(options: RoleRunOptions, observePeer?: (event: SD
     const prepare = async (sessionName: string) => {
       const { workspace, dataDir, model, effort, env, abortController, resources } = options;
       const selected = profileFor(sessionName);
+      const memberLabel = sessionName.slice(prefix.length).split("--", 1)[0];
       const member = openConversation({
         role:"work", workspace, dataDir, model, effort, env, ...(selected&&{model:selected.model,effort:selected.effort,env:selected.env}), abortController, resources, sessionName,
         guidance: "You are an independent team member assigned only to " + lead +
           ". Your address is " + sessionName + "; members of this Team use addresses beginning with " + prefix +
           ". Accept this Lead's scoped assignments and keep responsibility for your part. " +
           (options.thinkingPeer ? "Your assignment supports Think's independent advice: investigate the scoped question, challenge assumptions and return useful analysis or evidence, rather than carrying out the underlying business task. " : "") +
-          "When actual dependencies require cooperation, use native ListAgents to discover existing members of this Team and SendMessage to collaborate with them directly. Share only a new fact, decision, request or correction that advances the work; do not repeat known information or ask for redundant confirmation. A one-way fact does not require a reply. Keep working on your own goal, and once it is achieved, send the verified outcome directly to the Lead; send matters requiring the Lead's decision directly as well. Do not contact sessions outside this Team, perform external actions or review outward replies."
+          "When actual dependencies require cooperation, use native ListAgents to discover existing members of this Team and SendMessage to collaborate with them directly. Share only a new fact, decision, request or correction that advances the work; do not repeat known information or ask for redundant confirmation. A one-way fact does not require a reply. " +
+          (memberLabel === "goal-review"
+            ? "You are the Goal Review teammate. Review only the effective goal and the evidence supplied by the Lead. Do not execute work, call StructuredOutput, alter task state, create a wait, close anything or emit an interruption. Return exactly one native SendMessage to the Lead whose first line is the exact `goal-review-verdict:<workEventId>` reference from the assignment, followed by one JSON object with accepted, finalApproved, goalStatus and reason. The Lead alone decides whether to continue, wait or close. "
+            : "Keep working on your own goal, and once it is achieved, send the verified outcome directly to the Lead; send matters requiring the Lead's decision directly as well. ") +
+          "Do not contact sessions outside this Team, perform external actions or review outward replies."
       });
       members.push(member);
       drains.push((async () => {

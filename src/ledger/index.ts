@@ -532,7 +532,17 @@ export class TaskLedger {
       if (!s || s.state!=="open" || s.roundId!==roundId || s.inputSeq!==inputSeq ||
           task.requirementEventId!==s.requirement || isTerminal(task) || task.followUp) return false;
       if (s.proposal?.resultId===resultId) return true;
-      if (s.proposal) return false;
+      if (s.proposal) {
+        // A terminal output made before Goal Review is only a proposal. Once
+        // the Lead receives the verdict, a new terminal output is the Lead's
+        // actual lifecycle decision and may replace the stale proposal.
+        const events = this.events(taskId);
+        const reviewIndex = task.review?.role === "goal-review" && task.review.eventId
+          ? events.findIndex(event => event.id === task.review?.eventId) : -1;
+        const previousIndex = events.findLastIndex(event => event.kind === "settlement" &&
+          event.value.proposal?.resultId === s.proposal?.resultId);
+        if (reviewIndex < 0 || previousIndex < 0 || reviewIndex <= previousIndex) return false;
+      }
       this.#record(task,{kind:"settlement",value:{...s,proposal:{resultId,output}}});
       return true;
     });
@@ -1211,7 +1221,7 @@ export class TaskLedger {
         const finalApproved = event.finalApproved;
         task.review = { eventId: event.id, workEventId: task.work.eventId, requirements: event.requirements, requirementEventId: task.requirementEventId, sessionId: event.sessionId, ...(event.role && {role:event.role}), accepted: event.accepted, reason: event.reason,
           ...(event.accepted && event.artifact && { artifact: event.artifact }),
-          ...(event.accepted && finalApproved !== undefined && { finalApproved }),
+          ...((event.role === "goal-review" || event.accepted) && finalApproved !== undefined && { finalApproved }),
           ...(event.accepted && event.authorizationHandoffApproved !== undefined && { authorizationHandoffApproved: event.authorizationHandoffApproved }),
           ...(event.accepted && finalApproved && event.requesterReply && { requesterReply: event.requesterReply }), at };
         if (task.interruption?.reason === "unreviewed-result" || task.interruption?.reason === "review-decision-missing") task.interruption = undefined;

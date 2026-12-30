@@ -453,6 +453,22 @@ test("terminal settlement proposal is held until the current review verdict", t 
   assert.equal(db.task("proposal")?.settlement?.decision?.kind, "quiet_close");
 });
 
+test("a pre-review terminal proposal cannot become the Lead lifecycle decision", t => {
+  const db = new TaskLedger(":memory:");
+  t.after(() => db.close());
+  db.createTask({id:"lead-decision", title:"Lead decision", source});
+  db.record("lead-decision", {kind:"start", roundId:"round"});
+  db.record("lead-decision", {kind:"link-session", role:"work", sessionId:"lead"});
+  db.record("lead-decision", {kind:"work-complete", id:"round", sessionId:"lead", result:"Saved result"});
+  const first={decision:{kind:"quiet_close", reason:"Before review"}};
+  const second={decision:{kind:"wait", reason:"Continue after review", waiting:true},update:{action:"follow_up",plan:{kind:"time",trigger:"automatic",condition:"new evidence",assignee:"Lead",nextStep:"check",checkAt:"2090-01-01T01:00:00+08:00"}}};
+  assert.equal(db.recordSettlementProposal("lead-decision", "round", 0, "first", first), true);
+  db.record("lead-decision", {kind:"review", role:"goal-review", sessionId:"review", workEventId:"round", accepted:false, finalApproved:false, reason:"Missing evidence"});
+  assert.equal(db.recordSettlementProposal("lead-decision", "round", 0, "second", second), true);
+  assert.deepEqual(db.task("lead-decision")?.settlement?.proposal, {resultId:"second", output:second});
+  assert.equal(db.task("lead-decision")?.settlement?.decision, undefined);
+});
+
 test("收尾在重启、迟到决定和多条回件间只消费当前等待",async t=>{
   const root=await mkdtemp(join(tmpdir(),"lead-wait-"));
   const file=join(root,"tasks.sqlite");

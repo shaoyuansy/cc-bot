@@ -24,44 +24,27 @@ for (const mode of ["approved","rejected","superseded"] as const) test("native f
   const dir=await mkdtemp(join(tmpdir(),"cc-goal-settlement-race-"));
   const ledger=new TaskLedger(join(dir,"tasks.sqlite"));
   const store=new ChannelStore(join(dir,"channels.sqlite"));
-  const started=Promise.withResolvers<void>(), release=Promise.withResolvers<void>();
   let reviews=0, sends=0;
   const channels=new ChannelGateway({store,adapters:[{id:"fixture",async send(intent){sends++;return {id:intent.id,channel:intent.channel,conversationId:intent.conversationId,state:"sent",messageId:"unexpected-send"};}}]});
   const app=new CCApplication({workspace:dir,dataDir:dir,ledger,channels,run:async ({role})=>{
-    assert.equal(role,"goal-review");
     reviews++;
-    started.resolve();
-    await release.promise;
-    return {sessionId:"goal-review",text:"",output:{accepted:mode!=="rejected",finalApproved:mode!=="rejected",goalStatus:mode==="rejected"?"deviated":"complete",reason:"Goal verdict"},durationMs:1,usage:{inputTokens:1,outputTokens:1}};
+    throw new Error("Application must not start Goal Review from a settlement output: " + role);
   }});
-  t.after(async()=>{release.resolve();await app.close();store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
+  t.after(async()=>{await app.close();store.close();ledger.close();await rm(dir,{recursive:true,force:true});});
   seed(ledger);
   // A restart/reconciliation can observe the receipt before the independent
   // goal verdict. Only one saved-candidate recovery may run.
   await app.reconcileDeliveries();
-  await started.promise;
-  await app.reconcileDeliveries();
+  await app.waitForWork();
   assert.equal(ledger.task(taskId)?.phase,"running");
   assert.equal(ledger.receipt(receiptId)?.outcome,"sent");
-  assert.equal(reviews,1);
+  assert.equal(reviews,0);
   if (mode==="superseded") ledger.record(taskId,{kind:"add-source",requirement:true,source:{...source,messageId:"new-goal"}});
-  release.resolve();
-  await app.waitForWork();
-  if (mode==="approved") {
-    const task=ledger.task(taskId)!;
-    assert.equal(task.phase,"delivered");
-    assert.equal(task.settlement?.state,"passed");
-    assert.equal(task.review?.sessionId,"specialist");
-    assert.equal(task.goalReview?.sessionId,"goal-review");
-    assert.equal(goalReviewed(task),true);
-    assert.equal(ledger.events(taskId).filter(e=>e.kind==="delivered").length,1);
-  } else {
-    assert.equal(ledger.task(taskId)?.phase,"running");
-    assert.equal(goalReviewed(ledger.task(taskId)!),false);
-    assert.equal(ledger.task(taskId)?.interruption?.reason,mode==="rejected"?"goal-review-rejected":undefined);
-  }
+  assert.equal(ledger.task(taskId)?.phase,"running");
+  assert.equal(goalReviewed(ledger.task(taskId)!),false);
+  assert.equal(ledger.task(taskId)?.interruption,undefined);
   assert.equal(sends,0);
-  assert.equal(reviews,1);
+  assert.equal(reviews,0);
   assert.ok(!app.snapshot().events?.some(e=>e.kind==="work.error"));
 });
 

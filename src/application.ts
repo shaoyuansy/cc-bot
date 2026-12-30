@@ -16,7 +16,7 @@ import type { DueNotice, EstimateDue, FollowUp, Receipt, RecordedReceipt, Source
 import { deliveryFulfillsRequest, goalReviewed, goalReviewFor, type AuthorizationHandoff, type ResultDelivery, type UnsentLeadAssignment, type WorkProgressRequest, type ReplyCommitments } from "./ledger/types.ts";
 import { RoleRunError, roleInterruption, finishRoleRun, openRoleRunner, runRole } from "./role-runner.ts";
 import { RouterShadowCoordinator } from "./router-shadow.ts";
-import { nativePeerBodies } from "./native-peer.ts";
+import { nativePeerBodies, nativePeerMembers } from "./native-peer.ts";
 import { observeSdkEvents } from "./console/index.ts";
 import { windowCategories } from "./console/context-window.ts";
 import { createSdkFailureDiagnostics } from "./console/failures.ts";
@@ -3311,31 +3311,20 @@ export class CCApplication {
     const work = task.work;
     if (!work) return true;
     const recorded = goalReviewFor(task, work.eventId);
-    if (recorded && (!requirements || !recorded.requirements || recorded.requirements === requirements))
-      return recorded.accepted && recorded.finalApproved === true;
-    const verdict = await this.#goalReviewEnding(task, "Proposed completed result", work.result ?? task.title, traceId);
-    // An earlier result has not rejected the newer goal. Keep the verdict's
-    // meaning distinct from whether the candidate is still current.
-    if (!verdict.current || stillCurrent && !stillCurrent()) return false;
-    this.ledger.record(task.id,{kind:"link-session",role:"goal-review",sessionId:verdict.sessionId});
-    this.ledger.record(task.id, {kind:"review",role:"goal-review",completionOnly:true,
-      sessionId:verdict.sessionId,workEventId:work.eventId,requirementEventId:task.requirementEventId,requirements,accepted:verdict.accepted,
-      finalApproved:verdict.accepted,reason:verdict.reason});
-    if (!verdict.accepted) {
-      this.ledger.record(task.id, {
-        id: work.eventId + ":goal-review-rejected", kind: "interrupted",
-        reason: "goal-review-rejected",
-        detail: "Goal Review did not approve the proposed completion against the effective goal."
-      });
-      return false;
-    }
-    return true;
+    // Goal Review is a peer protocol owned by Lead.  The application may
+    // consume a recorded verdict, but it must never create the reviewer or
+    // turn its answer into a lifecycle decision.
+    if (!recorded || requirements && recorded.requirements && recorded.requirements !== requirements) return false;
+    if (stillCurrent && !stillCurrent()) return false;
+    return recorded.accepted && recorded.finalApproved === true;
   }
 
   async #reviewEnding(task: Task, reason: string, request: string, traceId?: string, waiting?: NonNullable<Task["closure"]>["waiting"]): Promise<boolean> {
+    // Ending is a Lead decision.  A Goal Review verdict is only evidence for
+    // that decision and is recorded by the peer-message observer below.
     if (!waiting && goalReviewed(task)) return true;
-    const verdict = await this.#goalReviewEnding(task, reason, request, traceId, waiting);
-    return verdict.accepted && verdict.current;
+    const recorded = goalReviewFor(task);
+    return !!recorded && recorded.accepted && recorded.finalApproved === true;
   }
 
   async #reportAssistanceBlocker(task: Task, body: ReplyBody, operation: string, traceId?: string, reason?: string, ownerRef?: SourceRef,
@@ -4092,8 +4081,16 @@ export class CCApplication {
     while (this.#available()) {
       let task=this.ledger.task(taskId), s=task?.settlement;
       if (!task || !s || s.roundId!==round || s.state!=="open" || s.requirement!==task.requirementEventId) return;
-      if (s.proposal && (goalReviewFor(task, round) || task.review?.workEventId === round)) {
-        if (!this.#recordTerminalSettlementProposal(taskId, round, s.proposal)) return;
+      const currentTask = task, currentSettlement = s;
+      const settlementEvents = this.ledger.events(taskId);
+      const proposalIndex = currentSettlement.proposal
+        ? settlementEvents.findLastIndex(event => event.kind === "settlement" &&
+          event.value.proposal?.resultId === currentSettlement.proposal?.resultId) : -1;
+      const reviewIndex = currentTask.review?.role === "goal-review" && currentTask.review.eventId
+        ? settlementEvents.findIndex(event => event.id === currentTask.review?.eventId) : -1;
+      const proposalAfterReview = reviewIndex < 0 || proposalIndex < 0 || proposalIndex >= reviewIndex;
+      if (currentSettlement.proposal && proposalAfterReview && (goalReviewFor(currentTask, round) || currentTask.review?.workEventId === round)) {
+        if (!this.#recordTerminalSettlementProposal(taskId, round, currentSettlement.proposal)) return;
         task=this.ledger.task(taskId); s=task?.settlement;
         if (!task || !s || s.roundId!==round || s.state!=="open") return;
       }
@@ -4237,10 +4234,10 @@ export class CCApplication {
     for (const task of this.ledger.openSettlements()) {
       const s=task.settlement;
       const review=s && goalReviewFor(task,s.roundId);
-      const legacyInterimReview=s && task.review?.role==="goal-review" &&
-        task.review.workEventId===s.roundId && task.review.finalApproved===false;
+      const nativeGoalReview=s && task.review?.role==="goal-review" &&
+        task.review.workEventId===s.roundId;
       if (!s || s.state!=="open" || task.phase!=="running" || task.followUp || task.interruption ||
-          !(review?.finalApproved===false || legacyInterimReview) || this.#inFlight.has(task.id)) continue;
+          !(review || nativeGoalReview) || this.#inFlight.has(task.id)) continue;
       this.#trackWork(task.id,()=>this.#settleLead(task.id,s.roundId),true);
     }
     if (this.#options.run) return;
@@ -4658,7 +4655,7 @@ export class CCApplication {
           (nativeIncoming ? " The actual assignment arrives from Router via native SendMessage. Read its question and current task facts, and use TASK.md and the runtime data index for original records as needed. " : "") +
           (inputs.length ? " Recompute from the latest input and effective goal. Earlier waits and no-resend choices are historical. " : "") +
           (nativeIntent ? " Send ordinary replies and assistance directly to Router using native SendMessage to " +
-            nativeIntent.receiver + " with " + nativeIntent.reference + " on the first line, then JSON containing text, route or deliveryTarget, replyTo when known, disposition {action:'reply'} for a reply or {action:'assist',assistance:{recipientName or recipientRef, text,nextStep,expectedReply,checkAt}} for assistance. Mark final:true only for the final result, otherwise final:false. Include commitments for changed promises. Select the audience and exact source message from the original business request and current evidence; an assistance response is not a replacement for the original result destination. When correcting a previously sent Bot message, include correction:{receiptId,replacement} with the exact recorded receipt ID and replacement text; the host recalls that receipt first and sends the replacement only after the channel confirms the recall. If recall is not confirmed, do not send the replacement. This SendMessage is an internal session handoff: call it an internal return, not an external send or delivery. Only an explicit outward result destination requires a real channel receipt; without one, do not invent a delivery requirement. Return the settlement separately. For an official account confirmation, include the private operation checkpoint as operation (stage,nextOwner,nextStep,receiptId,authorization) on the assistance packet, not in text; the Host checks native tool evidence and obtains the authorization verdict before sending the official fields privately. Do not send credentials or private tool output. Goal Review is started by the application for task completion and closure; do not send drafts to a reviewer or wait for an internal verdict. " : ""),
+            nativeIntent.receiver + " with " + nativeIntent.reference + " on the first line, then JSON containing text, route or deliveryTarget, replyTo when known, disposition {action:'reply'} for a reply or {action:'assist',assistance:{recipientName or recipientRef, text,nextStep,expectedReply,checkAt}} for assistance. Mark final:true only for the final result, otherwise final:false. Include commitments for changed promises. Select the audience and exact source message from the original business request and current evidence; an assistance response is not a replacement for the original result destination. When correcting a previously sent Bot message, include correction:{receiptId,replacement} with the exact recorded receipt ID and replacement text; the host recalls that receipt first and sends the replacement only after the channel confirms the recall. If recall is not confirmed, do not send the replacement. This SendMessage is an internal session handoff: call it an internal return, not an external send or delivery. Only an explicit outward result destination requires a real channel receipt; without one, do not invent a delivery requirement. Return the settlement separately. For an official account confirmation, include the private operation checkpoint as operation (stage,nextOwner,nextStep,receiptId,authorization) on the assistance packet, not in text; the Host checks native tool evidence and obtains the authorization verdict before sending the official fields privately. Do not send credentials or private tool output. Before any terminal close or completion proposal, create or reuse the Goal Review teammate and use native SendMessage to send `goal-review-request:" + workEventId + "` plus the current goal and evidence. Wait for `goal-review-verdict:" + workEventId + "` and then decide yourself whether to continue, wait, or close. Goal Review only returns its verdict; it never changes task state. Do not use StructuredOutput to request Goal Review. " : ""),
           get workSource() { return responseRequest?.source ?? (inputs[0] && sourceOf(inputs[0])); }, onSupplement: noteProgressRequest, onResult: persistWork, dispatchIntent: nativeIntent,
           ...(!this.#options.run && {sessionName:nativeIncoming?.recipient ?? "cc-lead-"+workEventId.replaceAll("-","")}),
           ...(nativeIncoming && {publisher:nativeIncoming.signal,passivePeer:{
@@ -4865,6 +4862,13 @@ export class CCApplication {
       this.#event("lead.verified", "Lead recorded verification of the task result", "work", task.id, undefined, { traceId });
     }
     const reviewRole = work.operation?.authorization || challengeCanBeApproved ? "review" as const : "goal-review" as const;
+    // Normal goal review is requested by the Lead through a native Team
+    // SendMessage.  Never open a reviewer from StructuredOutput here: that
+    // makes the application decide both the review and the task lifecycle.
+    if (reviewRole === "goal-review" && !judged.review) {
+      this.#event("goal-review.pending", "Waiting for the Lead's native Goal Review request and verdict", "work", task.id, undefined, { traceId, id: work.eventId + ":pending" });
+      return;
+    }
     if (!judged.review) {
       const requestRecords = [...(original ? [original] : []), ...updates];
       const receivedSessionEventId = work.eventId + ":review-received:" + requirements;
@@ -4985,10 +4989,12 @@ export class CCApplication {
     const handoff: PeerHandoff = { taskId: task.id, sessionId: verdict.sessionId, from: verdict.role ?? "review" };
     if (!verdict.accepted) {
       if (verdict.role === "goal-review" && !this.#options.run) {
-        // The existing ledger recovery wakes the original Lead with this real verdict.
-        // A rejected goal is not a failed native assignment or an unknown operation effect.
-        if (currentResult(true)) this.ledger.record(task.id,{kind:"interrupted",reason:"goal-review-rejected",
-          detail:verdict.reason ?? "Goal Review rejected the proposed task result."});
+        // Rejection is evidence for the Lead, not an interruption and not an
+        // automatic rework instruction.  If the Lead has already supplied a
+        // new terminal proposal, let the Lead's own settlement decision run.
+        if (currentResult(true) && this.ledger.task(task.id)?.settlement?.proposal) {
+          await this.#settleLead(task.id, work.eventId);
+        }
         return;
       }
       if (judged.operationGoal && work.operation?.stage === "not-started") {
@@ -6095,6 +6101,35 @@ export class CCApplication {
               {...scope,id:input.passivePeer.reference+":accepted",at:peerPromptAt,state:"completed"});
             this.#event(kind+".input.received",reportLeadInput?"Application observed the native Lead inquiry":"Application observed the SDK review handoff",role,input.taskId,undefined,
               {...scope,id:input.passivePeer.reference+":received",state:"completed"});
+          }
+        }
+        // Goal Review is a native Team protocol.  Persist only the verdict
+        // fact received by Lead; never infer wait/close/interruption here.
+        if (role === "work" && input.taskId && !input.relay && !input.threadSend &&
+            event.type === "user" && event.origin?.kind === "peer") {
+          for (const member of nativePeerMembers(event.origin)) {
+            const body = member.body?.replace(/\r\n/g, "\n");
+            const match = body && /^goal-review-verdict:([^\n]+)\n([\s\S]*)$/u.exec(body);
+            if (!match) continue;
+            let verdict: {accepted?:unknown; finalApproved?:unknown; goalStatus?:unknown; reason?:unknown};
+            try { verdict = JSON.parse(match[2]!) as typeof verdict; } catch { continue; }
+            if (typeof verdict.accepted !== "boolean" || typeof verdict.finalApproved !== "boolean") continue;
+            const current = this.ledger.task(input.taskId);
+            if (!current || current.phase !== "running" || current.work?.eventId !== match[1]) continue;
+            const sessionId = member.from ?? member.name ?? event.session_id ?? "goal-review-peer";
+            const existing = goalReviewFor(current, match[1]);
+            if (existing) continue;
+            this.ledger.record(input.taskId, { kind: "link-session", role: "goal-review", sessionId });
+            this.ledger.record(input.taskId, {
+              kind: "review", role: "goal-review", sessionId,
+              workEventId: match[1], requirementEventId: current.requirementEventId,
+              accepted: verdict.accepted, finalApproved: verdict.finalApproved,
+              reason: typeof verdict.reason === "string"
+                ? verdict.reason
+                : typeof verdict.goalStatus === "string" ? verdict.goalStatus : undefined
+            });
+            this.#event("goal-review.verdict", "Lead received the native Goal Review verdict", "goal-review", input.taskId, undefined,
+              { ...scope, state: verdict.accepted && verdict.finalApproved ? "completed" : "failed", id: match[1] + ":verdict" });
           }
         }
         operations?.observe(event);
