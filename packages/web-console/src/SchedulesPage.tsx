@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import { useEffect, useState } from 'react';
 import { RiCalendarScheduleLine, RiCloseLine, RiHistoryLine } from '@remixicon/react';
 import { ApiError, type Page, type ScheduledTask, type ScheduleOccurrence, type ScheduleState } from './api';
@@ -17,7 +18,7 @@ const occurrenceStatusLabel: Record<ScheduleOccurrence['status'], string> = {
 };
 const scheduleDateTime = (value?: string | number) => dateTime(value, false, true).replace(/\sGMT[+-]\d+\s/, ' ');
 
-export default function SchedulesPage({ route }: { route: URL }) {
+export default function SchedulesPage({ route, railTarget }: { route: URL; railTarget: HTMLDivElement | null }) {
   const selected = states.find(item => item.value === route.searchParams.get('state')) || states[0];
   const requestedOffset = Number(route.searchParams.get('offset'));
   const offset = Number.isSafeInteger(requestedOffset) && requestedOffset > 0 ? Math.floor(requestedOffset / 20) * 20 : 0;
@@ -37,7 +38,7 @@ export default function SchedulesPage({ route }: { route: URL }) {
   const failedCount = occurrenceItems.filter(item => item.status === 'failed').length;
 
   return <div className="page-content schedules-page">
-    <div className={`schedules-layout${selectedSchedule ? ' has-history' : ''}`}>
+    <div className="schedules-layout">
       <div className="schedule-main">
         <section className="schedule-list-card" aria-label="定时任务主卡片">
         <div className="list-toolbar"><SlidingFilterNav active={selected.value} label="定时任务状态" items={states.map(item => ({ value: item.value, label: item.label, href: `#/schedules?state=${item.value}` }))} /></div>
@@ -59,7 +60,7 @@ export default function SchedulesPage({ route }: { route: URL }) {
         {data && <Pagination offset={data.offset} total={data.total} nextOffset={data.nextOffset} onPage={changePage} loading={query.loading} />}
         </section>
       </div>
-      {selectedSchedule && <aside className="schedule-history-card has-selection" aria-label="schedule execution history">
+      {selectedSchedule && railTarget && createPortal(<aside className="schedule-history-card has-selection" aria-label="schedule execution history">
         <>
           <header className="schedule-history-card-header"><div><p className="schedule-drawer-kicker">定时任务执行记录</p><h2 tabIndex={0} title={selectedSchedule.title} aria-label={selectedSchedule.title}>{selectedSchedule.title}</h2><p className="schedule-drawer-next">{selectedSchedule.state === 'active' ? `下次触发 ${scheduleDateTime(selectedSchedule.scheduledAt)}` : '任务已停用'}</p></div><button type="button" className="schedule-drawer-close" aria-label="关闭执行记录" onClick={() => setSelectedSchedule(null)}><RiCloseLine size={18} /></button></header>
           <div className="schedule-history-card-body" aria-busy={occurrences.loading}>
@@ -69,7 +70,7 @@ export default function SchedulesPage({ route }: { route: URL }) {
             </>}
           </div>
         </>
-      </aside>}
+      </aside>, railTarget)}
     </div>
   </div>;
 }

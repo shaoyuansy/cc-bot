@@ -110,6 +110,8 @@ function Workspace({ session, onLogout, drafts }: { session: Session; onLogout: 
   const routerPage = section === 'router' && !id;
   const [executionHeaderTools, setExecutionHeaderTools] = useState<HTMLDivElement | null>(null);
   const [taskRailTarget, setTaskRailTarget] = useState<HTMLDivElement | null>(null);
+  const isScheduleList = section === 'schedules' && !id;
+  const [scheduleRailTarget, setScheduleRailTarget] = useState<HTMLDivElement | null>(null);
   const currentChats = historyOffset ? olderChats : recent;
   const recentTitle = [...recent.data?.items ?? [],...olderChats.data?.items ?? []].find(item=>item.id===id && item.kind===(section==='chat'?'web':'channel'))?.title;
   const currentWeb = useResource<CurrentWebConversation>(section==='chat' && id && !recentTitle ? '/chat-current' : null,10000,{refreshOn:['channels'],quiet:true,paused:settingsOpen});
@@ -155,12 +157,13 @@ function Workspace({ session, onLogout, drafts }: { session: Session; onLogout: 
     <ResourcePauseContext.Provider value={settingsOpen}><div className="main-frame" inert={settingsOpen} aria-hidden={settingsOpen||undefined}>{workspaceHeader}
       {!!logoutError && <Notice error={logoutError} />}
       <ReadErrorScope key={`${route.pathname}:${sessionIdentity.epoch}`}><div className={`workspace-body${isConversation ? ' conversation-workspace' : ''}`}>{currentChats.error && <Notice read error={currentChats.error} source="/recent-conversations" onRetry={currentChats.refresh}/>}<main id="main-content" tabIndex={-1} className={`main-panel ${isConversation ? 'chat-panel' : section === 'tasks' && id ? 'task-workspace-panel' : section === 'router' && !id ? 'router-workspace-panel' : ''}`}><ReadErrorOutlet/><div className={isConversation ? 'conversation-content' : 'page-content-slot'}><PageBoundary resetKey={route.pathname}>
-        {section === 'chat' ? <ChatPage id={id} drafts={drafts} onAccepted={refresh} /> : section === 'tasks' ? id ? <TaskDetail key={id} id={id} headerTools={executionHeaderTools} railTarget={taskRailTarget} /> : <TaskList route={route} /> : section === 'router' && !id ? <RouterPage key={sessionIdentity.epoch} headerTools={executionHeaderTools} /> : section === 'schedules' && !id ? <SchedulesPage key={sessionIdentity.epoch} route={route} /> : section === 'channels' ? <ChannelsPage key={`${sessionIdentity.epoch}:${channelGroup ?? ''}`} id={id} selectedConversation={conversation.data ?? undefined} initialChannel={channelGroup ?? undefined} onConversationRenamed={refresh} /> : section === 'feedback' && !id ? <FeedbackPage key={sessionIdentity.epoch}/> : section === 'evolution' && !id ? <EvolutionPage key={sessionIdentity.epoch} route={route} /> : <EmptyState title="页面不存在" action={<a href="#/chat">返回对话</a>} />}
+        {section === 'chat' ? <ChatPage id={id} drafts={drafts} onAccepted={refresh} /> : section === 'tasks' ? id ? <TaskDetail key={id} id={id} headerTools={executionHeaderTools} railTarget={taskRailTarget} /> : <TaskList route={route} /> : section === 'router' && !id ? <RouterPage key={sessionIdentity.epoch} headerTools={executionHeaderTools} /> : section === 'schedules' && !id ? <SchedulesPage key={sessionIdentity.epoch} route={route} railTarget={scheduleRailTarget} /> : section === 'channels' ? <ChannelsPage key={`${sessionIdentity.epoch}:${channelGroup ?? ''}`} id={id} selectedConversation={conversation.data ?? undefined} initialChannel={channelGroup ?? undefined} onConversationRenamed={refresh} /> : section === 'feedback' && !id ? <FeedbackPage key={sessionIdentity.epoch}/> : section === 'evolution' && !id ? <EvolutionPage key={sessionIdentity.epoch} route={route} /> : <EmptyState title="页面不存在" action={<a href="#/chat">返回对话</a>} />}
       </PageBoundary></div></main>
 
       </div></ReadErrorScope>
     </div>
     {isTaskDetail && <div className="task-rail-slot" ref={setTaskRailTarget} inert={settingsOpen} aria-hidden={settingsOpen || undefined}/>}
+    {isScheduleList && <div className="schedule-rail-slot" ref={setScheduleRailTarget} inert={settingsOpen} aria-hidden={settingsOpen || undefined}/>}
     </ResourcePauseContext.Provider>{settingsOpen&&<SettingsModal key={sessionIdentity.epoch} onClose={closeSettings}/>}
   </div></AssistantBrandContext.Provider>;
 }
@@ -202,3 +205,4 @@ export default function App() {
   if (checking) return <AssistantBrandContext.Provider value={branding.data||defaultBrand}><div className="startup"><Logo /><Loading>正在连接工作空间…</Loading></div></AssistantBrandContext.Provider>;
   return <AssistantBrandContext.Provider value={branding.data||defaultBrand}>{session ? <Workspace session={session} drafts={drafts} onLogout={logout} /> : <>{startupError && <div className="startup-notice" role="alert">{errorText(startupError)}</div>}<Login onLogin={login} expired={expired} /></>}</AssistantBrandContext.Provider>;
 }
+
