@@ -4094,12 +4094,6 @@ export class CCApplication {
         task=this.ledger.task(taskId); s=task?.settlement;
         if (!task || !s || s.roundId!==round || s.state!=="open") return;
       }
-      // A terminal Lead proposal is not a settlement until the corresponding
-      // Goal Review/operation Review fact exists for this exact Work round.
-      // Keep the round recoverable instead of asking Lead to settle a missing
-      // verdict repeatedly.
-      if ((s.decision?.kind === "quiet_close" || s.decision?.kind === "complete") &&
-          !goalReviewFor(task, round) && task.review?.workEventId !== round) return;
       const endingFinding=await this.#closeQuietly(task);
       const afterClose = this.ledger.task(taskId);
       if (afterClose?.settlement?.decision?.kind === "complete") {
@@ -4732,16 +4726,9 @@ export class CCApplication {
           return;
         }
         if (recorded.settlement?.proposal && !recorded.settlement.decision && !recorded.followUp) {
-          // A terminal Work output is only a proposal until the current-round
-          // Goal Review/operation Review fact is recorded. Start that review
-          // from the same Work result; the proposal remains in the ledger while
-          // an unavailable reviewer is being recovered.
-          await this.#finishWork(recorded, traceId, undefined, dispatchIntent?.finalDelivery);
-          const reviewed = this.ledger.task(task.id);
-          if (reviewed && (goalReviewFor(reviewed, workEventId) || reviewed.review?.workEventId === workEventId)) {
-            this.#recordTerminalSettlementProposal(task.id, workEventId, reviewed.settlement?.proposal ?? recorded.settlement.proposal);
-            await this.#settleLead(task.id, workEventId);
-          }
+          // Lead owns the lifecycle decision. Do not block it on an
+          // application-created review or a round/status match.
+          await this.#settleLead(task.id, workEventId);
           return;
         }
         if (!hasLaterWork() && (!recorded.followUp || recorded.settlement)) {
